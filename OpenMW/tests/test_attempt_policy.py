@@ -128,6 +128,24 @@ def test_generic_401_quarantines_but_job_continues() -> None:
     assert outcome.job == "continue_chain"
 
 
+def test_http_400_continues_to_next_hop() -> None:
+    outcome = classify_attempt(400, "invalid model groq")
+    assert outcome.job == "continue_chain"
+    assert outcome.attempt_class == "non_retryable"
+    assert outcome.reason == "hop_rejected"
+
+
+def test_google_studio_400_does_not_kill_the_job() -> None:
+    from openmw.openvault.route.fallback_signals import check_fallback_error
+
+    decision = check_fallback_error(400, "INVALID_ARGUMENT")
+    assert decision.should_fallback is True
+    assert decision.reason == "hop_rejected"
+    outcome = classify_attempt(400, "Google AI Studio HTTP 400")
+    assert outcome.job == "continue_chain"
+    assert outcome.job != "dead"
+
+
 def test_non_retryable_kills_job_not_key() -> None:
     outcome = classify_attempt(422, "malformed json schema")
     assert outcome.attempt_class == "non_retryable"
@@ -193,6 +211,61 @@ def test_proxy_429_then_backup_succeeds(vault: KeyVault) -> None:
     assert circ.failures == 0
     assert circ.park_until is not None
     assert mgr._circuit(backup.id).state == "closed"
+
+
+def test_proxy_400_then_backup_succeeds(vault: KeyVault) -> None:
+    """A Google/Groq 400 used to set job=dead and never try OpenRouter."""
+    import asyncio
+
+    primary = vault.create(
+        label="Google AI Studio",
+        provider="google",
+        secret="AIza-test-google-nmgq",
+        role="primary",
+        priority=1,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+    )
+    backup = vault.create(
+        label="openrouter",
+        provider="openrouter",
+        secret="sk-or-test-backup",
+        role="backup",
+        priority=1,
+        base_url="https://openrouter.ai/api/v1",
+    )
+    vault.set_precheck(primary.id, status="ok", latency_ms=10.0, error=None)
+    vault.set_precheck(backup.id, status="ok", latency_ms=11.0, error=None)
+    mgr = FallbackManager(vault)
+
+    resp_400 = MagicMock()
+    resp_400.status_code = 400
+    resp_400.text = '{"error":{"message":"INVALID_ARGUMENT"}}'
+    resp_400.headers = {}
+    resp_400.json = MagicMock(return_value={"error": {"message": "INVALID_ARGUMENT"}})
+
+    resp_ok = MagicMock()
+    resp_ok.status_code = 200
+    resp_ok.text = '{"id":"chatcmpl-or"}'
+    resp_ok.headers = {}
+    resp_ok.json = MagicMock(return_value={"id": "chatcmpl-or", "choices": []})
+
+    mock_client = MagicMock()
+    mock_client.post = AsyncMock(side_effect=[resp_400, resp_ok])
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock_client):
+        status, payload = asyncio.run(
+            chat_completions(
+                vault,
+                mgr,
+                {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+            )
+        )
+
+    assert status == 200
+    assert payload.get("id") == "chatcmpl-or"
+    assert mock_client.post.await_count == 2
 
 
 def test_proxy_auto_does_not_skip_openai_for_empty_catalog(vault: KeyVault) -> None:

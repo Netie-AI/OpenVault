@@ -57,7 +57,7 @@ export function FreeKeysWizard({ focusProvider = "" }: { focusProvider?: string 
   const [keys, setKeys] = useState<KeyRow[]>([]);
   const [drafts, setDrafts] = useState<Drafts>({});
   const [busy, setBusy] = useState<string | null>(null);
-  const [sealed, setSealed] = useState(true);
+  const [sealed, setSealed] = useState<boolean | null>(null);
   const [envText, setEnvText] = useState("");
   const [envPreview, setEnvPreview] = useState<IngestEnvResult | null>(null);
   const [envMsg, setEnvMsg] = useState("");
@@ -248,7 +248,7 @@ export function FreeKeysWizard({ focusProvider = "" }: { focusProvider?: string 
           </Link>{" "}
           via <code className="text-foreground">/api/secrets*</code>.
         </p>
-        {sealed ? (
+        {sealed === true ? (
           <p className="mt-3 text-sm text-warning">Unseal the vault to install keys.</p>
         ) : null}
       </div>
@@ -336,7 +336,7 @@ export function FreeKeysWizard({ focusProvider = "" }: { focusProvider?: string 
                   />
                   <Button
                     onClick={() => void installRow(row)}
-                    disabled={busy === row.id || sealed}
+                    disabled={busy === row.id || sealed !== false}
                   >
                     {busy === row.id ? "Saving…" : "Install into vault"}
                   </Button>
@@ -369,7 +369,7 @@ export function FreeKeysWizard({ focusProvider = "" }: { focusProvider?: string 
             <Button variant="outline" onClick={() => void previewEnv()} disabled={busy === "env-preview"}>
               Dry-run scan
             </Button>
-            <Button onClick={() => void importEnv()} disabled={busy === "env-import" || sealed}>
+            <Button onClick={() => void importEnv()} disabled={busy === "env-import" || sealed !== false}>
               {busy === "env-import" ? "Importing…" : "Import into vault"}
             </Button>
           </div>
@@ -396,7 +396,7 @@ export function FreeKeysWizard({ focusProvider = "" }: { focusProvider?: string 
             variant="outline"
             size="sm"
             onClick={() => void seedLocal()}
-            disabled={busy === "seed" || sealed}
+            disabled={busy === "seed" || sealed !== false}
           >
             Seed local placeholders
           </Button>

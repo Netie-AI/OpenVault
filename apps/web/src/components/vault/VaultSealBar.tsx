@@ -188,7 +188,7 @@ export function VaultSealBar({
   const bakPresent = status?.plaintext_backup_present === true;
 
   return (
-    <div className="mb-5 space-y-3">
+    <div className={`mb-5 space-y-3 ${sealed ? "sticky top-0 z-20" : ""}`}>
       {status ? (
         <div
           data-glass

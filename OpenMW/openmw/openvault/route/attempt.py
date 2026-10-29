@@ -157,8 +157,19 @@ def classify_attempt(
             trip_provider_breaker=False,
         )
 
-    # Bad request shape — kill the job, leave keys alone.
-    if status in (400, 404, 422) or decision.reason == "non_retryable":
+    # 400/404 are often hop-specific (wrong model, missing base_url). Kill
+    # only 422 / explicit non_retryable so FreeRoute can try the next key.
+    if status in (400, 404) or decision.reason == "hop_rejected":
+        return AttemptOutcome(
+            attempt_class="non_retryable",
+            candidate="keep",
+            job="continue_chain",
+            cooldown_ms=0,
+            reason=decision.reason or "hop_rejected",
+            counts_as_hard_fail=False,
+            trip_provider_breaker=False,
+        )
+    if status == 422 or decision.reason == "non_retryable":
         return AttemptOutcome(
             attempt_class="non_retryable",
             candidate="keep",

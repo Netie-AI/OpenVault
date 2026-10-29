@@ -269,4 +269,9 @@ def check_fallback_error(
             )
         return FallbackDecision(True, base_cooldown_ms, reason="transient")
 
+    # 400/404 are hop-specific (bad model, missing base_url, tools the
+    # provider rejects). Precheck /models can still be ok. Walk the chain.
+    if status in (400, 404):
+        return FallbackDecision(True, 0, reason="hop_rejected")
+
     return FallbackDecision(False, 0, reason="non_retryable")

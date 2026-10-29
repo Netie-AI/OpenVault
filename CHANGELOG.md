@@ -2,6 +2,88 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-09-13 - Agent secret get heals leftover SITE_ hops
+
+- `openvault secret list` / `secret get` POST migrate-site-passwords first.
+  A leftover SITE_ hop becomes a password secret, not an LLM key reveal.
+  Live: PATCH remix then get returned kind=password; `/api/keys` stayed 15.
+- `kind=key` still refuses SITE_* labels. pytest 14 retrieve+migrate.
+
+## 2026-09-13 - LiteLLM off the spend path; agents cannot pull SITE_ as a hop
+
+- FreeRoute spendable omits LiteLLM unless a working hop exists. Vault slot
+  stays Off/honest. Live `:3010` rebuilt after this.
+- `openvault secret get SITE_*` fails closed if the login is not in secrets.
+  It does not fall through to `/api/keys`.
+- Live PATCH `/api/keys` still accepts a SITE_ reshape (probe hop deleted).
+  Tree+tests refuse; restart `:5000` to land it (restart seals).
+
+## 2026-09-13 - Hop catalog hides SITE_*; BYOK refuses password rows
+
+- `listKeys()` and GET `/api/keys` omit password-shaped custom empty-base rows.
+  AirGPT snapshot `keys_count` uses the same hop filter. BYOK and Add key
+  refuse SITE_/PASSWORD labels instead of creating a (custom) hop.
+- Live `:3010` rebuilt and respawned. BYOK shows "Site passwords belong on
+  /vault". Vault hop list has 15 LLM hops, SITE_* only under Passwords.
+  Live `:5000` still the older process (restart seals).
+
+## 2026-09-13 - Detached :3010 keep-alive; hop PATCH cannot become SITE_
+
+- `next start` is launched detached (npm.cmd). web-keep.ps1 respawns only
+  when :3010 is empty. Cursor-tracked `npm run start` was dying with Windows -1.
+- PATCH /api/keys refuses a SITE_/password-shaped custom empty-base row
+  (same 400 as create). Disabled LiteLLM Test does not connect to :4000.
+  Live :5000 not restarted (restart seals). Evidence comments on #63-#66.
+
+## 2026-09-13 - Agent login lookup by url substring; vault GUI does not lie empty
+
+- `openvault secret get` / `secret list --query` match a unique label, username,
+  or url. Several matches fail closed. Cards still denied. Live totp query
+  `RFC6238` returns 6 digits, not the seed. Password list stays 357, no hops.
+- Vault first paint says Loading, not "No passwords yet". FreeRoute stats show
+  -- until `/api/freeroute/status` returns. Rebuilt `:3010` and restarted
+  `next start` after the previous process exited.
+
+## 2026-09-13 - LiteLLM last_error honest; web respawns if :3010 dies
+
+- Live LiteLLM row last_error is `LiteLLM proxy not running on :4000`, not
+  `All connection attempts failed`. Slot stays Off. FreeRoute chat still 200.
+- Electron starts `next` again only when `:3010` is unreachable. Compiling or a
+  stalled listener is not a reason to spawn a second copy. Custody API is not
+  auto-restarted (restart seals).
+- `probe_key` LiteLLM connect-fail pytest locks the honesty string.
+
+## 2026-09-13 - Live TOTP store + current-code after unseal
+
+- POST `/api/secrets/totp` 200. Mask `TOTP 6-digit`. GET current-code returns
+  digits only. GET `/reveal` 409. `openvault secret get --kind totp` matches.
+  Vault row Current code shows digits, not the seed. Chat `/v1` 200.
+  SITE_* still 0 in `/api/keys`.
+
+## 2026-09-13 - Sticky unseal + TOTP group first
+
+- Sealed vault: passphrase bar sticks to the top of `:3010/vault`. Secrets
+  panel says unseal before add/reveal. TOTP group is listed before the 357
+  SITE_ password rows.
+
+## 2026-09-13 - Agent secret list + LiteLLM Off copy
+
+- `openvault secret list` returns masked password/TOTP chooser rows (never cards,
+  never decrypt). Live list: 357 passwords, 0 hops mixed in.
+- Disabled hops on `:3010/vault` show Off. LiteLLM copy is "proxy not running
+  on :4000", not "All connection attempts failed".
+
+## 2026-09-13 - TOTP on :3010/vault SecretsPanel (#66)
+
+- SecretsPanel can add TOTP, list a totp group with a mask (not the seed), and
+  request current digits via `/current-code` (never `/reveal`). Password search
+  is on the same panel. Custom LLM `missing base_url` stays a hop error.
+- Live `:3010` rebuilt (`next start`). Add TOTP is on the buyer page. Store still
+  405 until `:5000` is the current OpenMW process (today it is the 2026-09-04
+  worktree exe). Restart seals passphrase-scrypt; founder must unseal.
+- LiteLLM seed is `enabled=False`. Attention banner counts only enabled hops.
+  Slot stays listed; do not paint it healthy; do not reopen #15.
+
 ## 2026-09-10 - CVV import test no longer searches whole secrets JSON
 
 - `test_cvv_column_is_stripped_and_never_stored` asserted fixture digits

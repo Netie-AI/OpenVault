@@ -15,6 +15,7 @@ from openmw.openvault.route.breaker import get_circuit_breaker
 from openmw.openvault.vault.budget import estimate_tokens_for_body, prepare_hop_body
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
 from openmw.openvault.vault.fallback import FallbackManager
+from openmw.openvault.vault.free_keys_onboard import looks_like_site_password_key
 from openmw.openvault.vault.precheck import _default_base_url
 from openmw.openvault.vault.providers import get_provider, resolve_model
 from openmw.openvault.vault.store import KeyRecord, KeyVault
@@ -259,6 +260,10 @@ async def chat_completions(
     considered = 0
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for record in candidates:
+            if looks_like_site_password_key(
+                label=record.label, provider=record.provider, base_url=record.base_url
+            ):
+                continue
             considered += 1
             breaker = get_circuit_breaker(record.provider)
             if not breaker.acquire_probe_slot():
@@ -456,6 +461,10 @@ async def prepare_chat_stream(
 
     try:
         for record in candidates:
+            if looks_like_site_password_key(
+                label=record.label, provider=record.provider, base_url=record.base_url
+            ):
+                continue
             considered += 1
             breaker = get_circuit_breaker(record.provider)
             if not breaker.acquire_probe_slot():
