@@ -1,111 +1,188 @@
 import Link from "next/link";
 import {
   Activity,
+  AppWindow,
+  Boxes,
+  ChevronRight,
+  GitBranch,
   KeyRound,
+  KeySquare,
   Network,
   Rocket,
-  Route,
   Server,
+  Settings,
   Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Waypoints,
+  type LucideIcon,
 } from "lucide-react";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { Panel } from "@/components/ui/Panel";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
-import { cn } from "@/lib/utils";
+import { OverviewStatus } from "./OverviewStatus";
 
-const LINKS = [
+type Destination = { href: string; title: string; body: string; icon: LucideIcon };
+
+type Group = { id: string; title: string; description: string; links: readonly Destination[] };
+
+const GROUPS: readonly Group[] = [
   {
-    href: "/detect",
-    title: "Detect",
-    body: "Host inventory and path-trace. Live vs mock is always labeled.",
-    icon: Activity,
+    id: "custody",
+    title: "Keys and custody",
+    description: "Store keys once, check they work, hand them out safely.",
+    links: [
+      {
+        href: "/vault",
+        title: "Vault",
+        body: "Every stored key, its health check, fallback order and reveal.",
+        icon: KeyRound,
+      },
+      {
+        href: "/keys",
+        title: "Keys",
+        body: "Get a Cortex key, bring your own, or add free provider keys.",
+        icon: KeySquare,
+      },
+      {
+        href: "/keys#free",
+        title: "Get free keys",
+        body: "A short checklist: register a free provider, then save its key.",
+        icon: Sparkles,
+      },
+      {
+        href: "/grant",
+        title: "App grants",
+        body: "A local app asked for a key. Match its code, then grant it.",
+        icon: AppWindow,
+      },
+    ],
   },
   {
-    href: "/vault",
-    title: "Vault",
-    body: "Encrypted API keys — one-stop custody against OpenMW FastAPI.",
-    icon: KeyRound,
+    id: "models",
+    title: "Models and routing",
+    description: "Which providers you can use and how requests reach them.",
+    links: [
+      {
+        href: "/providers",
+        title: "Providers",
+        body: "Paste a provider key once. OpenVault tests it, then stores it.",
+        icon: Boxes,
+      },
+      {
+        href: "/freeroute",
+        title: "FreeRoute",
+        body: "The pooled gateway Cortex uses, with role routing and spend caps.",
+        icon: Waypoints,
+      },
+      {
+        href: "/engine",
+        title: "Engine",
+        body: "Models you can run, grouped by providers whose keys pass checks.",
+        icon: Server,
+      },
+    ],
   },
   {
-    href: "/keys#free",
-    title: "Get free keys",
-    body: "Groq-first checklist in openvault app. Register, paste-to-save, env ingest. One vault.",
-    icon: KeyRound,
+    id: "ship",
+    title: "Build and ship",
+    description: "Deploy from this machine, with a policy check before anything leaves.",
+    links: [
+      {
+        href: "/ship",
+        title: "Ship",
+        body: "Pick a folder or GitHub repo. OpenVault detects the stack and deploys.",
+        icon: Rocket,
+      },
+      {
+        href: "/ship/cicd",
+        title: "CI/CD",
+        body: "Plan and run FreeBuild jobs, on this machine first.",
+        icon: GitBranch,
+      },
+      {
+        href: "/gate",
+        title: "Gate",
+        body: "Run a policy check on demand. It never runs on its own.",
+        icon: Shield,
+      },
+    ],
   },
   {
-    href: "/keys",
-    title: "Keys",
-    body: "Cortex API key, BYOK, free register + install. One vault.",
-    icon: KeyRound,
+    id: "system",
+    title: "This computer",
+    description: "Hardware, local peers and how OpenVault is set up here.",
+    links: [
+      {
+        href: "/detect",
+        title: "Detect",
+        body: "Hardware for running models, and where data slows down. Live or demo is always labeled.",
+        icon: Activity,
+      },
+      {
+        href: "/system",
+        title: "Control",
+        body: "Bind policy and the plan catalog for this install.",
+        icon: SlidersHorizontal,
+      },
+      {
+        href: "/peers",
+        title: "Peers",
+        body: "Handshake between OpenVault, Cortex and OpenIDE.",
+        icon: Network,
+      },
+      {
+        href: "/settings",
+        title: "Settings",
+        body: "Clipboard watch, admin access, theme and connection details.",
+        icon: Settings,
+      },
+    ],
   },
-  {
-    href: "/freeroute",
-    title: "FreeRoute",
-    body: "Pooled spend hops, JWKS bind kids, register deep-links.",
-    icon: Route,
-  },
-  {
-    href: "/ship",
-    title: "Ship",
-    body: "Pick a folder or GitHub repo → auto-detect stack → deploy.",
-    icon: Rocket,
-  },
-  {
-    href: "/engine",
-    title: "Engine",
-    body: "Models grouped by provider whose keys pass precheck.",
-    icon: Server,
-  },
-  {
-    href: "/peers",
-    title: "Peers",
-    body: "OpenVault <-> Cortex <-> OpenIDE mesh handshake.",
-    icon: Network,
-  },
-  {
-    href: "/grant",
-    title: "Grant",
-    body: "A local app asked for a key. Open this, match the code, Grant.",
-    icon: KeyRound,
-  },
-  {
-    href: "/gate",
-    title: "Gate",
-    body: "Policy check on demand — never auto-fires on mount.",
-    icon: Shield,
-  },
-] as const;
+];
 
 export default function HomePage() {
   return (
     <PageContainer>
       <PageHeader
-        title="OpenVault"
-        description="Custody · ship · gate · mesh. One app on :3010."
+        title="Overview"
+        description="Your local AI vault. Keys, routing, shipping and the policy gate, all on this computer."
       />
       <VaultSealBar />
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {LINKS.map((item) => {
-          const Icon = item.icon;
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              data-glass
-              className={cn(
-                "group rounded-2xl border border-border bg-card p-5 transition-colors",
-                "hover:border-foreground/20 hover:bg-accent/40",
-              )}
-            >
-              <div className="mb-3 flex items-center gap-2 text-foreground">
-                <Icon className="size-4 text-muted-foreground transition-colors group-hover:text-foreground" />
-                <h2 className="text-sm font-semibold tracking-tight">{item.title}</h2>
-              </div>
-              <p className="text-sm leading-relaxed text-muted-foreground">{item.body}</p>
-            </Link>
-          );
-        })}
+      <OverviewStatus />
+
+      <div className="mt-8 grid gap-6 lg:grid-cols-2">
+        {GROUPS.map((group) => (
+          <Panel
+            key={group.id}
+            flush
+            title={group.title}
+            description={group.description}
+            className="overflow-hidden"
+          >
+            {group.links.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  className="group flex items-center gap-3 px-6 py-3.5 transition-colors hover:bg-accent/40 focus-visible:bg-accent/40 focus-visible:outline-none"
+                >
+                  <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    <Icon className="size-4" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-medium text-foreground">{item.title}</span>
+                    <span className="block text-xs text-muted-foreground">{item.body}</span>
+                  </span>
+                  <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+                </Link>
+              );
+            })}
+          </Panel>
+        ))}
       </div>
     </PageContainer>
   );

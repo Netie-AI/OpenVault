@@ -26,7 +26,7 @@ export function PageContainer({
   const inner = (
     <div
       className={cn(
-        "max-w-[1600px] mx-auto px-6 lg:px-8 pt-[var(--ov-topbar-h)] pb-10",
+        "max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 pt-[calc(var(--ov-topbar-h)+1.5rem)] pb-10",
         className,
       )}
     >
