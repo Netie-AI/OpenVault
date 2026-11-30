@@ -102,12 +102,36 @@ export const FREE_KEYS_ONBOARD: readonly FreeKeyOnboardRow[] = [
   },
 ];
 
+/**
+ * One plain line per provider for the wizard row. The server `notes` are
+ * written for engineers, so the wizard shows these and keeps the notes under
+ * Technical details.
+ */
+export const FREE_KEY_HINTS: Readonly<Record<string, string>> = {
+  groq: "Fast and free. OpenVault needs this one first.",
+  google: "A free key from Google. Keys that start with AQ. or AIza both work.",
+  openrouter: "Lets you use the free models on OpenRouter.",
+  cerebras: "Free trial. Signup may ask for a card.",
+  mistral: "Signup often asks for a phone number or billing details.",
+  huggingface: "Use an access token from your Hugging Face account settings.",
+  cloudflare: "Needs your Cloudflare account ID as well as an API token.",
+};
+
+export function freeKeyHint(id: string): string {
+  return FREE_KEY_HINTS[id] ?? "";
+}
+
 const ACCOUNT_ID_RE = /^[A-Fa-f0-9]{32}$/;
 
 export function composeCloudflareWorkersAiBase(accountId: string): string {
   const aid = accountId.trim();
+  if (!aid) {
+    throw new Error("Enter your Cloudflare account ID first. It is on your Cloudflare dashboard.");
+  }
   if (!ACCOUNT_ID_RE.test(aid)) {
-    throw new Error("Cloudflare Account ID must be the dashboard account id (not an API token)");
+    throw new Error(
+      "That is not a Cloudflare account ID. Copy the 32-character Account ID from your Cloudflare dashboard, not the API token.",
+    );
   }
   return CF_WORKERS_AI_BASE_TEMPLATE.replace("{ACCOUNT_ID}", aid);
 }

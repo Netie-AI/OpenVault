@@ -116,7 +116,7 @@ export function renderPage(path: KeyPath, view: SubscribeView & ByokView = {}): 
   <main>
     <nav>
       <a href="/subscribe" ${path === "subscribe" ? 'aria-current="page"' : ""}>Subscribe</a>
-      <a href="/byok" ${path === "byok" ? 'aria-current="page"' : ""}>Bring your key</a>
+      <a href="/byok" ${path === "byok" ? 'aria-current="page"' : ""}>Your own key</a>
       <a href="/free" ${path === "free" ? 'aria-current="page"' : ""}>Free keys</a>
     </nav>
     ${body}
