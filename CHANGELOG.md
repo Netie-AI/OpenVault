@@ -11,6 +11,22 @@ Append-only. Never edited, only added to. Newest first.
 - Console: the loopback middleware attaches the file token for GET on the `/ov-api` prefix for the newly closed paths. Key, secret, vault and PAT roots keep the session-token rule.
 - Not deployed. The live :5000 process is unchanged until a founder-approved redeploy. Callers that read `/api/usage` with no credential (DMS `scripts/verify/grade52.py`, `scripts/bench_matrix.py`) must send `X-OpenVault-Admin` or an `ov_` key before that redeploy.
 
+## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
+
+- A paid hop with no `daily_usd` or `monthly_usd` on the vault key or the caller is 402 `paid_default` (`reason: budget_exceeded`), including when the request omits `role`. Before, that request took the pool walk and the hop served with no ceiling. Cap numbers are unchanged. A key that has a cap still serves while it is under that cap.
+- When a budget refusal is skipped and a later hop serves, the response sets `served_downgraded` true, plus `downgraded_from` and `downgraded_to` (`provider/model`). The same values are response headers (`X-OpenVault-Served-Downgraded`, `X-OpenVault-Downgraded-From`, `X-OpenVault-Downgraded-To`) and columns on `usage_events` and `route_spend`. A response that was not downgraded omits them. Streams put the fields on each `data:` object.
+- An unpriced paid model is refused and recorded as `cost_unknown`. The chat body uses that string. The ledger stores `cost_status=cost_unknown` and SQL NULL in `est_cost_usd`, so the cap sum does not treat the missing price as $0. A known-price refusal that spent nothing stays `0.0`.
+- No key material, vault seal, or bind address changes. Older `keys.db` files gain the new columns on open.
+
+## 2026-11-28 - Patched next, electron, and the server lock (Refs READY-05)
+
+- `apps/web` `next` 16.3.8 -> 16.4.5. npm audit before: 1 critical, 0 high (total 1). After: 0.
+- `apps/shell` `electron` 35.7.5 -> 42.11.16. npm audit before: 2 high (electron, extract-zip). After: 0. Shell source is unchanged.
+- OpenMW pip-audit before: 83 known vulnerabilities in 5 packages (anyio 4.14.0, certifi 2026.6.17, cryptography 49.0.0, filelock 3.29.4, pillow 12.2.0). After: 0 (anyio 4.14.2, certifi 2026.10.18, cryptography 50.0.0, filelock 4.2.1, pillow 13.0.0).
+- filelock 4.2.1 and pillow 13.0.0 require Python >=3.11, so the OpenMW floor moves from `>=3.10` to `>=3.11`. The root nvme-sentinel package still supports 3.10.
+- CI job `audit` runs `scripts/ci_audit.py` and fails on high or critical. `security/audit-ignore.txt` is the ignore list. It is empty: every finding had a patched release.
+- Auth, routing, key storage, and limits are unchanged.
+
 ## 2026-11-27 - FreeRoute service tier and limiter limited_by (Refs OV-FREEROUTE-TIER-429-01)
 
 - `DEFAULT_TIERS` gains `service`, the same request and token budget as `pro` (120 rpm / 400,000 tpm). A shared serving key uses this tier. `local` stays the unmetered loopback tier. No existing key's tier is changed here. Spend caps and prices are unchanged.
