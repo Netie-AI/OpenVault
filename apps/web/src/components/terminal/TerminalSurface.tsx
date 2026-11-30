@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef } from "react";
 import type { RefObject } from "react";
-import type { Terminal } from "@xterm/xterm";
+import type { ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
 type TerminalTheme = "light" | "dark";
@@ -10,15 +10,21 @@ type TerminalTheme = "light" | "dark";
 interface TerminalSurfaceProps {
   /** Hand in a ref to write into the terminal from outside (SSE log frames). */
   terminalRef?: RefObject<Terminal | null>;
+  /** Fires once xterm exists. Bytes written before this have nowhere to go. */
   onReady?: (terminal: Terminal) => void;
   className?: string;
+  /**
+   * Fallback palette when the page's colour scheme cannot be read. The real
+   * colours come from the CSS tokens on <html>, so every skin matches.
+   */
   theme?: TerminalTheme;
 }
 
-const lightTheme = {
+/** ANSI palettes. Background and foreground are replaced by the page tokens. */
+const lightPalette: ITheme = {
   background: "#ffffff",
   foreground: "#1a1a1a",
-  cursor: "#000000",
+  cursor: "#1a1a1a",
   cursorAccent: "#ffffff",
   selectionBackground: "#d1d5da",
   black: "#1a1a1a",
@@ -39,10 +45,10 @@ const lightTheme = {
   brightWhite: "#1a1a1a",
 };
 
-const darkTheme = {
+const darkPalette: ITheme = {
   background: "#000000",
   foreground: "#cccccc",
-  cursor: "#ffffff",
+  cursor: "#cccccc",
   cursorAccent: "#000000",
   selectionBackground: "#444444",
   black: "#000000",
@@ -63,14 +69,39 @@ const darkTheme = {
   brightWhite: "#e5e5e5",
 };
 
-function themeFor(mode: TerminalTheme) {
-  return mode === "light" ? lightTheme : darkTheme;
+/**
+ * Build the xterm theme from the live page tokens. xterm needs concrete
+ * colours, not `var(--x)`, so they are read with getComputedStyle at the time
+ * the theme is applied.
+ */
+function readTheme(fallback: TerminalTheme): ITheme {
+  if (typeof document === "undefined") {
+    return fallback === "light" ? lightPalette : darkPalette;
+  }
+  const root = document.documentElement;
+  const styles = getComputedStyle(root);
+  const scheme = `${root.style.colorScheme || ""} ${styles.colorScheme || ""}`;
+  const dark = scheme.includes("dark") ? true : scheme.includes("light") ? false : fallback === "dark";
+  const palette = dark ? darkPalette : lightPalette;
+  const token = (name: string) => styles.getPropertyValue(name).trim();
+  const background = token("--background") || palette.background;
+  const foreground = token("--foreground") || palette.foreground;
+  return {
+    ...palette,
+    background,
+    foreground,
+    cursor: background,
+    cursorAccent: background,
+    selectionBackground: token("--muted") || palette.selectionBackground,
+  };
 }
 
 /**
  * xterm host. The library and its addons touch `window` at module scope, so
  * they are imported dynamically inside the effect — a static import breaks the
  * server render of any page that mounts this.
+ *
+ * The terminal is a read-only log: no stdin, no blinking cursor.
  */
 const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   terminalRef,
@@ -81,6 +112,14 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   const containerRef = useRef<HTMLDivElement>(null);
   const internalTerminalRef = useRef<Terminal | null>(null);
   const targetRef = terminalRef ?? internalTerminalRef;
+
+  // Read at creation time, after the async import. Capturing the first
+  // render's props instead would build a light terminal for a dark-mode user,
+  // because the theme provider only resolves the skin after mount.
+  const themeRef = useRef<TerminalTheme>(theme);
+  themeRef.current = theme;
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -97,12 +136,15 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
 
       const terminal = new XTerm({
         fontFamily: "Consolas, ui-monospace, monospace",
-        fontSize: 14,
-        lineHeight: 1.0,
+        fontSize: 13,
+        lineHeight: 1.2,
         letterSpacing: 0,
-        theme: themeFor(theme),
-        cursorBlink: true,
-        scrollback: 1000,
+        theme: readTheme(themeRef.current),
+        cursorBlink: false,
+        cursorStyle: "bar",
+        cursorInactiveStyle: "none",
+        disableStdin: true,
+        scrollback: 5000,
         convertEol: true,
       });
       const fitAddon = new FitAddon();
@@ -137,10 +179,24 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
       resizeObserver.observe(containerElement);
       window.addEventListener("resize", fit);
 
-      onReady?.(terminal);
+      // Follow skin changes. The theme provider sets `data-theme` on <html> in
+      // its own effect, which runs after ours, so watching the attribute is the
+      // reliable signal (a prop change alone would read the old tokens).
+      const applyTheme = () => {
+        if (targetRef.current !== terminal) return;
+        terminal.options.theme = readTheme(themeRef.current);
+      };
+      const themeObserver = new MutationObserver(applyTheme);
+      themeObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-theme", "style", "class"],
+      });
+
+      onReadyRef.current?.(terminal);
 
       cleanup = () => {
         resizeObserver.disconnect();
+        themeObserver.disconnect();
         window.removeEventListener("resize", fit);
         terminal.dispose();
         if (targetRef.current === terminal) {
@@ -163,7 +219,11 @@ const TerminalSurface: React.FC<TerminalSurfaceProps> = ({
   useEffect(() => {
     const terminal = targetRef.current;
     if (!terminal) return;
-    terminal.options.theme = themeFor(theme);
+    // Defer one frame so the provider's `data-theme` update has landed.
+    const raf = window.requestAnimationFrame(() => {
+      if (targetRef.current === terminal) terminal.options.theme = readTheme(theme);
+    });
+    return () => window.cancelAnimationFrame(raf);
   }, [theme, targetRef]);
 
   return (

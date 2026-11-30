@@ -34,8 +34,8 @@ export function progressForStep(step: string, stepStatus?: StepStatus): number {
 /** Ordered phases for the build-phases panel. `prepare` is one-time setup. */
 export const BUILD_PHASES: ReadonlyArray<{ id: string; label: string; oneTime?: boolean }> = [
   { id: "prepare", label: "Prepare", oneTime: true },
-  { id: "clone", label: "Clone" },
+  { id: "clone", label: "Get code" },
   { id: "install", label: "Install" },
   { id: "build", label: "Build" },
-  { id: "deploy", label: "Deploy" },
+  { id: "deploy", label: "Publish" },
 ];

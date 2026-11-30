@@ -4,10 +4,12 @@
  * ============================================================================
  * FRAME CONTRACT — `GET /api/ship/engine/{id}/stream` (plan §3, row `/ship/deploy/[id]`)
  * ============================================================================
- * The Python producer has not been written yet. It will be written to match
- * THIS file, so any divergence is a silent, expensive bug: the terminal would
- * simply render nothing and the pane would sit on "Streaming" forever. Both
- * ends are therefore stated here explicitly.
+ * The Python producer is OpenMW/openmw/openvault/ship/stream.py and is written
+ * against THIS file, so any divergence is a silent, expensive bug: the terminal
+ * would simply render nothing and the pane would sit on "Running" forever.
+ * Both ends are therefore stated here explicitly. `useSSEStream` and
+ * `client.ts` both parse through `parseFrames` / `flushFrames` below, so there
+ * is one parser.
  *
  * Transport:
  *   - `text/event-stream`, frames separated by a BLANK LINE (`\n\n`).
@@ -19,9 +21,9 @@
  *     `id:` supplies it (SSE's native Last-Event-ID path).
  *   - Lines starting with `:` are comments/heartbeats and are ignored.
  *   - The producer SHOULD terminate the final frame with a blank line, but this
- *     parser also flushes a trailing frame at stream close — see `flush` in the
- *     consumers. A producer that forgets the trailing newline must not be able
- *     to strand the UI.
+ *     parser also flushes a trailing frame at stream close — see `flushFrames`,
+ *     called by both consumers. A producer that forgets the trailing newline
+ *     must not be able to strand the UI.
  *
  * JSON payload:
  *   { type: "log" | "phase" | "progress" | "complete" | "end" | "error"
