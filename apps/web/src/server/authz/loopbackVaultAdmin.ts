@@ -17,17 +17,25 @@
  * for every request. A DNS-rebinding page sends `Host: evil.example:3010` to
  * 127.0.0.1:3010 and only the Host header differs. (2) is what refuses it.
  *
- * Console writes (save a key, issue the operator Cortex key) also attach, but
- * only when the browser proves the page is the console itself: `Origin` must
- * equal the console origin built from the same loopback `Host`, and
- * `Sec-Fetch-Site`, when sent, must be `same-origin`. The CSRF layer accepts
- * any loopback Origin, so a page on another local port passes CSRF and is
- * refused here. A request with no Origin (curl, a Referer-only form) is refused.
+ * Console admin routes (every key, secret, vault and GitHub-token action the
+ * console page makes, reveal included; founder decision 2026-11-30) also
+ * attach, but only when the browser proves the page is the console itself:
+ *   - a write (POST, PUT, PATCH, DELETE) must send `Origin` equal to the
+ *     console origin built from the same loopback `Host`, and
+ *     `Sec-Fetch-Site`, when sent, must be `same-origin`;
+ *   - a read (GET) must send `Sec-Fetch-Site: same-origin`, because browsers
+ *     omit Origin on a same-origin GET; an Origin, when sent, must match too.
+ * The CSRF layer accepts any loopback Origin, so a page on another local port
+ * passes CSRF and is refused here (its fetches are `same-site`, not
+ * `same-origin`). A request with neither proof (curl, a Referer-only form, a
+ * typed address bar URL, which is `none`) is refused. Page scripts cannot set
+ * Origin or Sec-Fetch-*; a local process can, but it can already read the
+ * admin file itself.
  *
- * The file is not read for any other method or path, and never when the Host
- * header is missing, empty, repeated, or not loopback. A trusted
- * X-Forwarded-For does not count. Other vault and key mutations stay without
- * this header, so they remain 401 unless the caller already presented one.
+ * `/api/apikeys`, `/api/accounts/*` and the `/keys/*` signing routes are not
+ * console routes and never attach. The file is not read for any other method
+ * or path, and never when the Host header is missing, empty, repeated, or not
+ * loopback. A trusted X-Forwarded-For does not count.
  */
 
 import { readFileSync } from "node:fs";
@@ -46,16 +54,34 @@ const BOOTSTRAP: ReadonlyArray<{ method: string; path: string }> = [
   { method: "GET", path: "/api/keys" },
 ];
 
-/** Writes from the console page. Attach also needs a same-origin proof. */
-const CONSOLE_WRITES: ReadonlyArray<{ method: string; path: string }> = [
-  { method: "POST", path: "/api/keys" },
-  { method: "POST", path: "/api/keys/cortex" },
+/** Console admin roots: the root itself and every path under it. */
+const CONSOLE_ROOTS: readonly string[] = [
+  "/api/keys",
+  "/api/secrets",
+  "/api/vault",
+  "/api/keyvault",
 ];
+
+/** Console admin paths matched exactly. */
+const CONSOLE_EXACT: readonly string[] = ["/api/ship/github/pat"];
+
+/**
+ * The console's own Next route that adds a key from a provider card. It is
+ * not under /ov-api; the middleware attaches for it (the route never reads the
+ * admin file) and the route forwards the header to POST /api/keys/cards.
+ */
+export const PROVIDER_CARDS_ROUTE = "/api/provider-cards";
+
+const CONSOLE_READ_METHODS: ReadonlySet<string> = new Set(["GET"]);
+const CONSOLE_WRITE_METHODS: ReadonlySet<string> = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+/** Percent-encoded dot, slash or backslash: refused so no path can climb out of a root. */
+const ENCODED_TRAVERSAL = /%(?:2e|2f|5c)/i;
 
 /** Path after the /ov-api prefix, with no query and no traversal. */
 export function vaultBackendPath(pathname: string): string {
   let raw = (pathname.split("?")[0] ?? pathname).trim();
-  if (!raw || raw.includes("\\") || raw.includes("..")) return "";
+  if (!raw || raw.includes("\\") || raw.includes("..") || ENCODED_TRAVERSAL.test(raw)) return "";
   if (raw.length > 1 && raw.endsWith("/")) raw = raw.slice(0, -1);
   if (raw === "/ov-api") return "/";
   if (raw.startsWith("/ov-api/")) return raw.slice("/ov-api".length) || "/";
@@ -131,8 +157,43 @@ export function isLoopbackVaultBootstrap(method: string, pathname: string): bool
   return matchesRoute(BOOTSTRAP, method, pathname);
 }
 
+/** True for a console admin path (a root, anything under a root, or an exact path). */
+export function isConsoleAdminPath(pathname: string): boolean {
+  const bare = vaultBackendPath(pathname);
+  if (!bare) return false;
+  if (CONSOLE_EXACT.includes(bare)) return true;
+  return CONSOLE_ROOTS.some((root) => bare === root || bare.startsWith(`${root}/`));
+}
+
+/** A console admin read: GET on a console admin path. */
+export function isLoopbackConsoleRead(method: string, pathname: string): boolean {
+  return CONSOLE_READ_METHODS.has(method.toUpperCase()) && isConsoleAdminPath(pathname);
+}
+
+/**
+ * A console admin write: POST, PUT, PATCH or DELETE on a console admin path,
+ * or POST to the console's provider-cards route.
+ */
 export function isLoopbackConsoleWrite(method: string, pathname: string): boolean {
-  return matchesRoute(CONSOLE_WRITES, method, pathname);
+  const verb = method.toUpperCase();
+  if (verb === "POST" && vaultBackendPath(pathname) === PROVIDER_CARDS_ROUTE) return true;
+  return CONSOLE_WRITE_METHODS.has(verb) && isConsoleAdminPath(pathname);
+}
+
+/**
+ * Same-origin proof for a console read. Browsers omit Origin on a same-origin
+ * GET, so Sec-Fetch-Site must say `same-origin`; an Origin, when sent, must
+ * still be this console's. Fails closed.
+ */
+export function consoleReadIsSameOrigin(
+  origin: string | null | undefined,
+  fetchSite: string | null | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
+  if (!hostHeader || !hostHeaderIsLoopback(hostHeader)) return false;
+  if (fetchSite !== "same-origin") return false;
+  if (origin == null) return true;
+  return consoleOriginMatches(origin, fetchSite, hostHeader);
 }
 
 /**
@@ -159,9 +220,9 @@ export interface LoopbackAttachRequest {
   urlHost: string;
   /** Raw request Host header. */
   hostHeader: string | null;
-  /** Raw request Origin header. Needed for console writes only. */
+  /** Raw request Origin header. Needed for console admin routes only. */
   origin?: string | null;
-  /** Raw request Sec-Fetch-Site header. */
+  /** Raw request Sec-Fetch-Site header. Required for console reads. */
   fetchSite?: string | null;
 }
 
@@ -170,6 +231,9 @@ export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
   if (!isLoopbackHost(input.urlHost)) return false;
   if (!hostHeaderIsLoopback(input.hostHeader)) return false;
   if (isLoopbackVaultBootstrap(input.method, input.pathname)) return true;
+  if (isLoopbackConsoleRead(input.method, input.pathname)) {
+    return consoleReadIsSameOrigin(input.origin, input.fetchSite, input.hostHeader);
+  }
   return (
     isLoopbackConsoleWrite(input.method, input.pathname) &&
     consoleOriginMatches(input.origin, input.fetchSite, input.hostHeader)
@@ -220,7 +284,8 @@ export function readLocalAdminToken(
  * Set the upstream admin header. Returns false when the request must stay
  * unauthenticated at this layer. `urlHost` is the middleware URL host and
  * `hostHeader` is the raw request Host header; both must be loopback. Console
- * writes also need `origin` to match (see {@link consoleOriginMatches}).
+ * admin routes also need a same-origin proof (see {@link consoleOriginMatches}
+ * and {@link consoleReadIsSameOrigin}).
  */
 export function applyLoopbackAdminHeader(
   headers: Headers,

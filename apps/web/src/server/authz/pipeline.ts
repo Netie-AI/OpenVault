@@ -159,7 +159,7 @@ export async function runAuthzPipeline(
   // The URL host alone is not a gate: `next start -H 127.0.0.1` builds it from
   // the bind address, so it is loopback for a DNS-rebinding request too. The raw
   // Host header must also be loopback. A spoofed X-Forwarded-For must not load
-  // the admin file. Key saves also need Origin to be this console's origin.
+  // the admin file. Console admin routes also need a same-origin proof.
   const attach = {
     method,
     pathname,
@@ -175,4 +175,31 @@ export async function runAuthzPipeline(
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   applyCorsHeaders(response, request);
   return stampResponse(response, requestId, classification, peerLocality);
+}
+
+/**
+ * The console's provider-cards route (`/api/provider-cards`) is a Next route,
+ * not an /ov-api rewrite, and it must never read the admin file itself. This
+ * attaches the local admin header for it under the same rules as /ov-api
+ * console writes and changes nothing else: the route still runs its own
+ * origin check and forwards the header to POST /api/keys/cards.
+ */
+export function attachLoopbackAdminForConsoleRoute(request: NextRequest): NextResponse {
+  const attach = {
+    method: request.method.toUpperCase(),
+    pathname: request.nextUrl.pathname,
+    urlHost: request.nextUrl.hostname,
+    hostHeader: request.headers.get("host"),
+    origin: request.headers.get("origin"),
+    fetchSite: request.headers.get("sec-fetch-site"),
+  };
+  if (!loopbackAdminAllowed(attach)) return NextResponse.next();
+  const requestHeaders = new Headers(request.headers);
+  for (const trusted of AUTHZ_TRUSTED_HEADERS) {
+    requestHeaders.delete(trusted);
+  }
+  if (!applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() })) {
+    return NextResponse.next();
+  }
+  return NextResponse.next({ request: { headers: requestHeaders } });
 }

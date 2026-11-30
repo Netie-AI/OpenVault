@@ -13,11 +13,14 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 
-import { runAuthzPipeline } from "./pipeline.ts";
+import { attachLoopbackAdminForConsoleRoute, runAuthzPipeline } from "./pipeline.ts";
 import {
   applyLoopbackAdminHeader,
   consoleOriginMatches,
+  consoleReadIsSameOrigin,
   hostHeaderIsLoopback,
+  isConsoleAdminPath,
+  isLoopbackConsoleRead,
   isLoopbackConsoleWrite,
   isLoopbackVaultBootstrap,
   localAdminTokenPath,
@@ -175,7 +178,7 @@ test("apply refuses a non-loopback host and a mutation", () => {
   assert.equal(headers.get("x-openvault-admin"), TOKEN);
 });
 
-test("loopback bootstrap and console key saves attach; other mutations do not", async () => {
+test("loopback bootstrap and console admin routes attach with a same-origin proof", async () => {
   await withTokenFile("token", async () => {
     assert.equal(readLocalAdminToken(), TOKEN);
 
@@ -209,8 +212,17 @@ test("loopback bootstrap and console key saves attach; other mutations do not", 
     const v6 = await call("http://[::1]:3010/ov-api/api/vault/status");
     assert.equal(upstreamAdmin(v6), TOKEN);
 
+    // A read with no Sec-Fetch-Site (curl, an old client) has no proof.
     const secret = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/secret");
     assert.equal(upstreamAdmin(secret), null);
+    // The console page's own fetch says same-origin, so reveal attaches
+    // (founder decision 2026-11-30: reveal included).
+    const reveal = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/secret", "GET", {
+      "sec-fetch-site": "same-origin",
+    });
+    assert.equal(upstreamAdmin(reveal), TOKEN);
+    assertTokenOnlyOnRewrite(reveal, TOKEN);
+    await assertTokenNotInBody(reveal, TOKEN);
     // Saving a key from the console page itself attaches (same-origin Origin).
     const create = await call("http://127.0.0.1:3010/ov-api/api/keys", "POST", {
       origin: "http://127.0.0.1:3010",
@@ -219,28 +231,36 @@ test("loopback bootstrap and console key saves attach; other mutations do not", 
     assert.equal(upstreamAdmin(create), TOKEN);
     assertTokenOnlyOnRewrite(create, TOKEN);
     await assertTokenNotInBody(create, TOKEN);
+    // Every other console admin write from the console page attaches too
+    // (founder decision 2026-11-30; before it these stayed without a header).
     const rotate = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/rotate", "POST", {
       origin: "http://127.0.0.1:3010",
       "content-type": "application/json",
     });
-    assert.equal(upstreamAdmin(rotate), null);
+    assert.equal(upstreamAdmin(rotate), TOKEN);
     const lock = await call("http://127.0.0.1:3010/ov-api/api/vault/lock", "POST", {
       origin: "http://127.0.0.1:3010",
     });
-    assert.equal(upstreamAdmin(lock), null);
+    assert.equal(upstreamAdmin(lock), TOKEN);
     const register = await call(
       "http://127.0.0.1:3010/ov-api/api/vault/webauthn/register/begin",
       "POST",
       { origin: "http://127.0.0.1:3010" },
     );
-    assert.equal(upstreamAdmin(register), null);
+    assert.equal(upstreamAdmin(register), TOKEN);
+    const removed = await call("http://127.0.0.1:3010/ov-api/api/keys/abc", "DELETE", {
+      origin: "http://127.0.0.1:3010",
+      "sec-fetch-site": "same-origin",
+    });
+    assert.equal(upstreamAdmin(removed), TOKEN);
+    assertTokenOnlyOnRewrite(removed, TOKEN);
 
     const overwritten = await call("http://127.0.0.1:3010/ov-api/api/vault/status", "GET", {
       "x-openvault-admin": CALLER,
     });
     assert.equal(upstreamAdmin(overwritten), TOKEN);
-    // A mutation outside the attach lists keeps the caller's own header.
-    const kept = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/revoke", "POST", {
+    // A mutation outside the console admin paths keeps the caller's own header.
+    const kept = await call("http://127.0.0.1:3010/ov-api/api/apikeys/abc/revoke", "POST", {
       origin: "http://127.0.0.1:3010",
       "x-openvault-admin": CALLER,
     });
@@ -255,20 +275,148 @@ test("loopback bootstrap and console key saves attach; other mutations do not", 
   });
 });
 
-test("console write paths are exact", () => {
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys"), true);
-  assert.equal(isLoopbackConsoleWrite("post", "/api/keys/"), true);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/cortex"), true);
-  assert.equal(isLoopbackConsoleWrite("GET", "/ov-api/api/keys/cortex"), false);
-  assert.equal(isLoopbackConsoleWrite("PUT", "/ov-api/api/keys"), false);
-  assert.equal(isLoopbackConsoleWrite("PATCH", "/ov-api/api/keys/abc"), false);
-  assert.equal(isLoopbackConsoleWrite("DELETE", "/ov-api/api/keys/abc"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/rotate"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/precheck"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/cortex/extra"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/../keys"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/secrets"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/lock"), false);
+test("console admin paths are the four roots, their sub-paths and the GitHub token path", () => {
+  for (const [method, route] of [
+    ["POST", "/ov-api/api/keys"],
+    ["post", "/api/keys/"],
+    ["POST", "/ov-api/api/keys/cortex"],
+    ["PUT", "/ov-api/api/keys"],
+    ["PATCH", "/ov-api/api/keys/abc"],
+    ["DELETE", "/ov-api/api/keys/abc"],
+    ["POST", "/ov-api/api/keys/abc/rotate"],
+    ["POST", "/ov-api/api/keys/abc/revoke"],
+    ["POST", "/ov-api/api/keys/abc/precheck"],
+    ["POST", "/ov-api/api/keys/precheck-all"],
+    ["POST", "/ov-api/api/secrets"],
+    ["POST", "/ov-api/api/secrets/passwords"],
+    ["DELETE", "/ov-api/api/secrets/abc"],
+    ["POST", "/ov-api/api/vault/lock"],
+    ["POST", "/ov-api/api/vault/passphrase"],
+    ["POST", "/ov-api/api/vault/webauthn/register/begin"],
+    ["POST", "/ov-api/api/vault/ingest-env"],
+    ["POST", "/ov-api/api/ship/github/pat"],
+    ["DELETE", "/ov-api/api/ship/github/pat"],
+    ["POST", "/api/provider-cards"],
+  ]) {
+    assert.equal(isLoopbackConsoleWrite(method, route), true, `${method} ${route}`);
+  }
+  for (const [method, route] of [
+    ["GET", "/ov-api/api/keys/abc/secret"],
+    ["GET", "/ov-api/api/keys/abc/health"],
+    ["GET", "/ov-api/api/keys/packs"],
+    ["GET", "/ov-api/api/secrets"],
+    ["GET", "/ov-api/api/secrets/abc/reveal"],
+    ["GET", "/ov-api/api/vault/env-scan"],
+    ["GET", "/ov-api/api/keyvault/snapshot"],
+  ]) {
+    assert.equal(isLoopbackConsoleRead(method, route), true, `${method} ${route}`);
+    assert.equal(isLoopbackConsoleWrite(method, route), false, `${method} ${route}`);
+  }
+  // Not console paths, a prefix trick, traversal (plain or encoded), odd verbs.
+  for (const [method, route] of [
+    ["POST", "/ov-api/api/apikeys"],
+    ["POST", "/ov-api/api/apikeys/abc/revoke"],
+    ["POST", "/ov-api/api/accounts/acct/keys"],
+    ["POST", "/ov-api/api/accounts/acct/cortex-key"],
+    ["POST", "/ov-api/keys/services"],
+    ["POST", "/ov-api/keys/intermediate"],
+    ["POST", "/ov-api/api/keysx"],
+    ["POST", "/ov-api/api/vaultx/lock"],
+    ["POST", "/ov-api/api/ship/github"],
+    ["POST", "/ov-api/api/ship/github/pat/extra"],
+    ["POST", "/ov-api/api/keys/../apikeys"],
+    ["POST", "/ov-api/api/keys/%2e%2e/apikeys"],
+    ["POST", "/ov-api/api/keys/%2E%2E%2Fapikeys"],
+    ["POST", "/ov-api/api/keys/abc%2Fsecret"],
+    ["POST", "/ov-api/api/keys/abc%5csecret"],
+    ["HEAD", "/ov-api/api/keys/abc/secret"],
+    ["OPTIONS", "/ov-api/api/keys"],
+    ["GET", "/api/provider-cards"],
+    ["PUT", "/api/provider-cards"],
+  ]) {
+    assert.equal(isLoopbackConsoleWrite(method, route), false, `${method} ${route}`);
+    assert.equal(isLoopbackConsoleRead(method, route), false, `${method} ${route}`);
+  }
+  assert.equal(isConsoleAdminPath("/ov-api/api/keys/%2e%2e/apikeys"), false);
+  assert.equal(vaultBackendPath("/ov-api/api/keys/%2F"), "");
+});
+
+test("a console read needs Sec-Fetch-Site same-origin and a matching Origin when sent", () => {
+  const host = "127.0.0.1:3010";
+  assert.equal(consoleReadIsSameOrigin(null, "same-origin", host), true);
+  assert.equal(consoleReadIsSameOrigin(undefined, "same-origin", host), true);
+  assert.equal(consoleReadIsSameOrigin("http://127.0.0.1:3010", "same-origin", host), true);
+  // Another local port is same-site, not same-origin; a typed URL is none.
+  for (const site of [null, undefined, "", "same-site", "cross-site", "none", "SAME-ORIGIN"]) {
+    assert.equal(consoleReadIsSameOrigin(null, site, host), false, String(site));
+  }
+  for (const origin of ["http://127.0.0.1:8080", "http://localhost:3010", "http://evil.example", "null"]) {
+    assert.equal(consoleReadIsSameOrigin(origin, "same-origin", host), false, origin);
+  }
+  for (const badHost of [null, "", "evil.example:3010", "127.0.0.1:3010, evil.example"]) {
+    assert.equal(consoleReadIsSameOrigin(null, "same-origin", badHost), false, String(badHost));
+  }
+});
+
+test("a console read from anything but the console page never gets the admin header", async () => {
+  await withTokenFile("token", async () => {
+    const url = "http://127.0.0.1:3010/ov-api/api/secrets/abc/reveal";
+    for (const headers of [
+      {},
+      { "sec-fetch-site": "same-site", origin: "http://127.0.0.1:8080" },
+      { "sec-fetch-site": "same-site" },
+      { "sec-fetch-site": "cross-site", origin: "http://evil.example" },
+      { "sec-fetch-site": "none" },
+      { "sec-fetch-site": "same-origin", origin: "http://127.0.0.1:8080" },
+      { referer: "http://127.0.0.1:3010/vault" },
+    ] as Array<Record<string, string>>) {
+      const res = await call(url, "GET", headers);
+      assert.equal(upstreamAdmin(res), null, JSON.stringify(headers));
+      assertTokenNowhere(res, TOKEN);
+      await assertTokenNotInBody(res, TOKEN);
+    }
+    const ok = await call(url, "GET", { "sec-fetch-site": "same-origin" });
+    assert.equal(upstreamAdmin(ok), TOKEN);
+    assertTokenOnlyOnRewrite(ok, TOKEN);
+    await assertTokenNotInBody(ok, TOKEN);
+  });
+});
+
+test("the provider-cards route gets the admin header only from the console page", async () => {
+  await withTokenFile("token", async () => {
+    const url = "http://127.0.0.1:3010/api/provider-cards";
+    const send = (method: string, headers: Record<string, string>) =>
+      attachLoopbackAdminForConsoleRoute(
+        new NextRequest(url, { method, headers: { host: "127.0.0.1:3010", ...headers } }),
+      );
+    const ok = send("POST", { origin: "http://127.0.0.1:3010", "sec-fetch-site": "same-origin" });
+    assert.equal(upstreamAdmin(ok), TOKEN);
+    assertTokenOnlyOnRewrite(ok, TOKEN);
+    // The page's pasted token is replaced by the file token, as on /ov-api.
+    const pasted = send("POST", { origin: "http://127.0.0.1:3010", "x-openvault-admin": CALLER });
+    assert.equal(upstreamAdmin(pasted), TOKEN);
+    for (const headers of [
+      {},
+      { origin: "http://127.0.0.1:8080" },
+      { origin: "http://127.0.0.1:3010", "sec-fetch-site": "same-site" },
+      { origin: "http://evil.example" },
+      { referer: "http://127.0.0.1:3010/providers" },
+    ] as Array<Record<string, string>>) {
+      const res = send("POST", headers);
+      assert.equal(upstreamAdmin(res), null, JSON.stringify(headers));
+      assertTokenNowhere(res, TOKEN);
+    }
+    const get = send("GET", { "sec-fetch-site": "same-origin" });
+    assert.equal(upstreamAdmin(get), null);
+    const rebind = attachLoopbackAdminForConsoleRoute(
+      new NextRequest(url, {
+        method: "POST",
+        headers: { host: "evil.example:3010", origin: "http://evil.example:3010" },
+      }),
+    );
+    assert.equal(upstreamAdmin(rebind), null);
+    assertTokenNowhere(rebind, TOKEN);
+  });
 });
 
 test("console origin must equal the loopback Host it was sent to", () => {
@@ -580,15 +728,22 @@ test("a non-loopback Host on the bound URL never gets the admin header", async (
       ["GET", "/ov-api/api/keys"],
       ["POST", "/ov-api/api/keys"],
       ["POST", "/ov-api/api/keys/cortex"],
+      ["GET", "/ov-api/api/keys/abc/secret"],
+      ["GET", "/ov-api/api/secrets/abc/reveal"],
+      ["POST", "/ov-api/api/vault/lock"],
+      ["DELETE", "/ov-api/api/keys/abc"],
+      ["POST", "/ov-api/api/ship/github/pat"],
     ];
-    assert.equal(routes.length, 7);
+    assert.equal(routes.length, 12);
 
     for (const host of hostile) {
       for (const [method, route] of routes) {
+        // A rebinding page's own fetches are same-origin to the browser, so
+        // reads carry that proof here and only the Host gate can refuse them.
         const res = await call(
           `${BOUND_URL}${route}`,
           method,
-          method === "GET" ? { host } : { ...forged, host },
+          method === "GET" ? { host, "sec-fetch-site": "same-origin" } : { ...forged, host },
         );
         assert.equal(upstreamAdmin(res), null, `${method} ${route} host=${host}`);
         assertTokenNowhere(res, TOKEN);
@@ -627,7 +782,7 @@ test("a request with no Host header never gets the admin header", async () => {
   });
 });
 
-test("a loopback Host on the bound URL attaches for bootstrap routes and console saves", async () => {
+test("a loopback Host on the bound URL attaches for bootstrap and console admin routes", async () => {
   await withTokenFile("token", async () => {
     for (const host of ["127.0.0.1:3010", "localhost:3010", "[::1]:3010", "LOCALHOST:3010"]) {
       const post = { host, origin: BOUND_URL, "content-type": "application/json" };
@@ -640,6 +795,11 @@ test("a loopback Host on the bound URL attaches for bootstrap routes and console
         // Writes need Origin to be the page the browser loaded from this Host.
         ["POST", "/ov-api/api/keys", { ...post, origin: `http://${host}` }],
         ["POST", "/ov-api/api/keys/cortex", { ...post, origin: `http://${host}` }],
+        ["POST", "/ov-api/api/vault/lock", { ...post, origin: `http://${host}` }],
+        ["PATCH", "/ov-api/api/keys/abc", { ...post, origin: `http://${host}` }],
+        // Reads need the browser's same-origin fetch proof.
+        ["GET", "/ov-api/api/keys/abc/secret", { host, "sec-fetch-site": "same-origin" }],
+        ["GET", "/ov-api/api/vault/env-scan", { host, "sec-fetch-site": "same-origin" }],
       ];
       for (const [method, route, headers] of cases) {
         const res = await call(`${BOUND_URL}${route}`, method, headers);
