@@ -16,6 +16,7 @@ import structlog
 
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import CircuitBreaker, get_circuit_breaker
+from openmw.openvault.vault import anthropic_messages
 from openmw.openvault.vault.budget import (
     BudgetDecision,
     estimate_tokens_for_body,
@@ -54,6 +55,7 @@ from openmw.openvault.vault.route_policy import (
     BUDGET_ERROR_TYPE,
     BudgetBlock,
     SpendGuard,
+    downgrade_of,
     requested_completions,
     usage_pair,
 )
@@ -75,14 +77,68 @@ def _sealed_refusal() -> tuple[int, dict[str, Any]]:
     }
 
 
-def _compat_skip(label: str, provider: str) -> str | None:
-    """Why this hop cannot go through the OpenAI-compat /v1 spend path."""
+_ANTHROPIC_STREAM_UNSUPPORTED = "stream is not supported by the Anthropic adapter yet"
+
+
+def _policy_enables_anthropic(provider: str, role_models: tuple[str, ...] | None) -> bool:
+    """True when this step is an explicit route_policy hop for anthropic.
+
+    A pool walk passes ``role_models is None`` and stays on the historical
+    skip, even if a vault key for anthropic exists. The key is the other half
+    of the gate: ``_vault_candidates`` never builds a hop without one.
+    """
+    return provider == "anthropic" and role_models is not None
+
+
+def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) -> str | None:
+    """Why this hop cannot go through the OpenAI-compat /v1 spend path.
+
+    ``anthropic_enabled`` is set only for an explicit policy hop. The adapter
+    then serves ``/v1/chat/completions``. Every other anthropic candidate keeps
+    the historical skip so a vault key alone does not change the walk.
+    """
     if provider == "anthropic":
+        if anthropic_enabled:
+            return None
         return f"{label}: anthropic chat not via /v1 proxy yet"
     spec = get_provider(provider)
     if spec is not None and not spec.openai_compatible:
         return f"{label}: {spec.name} is not on the OpenAI-compat /v1 spend path"
     return None
+
+
+class _HopResponse:
+    """Status and body after a non-OpenAI hop, with the same reads as ``httpx.Response``."""
+
+    def __init__(self, status_code: int, body: dict[str, Any], headers: dict[str, str]) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._body = body
+        self.text = json.dumps(body) if status_code >= 400 else ""
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+async def _anthropic_hop_response(
+    client: httpx.AsyncClient,
+    secret: str,
+    hop_body: dict[str, Any],
+    model: str,
+) -> _HopResponse:
+    """One Messages call. The key is revealed only inside the adapter header."""
+
+    def _key(bound: str = secret) -> str:
+        return bound
+
+    status, body = await anthropic_messages.call(client, _key, hop_body, default_model=model)
+    headers: dict[str, str] = {}
+    err = body.get("error") if isinstance(body, dict) else None
+    if isinstance(err, dict):
+        retry = err.get("retry_after_s")
+        if isinstance(retry, int):
+            headers["retry-after"] = str(retry)
+    return _HopResponse(status, body, headers)
 
 
 def _is_multimodal(body: dict[str, Any]) -> bool:
@@ -269,6 +325,27 @@ def _stamp_served(
     )
 
 
+def _with_downgrade(
+    trace: HopTrace,
+    spend: SpendGuard | None,
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+) -> dict[str, Any]:
+    """Mark a 200 that served only after a budget refusal. No-op otherwise."""
+    if spend is None:
+        return payload
+    fields = downgrade_of(spend.blocks, provider=provider, model=model)
+    if not fields:
+        return payload
+    trace.note_downgrade(
+        downgraded_from=str(fields["downgraded_from"]),
+        downgraded_to=str(fields["downgraded_to"]),
+    )
+    return {**payload, **fields}
+
+
 def _local_fail_reason(status: int | None, body_text: str, model: str) -> str:
     if status is not None and chat_error_is_model_missing(status, body_text, model):
         return REASON_MODEL_NOT_LOADED
@@ -335,7 +412,10 @@ def _on_model_outcome(
 
     A 429 parks ``(key, model)`` only. The caller parks the whole key once
     every model on this hop has returned 429. A dead model is ejected for
-    this job. 402 and auth quarantine still apply to the key and stop the hop.
+    this job. A provider 402 parks the key and leaves this hop so the walk
+    can try the next one. The request itself is 402 only when every hop is
+    exhausted by a cap. Auth quarantine still applies to the key and leaves
+    the hop.
     """
     if outcome.attempt_class == "success":
         _apply_candidate_outcome(vault, fallback, cand, outcome, "")
@@ -935,22 +1015,31 @@ def _admit_hop(
         max_output=reserved,
         completions=requested_completions(hop_body),
     )
-    # Only a hop that took a hold is bounded. A free hop, or a pool-walk hop with
-    # no cap on it, goes upstream exactly as the caller sent it.
+    # Only a hop that took a hold is bounded. A free hop goes upstream exactly
+    # as the caller sent it. A paid hop with no cap is refused in admit and
+    # never reaches this send.
     if blocked is None and spend.holding:
         _bound_to_reservation(hop_body, reserved, stream=stream)
     return blocked
 
 
 def _sse_stamp(
-    spend: SpendGuard | None, provider: str, model: str
+    spend: SpendGuard | None,
+    provider: str,
+    model: str,
+    extra: dict[str, Any] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Model and provider on every chunk; tokens and cost on the usage chunk."""
+    """Model and provider on every chunk; tokens and cost on the usage chunk.
+
+    ``extra`` is the downgrade stamp, present on every chunk when this response
+    served only after a budget refusal.
+    """
     if spend is None:
         return None
+    added = dict(extra or {})
 
     def stamp(obj: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {"model": model, "provider": provider}
+        out: dict[str, Any] = {"model": model, "provider": provider, **added}
         usage = obj.get("usage")
         if isinstance(usage, dict):
             tokens_in, tokens_out = usage_pair(usage)
@@ -967,7 +1056,11 @@ def _sse_stamp(
 def _budget_refusal(
     trace: HopTrace, spend: SpendGuard, errors: list[str]
 ) -> tuple[int, dict[str, Any]]:
-    """Every hop that could still serve was refused by a cap. Name the first."""
+    """Nothing served, and a cap refused at least one hop. Name the first.
+
+    A single refusal does not end the walk. Callers reach this only after
+    every hop has been considered.
+    """
     trace.error_type = BUDGET_ERROR_TYPE
     body = spend.blocks[0].to_body()
     body["error"]["details"] = errors
@@ -1091,6 +1184,32 @@ def _ledger_attempt(
         log.warning("openvault_hop_attempt_ledger_failed", key_ref=key_id[:8])
 
 
+def _note_budget_skip(
+    vault: KeyVault,
+    *,
+    request_id: str,
+    cand: ProxyCandidate,
+    model: str,
+    blocked: BudgetBlock,
+    errors: list[str],
+) -> None:
+    """One hop refused by a cap. Record it and let the walk try the next hop.
+
+    The detail line is the same text the 402 body already carries. The ledger
+    row keeps the cap name only, so a later hop can still serve.
+    """
+    errors.append(f"{cand.label}: {blocked.cap} refuses {model}")
+    _ledger_attempt(
+        vault,
+        request_id=request_id,
+        key_id=cand.key_id,
+        model=model,
+        status="402",
+        started=time.perf_counter(),
+        reason=blocked.cap,
+    )
+
+
 async def chat_completions(
     vault: KeyVault,
     fallback: FallbackManager,
@@ -1155,7 +1274,8 @@ async def chat_completions(
 
             url = f"{base}/chat/completions"
             headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
-            skip = _compat_skip(cand.label, cand.provider)
+            anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
+            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
             if skip is not None:
                 errors.append(skip)
                 continue
@@ -1215,7 +1335,14 @@ async def chat_completions(
                 blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
                 if blocked is not None:
                     other_skips += 1
-                    errors.append(f"{cand.label}: {blocked.cap} refuses {model}")
+                    _note_budget_skip(
+                        vault,
+                        request_id=request_id,
+                        cand=cand,
+                        model=model,
+                        blocked=blocked,
+                        errors=errors,
+                    )
                     continue
                 _log_budget(cand.provider, model, work.get("max_tokens"), decision)
 
@@ -1224,7 +1351,10 @@ async def chat_completions(
                 _remember_key_use(cand)
                 started = time.perf_counter()
                 try:
-                    resp = await client.post(url, headers=headers, json=hop_body)
+                    if cand.provider == "anthropic":
+                        resp = await _anthropic_hop_response(client, secret, hop_body, model)
+                    else:
+                        resp = await client.post(url, headers=headers, json=hop_body)
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
                     _ledger_attempt(
@@ -1311,7 +1441,10 @@ async def chat_completions(
                         payload: dict[str, Any] | str = resp.json()
                     except Exception:
                         payload = {"raw": resp.text}
-                    return status_code, _stamp_served(payload, cand, model)
+                    stamped = _stamp_served(payload, cand, model)
+                    return status_code, _with_downgrade(
+                        trace, spend, stamped, provider=cand.provider, model=model
+                    )
                 if step == "dead":
                     errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
                     return _non_retryable(
@@ -1415,6 +1548,7 @@ async def prepare_chat_stream(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
+    anthropic_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
     client = httpx.AsyncClient(timeout=timeout_s)
 
@@ -1449,7 +1583,8 @@ async def prepare_chat_stream(
                 errors.append(f"{cand.label}: missing base_url")
                 continue
 
-            skip = _compat_skip(cand.label, cand.provider)
+            anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
+            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
             if skip is not None:
                 errors.append(skip)
                 continue
@@ -1479,6 +1614,13 @@ async def prepare_chat_stream(
             if not models:
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
+                continue
+
+            if cand.provider == "anthropic":
+                # The Messages adapter has no SSE translation. Say so and keep
+                # walking. A walk that can only offer this hop returns 400.
+                errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
+                anthropic_stream_skips += 1
                 continue
 
             limited = 0
@@ -1515,7 +1657,14 @@ async def prepare_chat_stream(
                 blocked = _admit_hop(spend, cand, model, hop_payload, prompt_estimate, stream=True)
                 if blocked is not None:
                     other_skips += 1
-                    errors.append(f"{cand.label}: {blocked.cap} refuses {model}")
+                    _note_budget_skip(
+                        vault,
+                        request_id=request_id,
+                        cand=cand,
+                        model=model,
+                        blocked=blocked,
+                        errors=errors,
+                    )
                     continue
                 _log_budget(cand.provider, model, work.get("max_tokens"), decision)
 
@@ -1643,8 +1792,11 @@ async def prepare_chat_stream(
                 served_provider = cand.provider
                 served_model = model
                 served_local = cand.served_local
+                downgrade = _with_downgrade(
+                    trace, spend, {}, provider=served_provider, model=served_model
+                )
 
-                stamp = _sse_stamp(spend, served_provider, served_model)
+                stamp = _sse_stamp(spend, served_provider, served_model, downgrade)
 
                 async def _byte_iter(
                     response: httpx.Response = resp,
@@ -1702,6 +1854,17 @@ async def prepare_chat_stream(
     if context_blocked and context_blocked == considered:
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
+
+    if anthropic_stream_skips and considered == anthropic_stream_skips:
+        trace.error_type = "openvault_anthropic_unsupported"
+        return 400, {
+            "error": {
+                "message": _ANTHROPIC_STREAM_UNSUPPORTED,
+                "type": "openvault_anthropic_unsupported",
+                "provider": "anthropic",
+                "details": errors,
+            }
+        }
 
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)
