@@ -2,11 +2,54 @@
 
 Append-only. Never edited, only added to. Newest first.
 
-## 2026-10-30 - Claude is an opt-in escalation tier, off by default (F110)
+## 2026-11-30 - Claude opt-in tier: escalate role, output floor, no free Anthropic (F110, Refs #173)
 
-- `role: "escalate"` is accepted. The shipped policy lists no hops for it, so it serves nothing and returns 502 naming "opt-in tier is off". No shipped role list, price or cap names Anthropic.
-- An operator `OPENVAULT_ROUTE_POLICY` file can name an `anthropic` hop in `escalate` (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`). It serves only with a price, a USD cap, and a healthy pooled vault key for provider `anthropic`. A pool walk, a strict pin and `local_only` never reach it. A policy that marks an Anthropic model free does not load.
-- The hop goes through `vault/anthropic_messages.py`, non-streaming. Stream, tools, images and `n > 1` are a typed 400 `openvault_anthropic_unsupported` before any hold or upstream call. An Anthropic hop gets an output floor of 4096 so adaptive thinking cannot truncate the reply, and the hold reserves that floor. Stamps come from the mapped usage. `anthropic` lists its models in the catalog but stays not spendable and in no pool. Contract: `docs/reference/freeroute-role-budget.md`.
+- `role: "escalate"` is accepted and listed in the 422 `allowed` list and the OpenAPI enum. The shipped policy lists no hops for it, so it serves nothing and returns 502 naming "opt-in tier is off". No shipped role list, price or cap names Anthropic.
+- An operator `OPENVAULT_ROUTE_POLICY` file can name an `anthropic` hop in `escalate` (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) or in any other role, as `config/route_policy.claude.json` does. It serves only with a price, a USD cap, and a healthy pooled vault key for provider `anthropic`. A listed anthropic hop with no such key is named in `details`. A pool walk, a strict pin and `local_only` never reach it. A policy that marks an Anthropic model free does not load.
+- A non-streaming request with tools or `n > 1` that reaches an anthropic hop is a typed 400 `openvault_anthropic_unsupported` before any hold or upstream call. `stream: true` keeps the 2026-11-26 rule: the anthropic hop is skipped and a later hop may stream.
+- An Anthropic hop gets an output floor of 4096 tokens, also when the caller named none, so adaptive thinking cannot truncate the reply at the 1024 capped-hop default. The hold reserves that floor. `max_tokens_per_request` below it skips the hop with a named reason. Adding an anthropic key does not send a Bearer probe to `/chat/completions`. Contract: `docs/reference/freeroute-role-budget.md`.
+
+## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
+
+- A paid hop with no `daily_usd` or `monthly_usd` on the vault key or the caller is 402 `paid_default` (`reason: budget_exceeded`), including when the request omits `role`. Before, that request took the pool walk and the hop served with no ceiling. Cap numbers are unchanged. A key that has a cap still serves while it is under that cap.
+- When a budget refusal is skipped and a later hop serves, the response sets `served_downgraded` true, plus `downgraded_from` and `downgraded_to` (`provider/model`). The same values are response headers (`X-OpenVault-Served-Downgraded`, `X-OpenVault-Downgraded-From`, `X-OpenVault-Downgraded-To`) and columns on `usage_events` and `route_spend`. A response that was not downgraded omits them. Streams put the fields on each `data:` object.
+- An unpriced paid model is refused and recorded as `cost_unknown`. The chat body uses that string. The ledger stores `cost_status=cost_unknown` and SQL NULL in `est_cost_usd`, so the cap sum does not treat the missing price as $0. A known-price refusal that spent nothing stays `0.0`.
+- No key material, vault seal, or bind address changes. Older `keys.db` files gain the new columns on open.
+
+## 2026-11-28 - Patched next, electron, and the server lock (Refs READY-05)
+
+- `apps/web` `next` 16.3.8 -> 16.4.5. npm audit before: 1 critical, 0 high (total 1). After: 0.
+- `apps/shell` `electron` 35.7.5 -> 42.11.16. npm audit before: 2 high (electron, extract-zip). After: 0. Shell source is unchanged.
+- OpenMW pip-audit before: 83 known vulnerabilities in 5 packages (anyio 4.14.0, certifi 2026.6.17, cryptography 49.0.0, filelock 3.29.4, pillow 12.2.0). After: 0 (anyio 4.14.2, certifi 2026.10.18, cryptography 50.0.0, filelock 4.2.1, pillow 13.0.0).
+- filelock 4.2.1 and pillow 13.0.0 require Python >=3.11, so the OpenMW floor moves from `>=3.10` to `>=3.11`. The root nvme-sentinel package still supports 3.10.
+- CI job `audit` runs `scripts/ci_audit.py` and fails on high or critical. `security/audit-ignore.txt` is the ignore list. It is empty: every finding had a patched release.
+- Auth, routing, key storage, and limits are unchanged.
+
+## 2026-11-27 - FreeRoute service tier and limiter limited_by (Refs OV-FREEROUTE-TIER-429-01)
+
+- `DEFAULT_TIERS` gains `service`, the same request and token budget as `pro` (120 rpm / 400,000 tpm). A shared serving key uses this tier. `local` stays the unmetered loopback tier. No existing key's tier is changed here. Spend caps and prices are unchanged.
+- A TokenBudgetLimiter 429 writes `limited_by` (`request` or `token`) on the `usage_events` row. An older database gains the column on open. The JSON body still carries it.
+- Operator command, run only in a founder window: `openmw apikey-tier <key_id> service`. It updates only that key's tier column and does not print the token.
+
+## 2026-11-27 - A per-hop 402 tries the next hop (Refs OV-402-FALLTHROUGH-01)
+
+- A role or pool walk that hits `openvault_budget_exceeded` on one hop, including an unpriced model under a cap, or a provider 402, records that hop and tries the next. The request is 402 only when every hop is exhausted, with the same body as before. Prices, caps, and the unpriced-is-paid rule are unchanged.
+
+## 2026-11-27 - DMS Claude example policy, not loaded by default (Refs #169)
+
+- `config/route_policy.claude.json` is the founder DMS serving path (2026-11-27 07:27 SGT). `sql`, `tool`, and `summarize` try `claude-sonnet-5-5` first. `reason`, `grain`, and `ontology` try `claude-opus-5-5` first. Each role then keeps its current free hops on groq, google, openrouter, or nvidia. Prices are the Claude API base rates from <https://platform.claude.com/docs/en/about-claude/pricing>: Sonnet 5.5 $2 / $10 per million tokens, Opus 5.5 $4 / $20. The one spend knob is `caps.callers.dms.daily_usd` = 20.
+- The file loads only when `OPENVAULT_ROUTE_POLICY` points at it. Unset, the shipped `route_policy.json` is the only source and the walk is unchanged. Contract: `docs/reference/freeroute-role-budget.md`.
+
+## 2026-11-26 - Anthropic Messages is an opt-in chat hop (Refs #169)
+
+- `POST /v1/chat/completions` can serve a role hop whose provider is `anthropic` through `OpenMW/openmw/openvault/vault/anthropic_messages.py` (OpenAI chat body to `POST https://api.anthropic.com/v1/messages` and back). The catalog `chat_models` are `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`. `openai_compatible` stays false, so the provider is still not on the pooled spend list.
+- Shipped `route_policy.json` does not name anthropic. With no policy entry the walk is unchanged, including the skip `anthropic chat not via /v1 proxy yet` when an anthropic key sits in the pool. The hop runs only when an override lists that provider and a vault key with `provider: anthropic` exists. The key label is not a gate. The key is the `x-api-key` header and is not logged.
+- #148 caps and stamps apply. An unpriced anthropic model is refused before HTTP. A priced hop needs a daily or monthly USD cap on the key or the caller. 401, 429, and 529 (overload, returned as 503) walk to the next hop. `stream: true` is not translated: a later hop may stream, and an anthropic-only walk returns 400 `openvault_anthropic_unsupported`.
+
+## 2026-10-30 - Role ladders for DMS: grain and ontology, groq/google/openrouter only
+
+- `role` also accepts `grain` and `ontology`. DMS sends these two (`ao_vendor/llm/ov_client.py` role `ontology`, `dms_executor/grain_ai.py` role `grain`). Before ROUTE-ROLE-BUDGET-01 an unknown role was ignored and the default pool walked with `model: "auto"`, so DeepSeek was reachable. Since it, they were 422 `openvault_unknown_role`, so ontology compile and grain AI could not run.
+- `grain`: groq `openai/gpt-oss-20b`, google `gemini-3.1-flash-lite`, openrouter `google/gemma-4-31b-it:free`. `ontology`: groq `openai/gpt-oss-120b`, openrouter `nvidia/nemotron-3-ultra-550b-a55b:free`, google `gemini-3.5-flash`. Only groq, google and openrouter, per the 2026-08-22 DMS pin decision. Any other role is still 422.
 
 ## 2026-10-30 - Localhost unseal without an admin paste (OpenVault #123)
 

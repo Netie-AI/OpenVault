@@ -1,12 +1,12 @@
 """Anthropic Messages API adapter for the OpenAI-shaped chat proxy.
 
-Pure functions plus one async ``call``. Nothing imports this module yet: it is
-not reachable from any route, so no request can be served through it and
-outside models stay off (BANK-03). Wiring and the opt-in gate land after #154
-through ``route_policy.json``.
+Pure functions plus one async ``call``. The proxy imports this only for an
+explicit ``route_policy.json`` hop, and only when a vault key whose provider
+is ``anthropic`` exists. With no such hop the free pins stay the path that
+runs. This module translates; it does not decide whether to run.
 
 Founder decision 2026-10-29: Claude is an opt-in escalation tier. The free pins
-stay the default. This module only translates; it never decides whether to run.
+stay the default.
 
 Request mapping (OpenAI chat body -> ``POST /v1/messages``):
 
@@ -326,8 +326,10 @@ def _unsupported_body(message: str) -> dict[str, Any]:
 def refusal_for(body: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
     """The typed 400 ``call`` would return for this body, or ``None`` if it maps.
 
-    Lets the proxy refuse a request this adapter cannot translate (stream,
-    tools, images, ``n > 1``) before it takes a spend hold or touches the key.
+    Lets the non-streaming proxy path refuse a request this adapter cannot
+    translate (tools, images, ``n > 1``) before it takes a spend hold or touches
+    the key. A stream request never gets here: the stream path skips the
+    anthropic hop and keeps walking.
     """
     try:
         to_anthropic_body(body)

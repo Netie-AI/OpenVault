@@ -52,6 +52,7 @@ _HOSTS = {
     "nvidia": "https://integrate.api.nvidia.com/v1",
     "sea_lion": "https://api.sea-lion.ai/v1",
     "openai": "https://api.openai.com/v1",
+    "deepseek": "https://api.deepseek.com/v1",
 }
 _ALLOWED_PROVIDERS = {"groq", "openrouter", "sambanova", "google", "nvidia", "sea_lion"}
 _BANNED_NAMES = ("deepseek", "kimi", "moonshot", "glm", "z-ai", "minimax", "siliconflow")
@@ -207,6 +208,65 @@ def test_default_policy_maps_every_role_to_free_allowed_models() -> None:
     assert policy.max_tokens_per_request is None
     assert policy.key_caps == {}
     assert policy.caller_caps == {}
+
+
+_DMS_ROLES = ("grain", "ontology")
+_DMS_PINNED_PROVIDERS = {"groq", "google", "openrouter"}
+
+
+def test_dms_roles_resolve_to_groq_google_openrouter_only() -> None:
+    policy = load_route_policy()
+    for role in _DMS_ROLES:
+        assert role in ROUTE_ROLES, role
+        assert parse_route_role(role) == role
+        hops = policy.hops_for(role)
+        assert hops, role
+        for hop in hops:
+            assert hop.provider in _DMS_PINNED_PROVIDERS, (role, hop)
+            assert "deepseek" not in hop.model.lower(), (role, hop)
+            assert policy.price_for(hop.provider, hop.model).free, (role, hop)
+            if hop.provider == "openrouter":
+                assert hop.model.endswith(":free"), (role, hop)
+    assert [(h.provider, h.model) for h in policy.hops_for("grain")] == [
+        ("groq", "openai/gpt-oss-20b"),
+        ("google", "gemini-3.1-flash-lite"),
+        ("openrouter", "google/gemma-4-31b-it:free"),
+    ]
+    assert [(h.provider, h.model) for h in policy.hops_for("ontology")] == [
+        ("groq", "openai/gpt-oss-120b"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("google", "gemini-3.5-flash"),
+    ]
+
+
+@pytest.mark.parametrize("role", _DMS_ROLES)
+def test_dms_role_never_walks_to_deepseek_even_when_every_hop_fails(
+    vault: KeyVault, role: str
+) -> None:
+    for provider in (*_DMS_PINNED_PROVIDERS, "deepseek", "nvidia", "sambanova", "sea_lion"):
+        _key(vault, provider)
+    hops = load_route_policy().hops_for(role)
+    rec = _Recorder(*[_fail(503) for _ in hops])
+    resp = _post(_client(vault), rec, {"role": role, "model": "auto"})
+
+    assert resp.status_code >= 400, resp.text
+    assert rec.providers == [h.provider for h in hops]
+    assert set(rec.providers) <= _DMS_PINNED_PROVIDERS
+    assert all("deepseek" not in url for url in rec.urls)
+    assert all("deepseek" not in m.lower() for m in rec.models)
+
+
+@pytest.mark.parametrize("bad", ["Grain", "ONTOLOGY", "grain ", "deepseek", "ontology2"])
+def test_roles_near_the_dms_names_are_still_a_named_422(vault: KeyVault, bad: str) -> None:
+    for provider in _DMS_PINNED_PROVIDERS:
+        _key(vault, provider)
+    rec = _Recorder()
+    resp = _post(_client(vault), rec, {"role": bad})
+    assert resp.status_code == 422
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_unknown_role"
+    assert {"grain", "ontology"} <= set(err["allowed"])
+    assert rec.urls == []
 
 
 def test_default_policy_file_has_no_banned_model_names() -> None:
@@ -629,16 +689,19 @@ def test_caps_apply_without_role(
     assert rec.urls == []
 
 
-def test_role_less_paid_without_cap_is_unchanged_and_unpriced(vault: KeyVault) -> None:
+def test_role_less_paid_without_cap_is_refused(vault: KeyVault) -> None:
+    """Omitting role used to serve an uncapped paid hop and record a null cost."""
     _key(vault, "openai")
     rec = _Recorder(_ok(_PAID))
     resp = _post(_client(vault), rec, {"model": _PAID})
-    assert resp.status_code == 200
+    assert resp.status_code == 402, resp.text
+    assert rec.urls == []
     data = resp.json()
-    assert data["provider"] == "openai"
-    assert data["model"] == _PAID
-    assert data["est_cost_usd"] is None
-    assert _ledger().spend_events()[-1]["est_cost_usd"] is None
+    assert data["error"]["reason"] == BUDGET_EXCEEDED
+    assert data["error"]["cap"] == "paid_default"
+    assert data["est_cost_usd"] == "cost_unknown"
+    assert _ledger().spend_events()[-1]["est_cost_usd"] == "cost_unknown"
+    assert _ledger().spend_events()[-1]["cost_status"] == "cost_unknown"
 
 
 def test_in_flight_reservations_count_against_the_cap() -> None:
@@ -850,17 +913,33 @@ def test_sse_injector_without_stamp_is_unchanged() -> None:
 # --- ledger migration --------------------------------------------------------
 
 
-def test_old_db_gains_route_spend_and_usage_events_keeps_18_columns(tmp_path: Path) -> None:
+def test_old_db_gains_route_spend_and_usage_events_keep_limited_by(tmp_path: Path) -> None:
     db = tmp_path / "old.db"
     UsageStore(db_path=db)
     with sqlite3.connect(db) as conn:
         conn.execute("DROP TABLE route_spend")
     store = UsageStore(db_path=db)
     with sqlite3.connect(db) as conn:
-        usage_cols = conn.execute("PRAGMA table_info(usage_events)").fetchall()
+        usage_cols = [r[1] for r in conn.execute("PRAGMA table_info(usage_events)").fetchall()]
         spend_cols = {r[1] for r in conn.execute("PRAGMA table_info(route_spend)")}
-    assert len(usage_cols) == 18
-    assert {"service_id", "vault_key_id", "route_role", "est_cost_usd"} <= spend_cols
+    assert len(usage_cols) == 23
+    assert usage_cols[18] == "limited_by"
+    assert usage_cols[19:] == [
+        "served_downgraded",
+        "downgraded_from",
+        "downgraded_to",
+        "cost_status",
+    ]
+    assert {
+        "service_id",
+        "vault_key_id",
+        "route_role",
+        "est_cost_usd",
+        "cost_status",
+        "served_downgraded",
+        "downgraded_from",
+        "downgraded_to",
+    } <= spend_cols
     store.record(UsageEvent(identity="y", tier="free", service_id="svc", est_cost_usd=0.25))
     store.record(UsageEvent(identity="y", tier="free", vault_key_id="vk", est_cost_usd=None))
     assert store.spend_usd(service_id="svc", since=0) == pytest.approx(0.25)
@@ -1077,14 +1156,15 @@ def test_free_hop_body_is_unchanged_by_the_spend_bounds(vault: KeyVault) -> None
     assert body["stream_options"] == {"include_obfuscation": False}
 
 
-def test_pool_walk_without_a_cap_is_unchanged(vault: KeyVault) -> None:
+def test_pool_walk_without_a_cap_does_not_send_the_paid_hop(vault: KeyVault) -> None:
+    """An uncapped paid pool walk used to forward n=128 with no ceiling."""
     _key(vault, "openai")
     rec = _Recorder(_ok(_PAID))
     resp = _post(_client(vault), rec, {"n": 128})
-    assert resp.status_code == 200, resp.text
-    body = rec.bodies[0]
-    assert body["n"] == 128
-    assert "max_tokens" not in body
+    assert resp.status_code == 402, resp.text
+    assert rec.urls == []
+    assert resp.json()["error"]["cap"] == "paid_default"
+    assert resp.json()["error"]["reason"] == BUDGET_EXCEEDED
 
 
 def test_capped_paid_hop_forwards_the_output_bound_it_reserved(

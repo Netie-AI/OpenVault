@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 import pytest
-from structlog.testing import capture_logs
+import structlog
 
 from openmw.openvault.route.attempt import classify_attempt
 from openmw.openvault.vault import anthropic_messages as am
@@ -52,14 +52,13 @@ def _body(**over: Any) -> dict[str, Any]:
     return base
 
 
-# -- off by default: the wiring is in test_anthropic_optin_wire.py -----------------
+# -- off by default: the wiring is in test_anthropic_optin*.py ---------------------
 
 
-def test_only_the_proxy_and_providers_import_the_adapter() -> None:
-    """Dispatch lives in proxy.py and the catalog in providers.py. Nothing else."""
+def test_only_the_catalog_and_proxy_import_the_adapter() -> None:
     root = Path(__file__).resolve().parents[1] / "openmw"
     me = Path(am.__file__).resolve()
-    importers: set[str] = set()
+    offenders: list[str] = []
     for path in root.rglob("*.py"):
         if path.resolve() == me:
             continue
@@ -71,11 +70,15 @@ def test_only_the_proxy_and_providers_import_the_adapter() -> None:
             elif isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
             if any("anthropic_messages" in n for n in names):
-                importers.add(path.name)
-    assert importers == {"proxy.py", "providers.py"}
+                offenders.append(path.relative_to(root).as_posix())
+                break
+    assert sorted(set(offenders)) == [
+        "openvault/vault/providers.py",
+        "openvault/vault/proxy.py",
+    ]
 
 
-def test_anthropic_is_catalogued_but_not_spendable_or_compat() -> None:
+def test_catalog_lists_models_but_the_default_walk_still_skips() -> None:
     from openmw.openvault.vault.providers import get_provider, spendable_for_freeroute
     from openmw.openvault.vault.proxy import _compat_skip
 
@@ -85,9 +88,9 @@ def test_anthropic_is_catalogued_but_not_spendable_or_compat() -> None:
     assert spec.chat_models == am.CHAT_MODELS
     assert spec.to_dict()["spendable"] is False
     assert "anthropic" not in {row["id"] for row in spendable_for_freeroute()}
-    # Without a role step the pool walk still skips it.
-    assert _compat_skip("A", "anthropic") is not None
-    assert _compat_skip("A", "anthropic", role_step=True) is None
+    # Without a policy role step the pool walk still skips it.
+    assert _compat_skip("A", "anthropic") == "A: anthropic chat not via /v1 proxy yet"
+    assert _compat_skip("A", "anthropic", anthropic_enabled=True) is None
 
 
 # -- request mapping ---------------------------------------------------------------
@@ -349,10 +352,16 @@ def test_429_carries_retry_after_and_proxy_classifies_the_mapped_statuses() -> N
 
 
 def test_key_never_reaches_logs_results_or_exceptions(caplog: pytest.LogCaptureFixture) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def processor(_l: Any, _m: str, event: dict[str, Any]) -> dict[str, Any]:
+        captured.append(dict(event))
+        raise structlog.DropEvent
+
+    saved = structlog.get_config()
+    structlog.configure(processors=[processor])
     caplog.set_level(logging.DEBUG)
-    # capture_logs restores the previous processors on exit; reset_defaults() here
-    # left structlog printing debug lines to stdout and broke test_cli's --json parse.
-    with capture_logs() as captured:
+    try:
         # Upstream echoes the key back in its error text (some providers do).
         status, out = _run(lambda r: _err(401, f"invalid x-api-key {FAKE_KEY}"), _body())
         assert status == 401
@@ -370,6 +379,8 @@ def test_key_never_reaches_logs_results_or_exceptions(caplog: pytest.LogCaptureF
             "".join(traceback.format_exception(info.value)) + repr(info.value) + str(info.value)
         )
         assert FAKE_KEY not in rendered
+    finally:
+        structlog.configure(**saved)
 
     assert captured, "adapter logged nothing; the leak check would be vacuous"
     assert FAKE_KEY not in json.dumps(captured, default=str)

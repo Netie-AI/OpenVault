@@ -246,7 +246,8 @@ def test_pool_walk_with_only_an_anthropic_key_skips_it(vault: KeyVault) -> None:
     resp = _post(_client(vault), rec, {})
     assert resp.status_code == 502
     assert rec.urls == []
-    assert any("opt-in" in d for d in resp.json()["error"]["details"])
+    # main (#192) kept the historical skip text for a key with no policy hop.
+    assert any("anthropic chat not via /v1 proxy yet" in d for d in resp.json()["error"]["details"])
 
 
 def test_strict_pin_on_a_claude_id_cannot_reach_anthropic(vault: KeyVault) -> None:
