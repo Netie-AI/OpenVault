@@ -459,7 +459,12 @@ export default function ShipCicdPage() {
               <Input
                 id="cicd-host"
                 value={webAddress}
-                onChange={(e) => setWebAddress(e.target.value)}
+                onChange={(e) => {
+                  setWebAddress(e.target.value);
+                  // The workflow shown was made for the old address.
+                  setCicd(null);
+                  setConfirmWrite(false);
+                }}
                 placeholder="app.yourdomain.com"
                 disabled={anyBusy}
               />

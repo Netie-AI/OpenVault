@@ -23,7 +23,7 @@ import {
   type KeyRow,
   type ProviderSpec,
 } from "@/lib/api/keys";
-import { inferProvider, suggestLabel } from "@/lib/vault/inferProvider";
+import { inferProvider, suggestLabel, withArticle } from "@/lib/vault/inferProvider";
 import {
   clearRegisterIntent,
   formatRegisterAgo,
@@ -42,10 +42,6 @@ interface Props {
    * the dialog, or a second click would save a duplicate key.
    */
   onStored: (created: KeyRow) => void | Promise<void>;
-}
-
-function withArticle(name: string): string {
-  return /^[aeiou]/i.test(name) ? `an ${name}` : `a ${name}`;
 }
 
 const SELECT_CLASS =

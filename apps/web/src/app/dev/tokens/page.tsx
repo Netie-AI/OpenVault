@@ -20,7 +20,7 @@ import type { CSSProperties } from "react";
  */
 
 export const metadata = {
-  title: "Design tokens · OpenVault",
+  title: "Design tokens",
 };
 
 type Kind = "color" | "text" | "shadow" | "raw";

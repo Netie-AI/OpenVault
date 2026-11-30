@@ -109,7 +109,14 @@ function yearError(value: string): string {
   return "";
 }
 
-export function SecretsPanel({ sealed: sealState }: { sealed: boolean | null }) {
+export function SecretsPanel({
+  sealed: sealState,
+  adminNoticeAbove = false,
+}: {
+  sealed: boolean | null;
+  /** The page already shows the admin token notice; point to it, not a second card. */
+  adminNoticeAbove?: boolean;
+}) {
   // null means the seal state is not known yet: keep actions off, but do not
   // tell the user to unlock a vault that may already be open.
   const sealed = sealState !== false;
@@ -460,7 +467,12 @@ export function SecretsPanel({ sealed: sealState }: { sealed: boolean | null }) 
         </p>
       ) : null}
 
-      {adminNeeded ? (
+      {adminNeeded && adminNoticeAbove ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Passwords and cards need your admin token too. The note at the top of this page says
+          how to add it.
+        </p>
+      ) : adminNeeded ? (
         <AdminTokenNotice
           title="Passwords and cards need your admin token"
           body="Paste the token once at the top of the Providers page in this browser tab, then come back and reload this page."

@@ -87,8 +87,26 @@ const RULES: readonly Rule[] = [
   },
 ];
 
-function withArticle(name: string): string {
-  return /^[aeiou]/i.test(name) ? `an ${name}` : `a ${name}`;
+// All-caps names people say as a word, not letter by letter.
+const SAID_AS_WORD = new Set(["sea-lion"]);
+// Letters whose spoken name starts with a vowel sound: "an NVIDIA", "an LLM".
+const LETTER_VOWEL_SOUND = /^[aefhilmnorsx]/i;
+// Words spelled with a vowel but said with a consonant sound: "a unified".
+const VOWEL_SPELLED_CONSONANT_SOUND = /^(u(ni|s[aeu]|ti)|eu|one\b|once\b)/i;
+
+/**
+ * "a" or "an" by how the name is said, not how it is spelled. A name said
+ * letter by letter (NVIDIA, xAI, LLM, API) goes by its first letter's name.
+ */
+export function withArticle(name: string): string {
+  const trimmed = name.trim();
+  const first = trimmed.split(/\s+/)[0] ?? "";
+  const spelledOut =
+    !SAID_AS_WORD.has(first.toLowerCase()) && /^([A-Z]{2,}|[a-z][A-Z])/.test(first);
+  const an = spelledOut
+    ? LETTER_VOWEL_SOUND.test(first)
+    : /^[aeiou]/i.test(first) && !VOWEL_SPELLED_CONSONANT_SOUND.test(first);
+  return `${an ? "an" : "a"} ${trimmed}`;
 }
 
 /**

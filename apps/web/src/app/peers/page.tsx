@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
-import { apiPost, isApiError, isNotFound, LONG_TIMEOUT_MS } from "@/lib/api/client";
+import { apiGet, apiPost, isApiError, isNotFound, LONG_TIMEOUT_MS } from "@/lib/api/client";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -55,16 +55,44 @@ type MeshPayload = {
   perfect_local: PerfectLocal;
 };
 
+/** GET /api/access/uptime: peers as saved on disk, with no new probe. */
+type SavedPeer = {
+  id: string;
+  label?: string;
+  base_url?: string;
+  status?: string;
+  last_seen?: number | null;
+  approved?: boolean;
+};
+
+/** Put the saved peer rows over what is on screen. Handshakes are not in them. */
+function withSavedPeers(prev: MeshPayload | null, saved: SavedPeer[]): MeshPayload | null {
+  if (!prev) return prev;
+  const peers = { ...prev.mesh.peers };
+  for (const row of saved) {
+    const old = peers[row.id];
+    peers[row.id] = {
+      kind: old?.kind ?? row.id,
+      name: row.label ?? old?.name ?? row.id,
+      base_url: row.base_url ?? old?.base_url ?? "",
+      status: row.status ?? old?.status ?? "unknown",
+      detail: old?.detail ?? "",
+      last_seen: row.last_seen !== undefined ? row.last_seen : (old?.last_seen ?? null),
+      approved: row.approved ?? old?.approved ?? false,
+    };
+  }
+  return { ...prev, mesh: { ...prev.mesh, peers } };
+}
+
 /**
  * One mesh probe at a time, shared by every mount of this page. The probe
  * checks each app over HTTP (~15s with apps offline), and in dev the page
  * mounts twice, so a per-mount request would run every check twice.
- * `fresh` starts a new probe even if one is running, for after a decision.
  */
 let sharedProbe: Promise<MeshPayload> | null = null;
 
-function probeMesh(fresh = false): Promise<MeshPayload> {
-  if (sharedProbe && !fresh) return sharedProbe;
+function probeMesh(): Promise<MeshPayload> {
+  if (sharedProbe) return sharedProbe;
   // POST /api/local/mesh runs refresh_mesh itself, so no separate /refresh call.
   const probe: Promise<MeshPayload> = apiPost<MeshPayload>("/api/local/mesh", undefined, {
     timeoutMs: LONG_TIMEOUT_MS,
@@ -196,11 +224,11 @@ export default function PeersPage() {
   // Only the newest check may write state; a slow older answer is dropped.
   const seq = useRef(0);
 
-  const load = useCallback(async (fresh = false) => {
+  const load = useCallback(async () => {
     const mine = ++seq.current;
     setChecking(true);
     try {
-      const payload = await probeMesh(fresh);
+      const payload = await probeMesh();
       if (mine !== seq.current) return;
       setData(payload);
       setErr("");
@@ -221,6 +249,22 @@ export default function PeersPage() {
     };
   }, [load]);
 
+  // After a decision, read the saved peers back with a plain GET. A probe
+  // (POST /api/local/mesh, refresh_mesh) re-checks every app and writes over
+  // the status just saved, so a Deny would show as Running again.
+  const reread = useCallback(async () => {
+    const mine = ++seq.current;
+    try {
+      const out = await apiGet<{ surfaces?: SavedPeer[] }>("/api/access/uptime");
+      if (mine !== seq.current) return;
+      setData((prev) => withSavedPeers(prev, out.surfaces ?? []));
+    } catch {
+      // The decide answer is already on screen; keep it.
+    } finally {
+      if (mine === seq.current) setChecking(false);
+    }
+  }, []);
+
   async function decideHandshake(hs: Handshake, approve: boolean) {
     setDeciding(hs.request_id);
     setDecideErr("");
@@ -230,7 +274,6 @@ export default function PeersPage() {
         { approve, note: "" },
         { timeoutMs: LONG_TIMEOUT_MS },
       );
-      // Show the answer at once; the full re-check below takes a while.
       setData((prev) => {
         if (!prev) return prev;
         const peers = { ...prev.mesh.peers };
@@ -241,6 +284,13 @@ export default function PeersPage() {
     } catch (e) {
       if (isNotFound(e)) {
         setDecideErr("That request is gone. It may have been answered already.");
+        // No probe follows to clear it, so take it off the list here.
+        setData((prev) => {
+          if (!prev) return prev;
+          const handshakes = { ...(prev.mesh.handshakes ?? {}) };
+          delete handshakes[hs.request_id];
+          return { ...prev, mesh: { ...prev.mesh, handshakes } };
+        });
       } else if (isApiError(e) && (e.status === 401 || e.status === 403)) {
         setDecideErr(describeError(e));
       } else {
@@ -249,7 +299,7 @@ export default function PeersPage() {
     } finally {
       setDeciding(null);
     }
-    void load(true);
+    void reread();
   }
 
   const pack = data?.connect_pack;
@@ -272,6 +322,8 @@ export default function PeersPage() {
     let running = 0;
     let connected = 0;
     const notRunning: string[] = [];
+    // Approved before, but not answering now.
+    const offline: string[] = [];
     const notConnected: string[] = [];
     const blocked: string[] = [];
     for (const peer of peers) {
@@ -282,25 +334,31 @@ export default function PeersPage() {
       if (up) running += 1;
       if (peer.status === "rejected") blocked.push(name);
       else if (peer.status === "pending_approve") notConnected.push(name);
-      else if (!up) notRunning.push(name);
+      else if (!up) (peer.approved ? offline : notRunning).push(name);
       else if (!peer.approved) notConnected.push(name);
       if (up && peer.approved) connected += 1;
     }
-    return { total, running, connected, notRunning, notConnected, blocked };
+    return { total, running, connected, notRunning, offline, notConnected, blocked };
   }, [peers, pack]);
 
-  const perfect = data?.perfect_local;
+  // perfect_local.ready stays true while an approved FreeIDE is offline, and
+  // goes stale after a decision. All set means every app here is running and connected.
+  const allSet = summary.total > 0 && summary.connected === summary.total;
   const autoConnect = data?.mesh?.auto_approve_loopback !== false;
 
   function nextStep(): string {
-    if (perfect?.ready) return "Everything is connected.";
-    const { notRunning, notConnected, blocked } = summary;
+    if (allSet) return "Everything is connected.";
+    const { notRunning, offline, notConnected, blocked } = summary;
     if (pendingHandshakes.length > 0) return "Approve the apps waiting below.";
-    if (notRunning.length > 0) {
-      const many = notRunning.length > 1;
-      return autoConnect
-        ? `Start ${joinAnd(notRunning)} on this computer. ${many ? "They connect by themselves" : "It connects by itself"} once running.`
-        : `Start ${joinAnd(notRunning)} on this computer, then approve ${many ? "them" : "it"} here.`;
+    const toStart = [...offline, ...notRunning];
+    if (toStart.length > 0) {
+      const many = toStart.length > 1;
+      // An app approved before connects again once it runs; a new one may need a yes here.
+      if (autoConnect || notRunning.length === 0) {
+        return `${joinAnd(toStart)} ${many ? "are" : "is"} not running. Start ${many ? "them" : "it"} on this computer and ${many ? "they connect by themselves" : "it connects by itself"}.`;
+      }
+      const approveWho = offline.length > 0 ? joinAnd(notRunning) : many ? "them" : "it";
+      return `${joinAnd(toStart)} ${many ? "are" : "is"} not running. Start ${many ? "them" : "it"} on this computer, then approve ${approveWho} here.`;
     }
     if (notConnected.length > 0) {
       return `${joinAnd(notConnected)} ${notConnected.length > 1 ? "are" : "is"} running but not connected yet. Press Check again.`;
@@ -353,9 +411,9 @@ export default function PeersPage() {
               <div className="min-w-0 space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-semibold text-foreground">Local setup</h2>
-                  {perfect && (
-                    <StatusBadge tone={perfect.ready ? "success" : "warning"}>
-                      {perfect.ready ? "All set" : "Needs attention"}
+                  {summary.total > 0 && (
+                    <StatusBadge tone={allSet ? "success" : "warning"}>
+                      {allSet ? "All set" : "Needs attention"}
                     </StatusBadge>
                   )}
                 </div>
@@ -368,7 +426,7 @@ export default function PeersPage() {
               </div>
               <Button
                 onClick={() => void load()}
-                disabled={checking}
+                disabled={checking || deciding !== null}
                 className="shrink-0 self-start"
               >
                 <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
@@ -410,9 +468,10 @@ export default function PeersPage() {
                         )}
                       </div>
                       <div className="flex shrink-0 flex-wrap gap-2">
+                        {/* A check running now would save its older copy over this answer. */}
                         <Button
                           size="sm"
-                          disabled={deciding !== null}
+                          disabled={deciding !== null || checking}
                           onClick={() => void decideHandshake(hs, true)}
                         >
                           {busy ? "Saving…" : "Approve"}
@@ -420,7 +479,7 @@ export default function PeersPage() {
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={deciding !== null}
+                          disabled={deciding !== null || checking}
                           onClick={() => void decideHandshake(hs, false)}
                         >
                           Deny
@@ -496,10 +555,9 @@ export default function PeersPage() {
             className="rounded-2xl border border-border bg-card px-5 py-4 text-sm text-muted-foreground"
           >
             <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-              Technical details
+              Addresses other apps use
             </summary>
-            <p className="mt-3 text-sm font-medium text-foreground">Addresses other apps use</p>
-            <p className="mt-1 text-xs">
+            <p className="mt-3 text-xs">
               Cortex and FreeIDE read these settings to find each other on this computer.
             </p>
             <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">

@@ -145,23 +145,30 @@ function badgeFor(key: KeyRow): Badge {
   return PRECHECK_BADGE[key.precheck_status] ?? PRECHECK_BADGE.unknown;
 }
 
+/** "Custom" is a kind of key, not a company, so sentences say "this provider". */
+function providerInSentence(provider: string, name: string): string {
+  return provider === "custom" ? "this provider" : name;
+}
+
 /** What the last test means for a person, in place of "HTTP 401". */
 function problemText(key: KeyRow, name: string): { tone: Tone; text: string } | null {
   if (!isActive(key) || !key.enabled) return null;
+  const who = providerInSentence(key.provider, name);
+  const Who = who.charAt(0).toUpperCase() + who.slice(1);
   switch (key.precheck_status) {
     case "auth_fail":
       return {
         tone: "error",
-        text: `${name} did not accept this key. Check that you copied all of it, or replace it with a new one.`,
+        text: `${Who} did not accept this key. Check that you copied all of it, or replace it with a new one.`,
       };
     case "rate_limit":
-      return { tone: "info", text: `${name} says this key has reached its limit for now. Try again later.` };
+      return { tone: "info", text: `${Who} says this key has reached its limit for now. Try again later.` };
     case "timeout":
-      return { tone: "info", text: `${name} took too long to answer. Test again in a moment.` };
+      return { tone: "info", text: `${Who} took too long to answer. Test again in a moment.` };
     case "error":
       return {
         tone: "error",
-        text: `Could not reach ${name} with this key. Check your internet connection, then test again.`,
+        text: `Could not reach ${who} with this key. Check your internet connection, then test again.`,
       };
     case "ok":
       return isProbeMismatch(key)
@@ -969,6 +976,7 @@ export default function VaultPage() {
         <div className="border-t border-border p-4">
           <EnvTextImport
             disabled={vaultSealed}
+            disabledHint={sealState === null ? "Checking the vault…" : undefined}
             existingKeys={keys ?? []}
             onImported={() => {
               void refreshList().catch(() => undefined);
@@ -977,7 +985,7 @@ export default function VaultPage() {
         </div>
       </details>
 
-      <SecretsPanel sealed={sealState} />
+      <SecretsPanel sealed={sealState} adminNoticeAbove={adminNeeded} />
 
       <AddKeyDialog
         isOpen={addOpen}
@@ -1010,8 +1018,9 @@ export default function VaultPage() {
                 Replace {rotateTarget.label}
               </h3>
               <p className="mt-1 text-sm text-muted-foreground">
-                Paste the new key from {nameOf(rotateTarget.provider)}. OpenVault switches to it and
-                keeps the old key under Old keys.
+                Paste the new key from{" "}
+                {providerInSentence(rotateTarget.provider, nameOf(rotateTarget.provider))}.
+                OpenVault switches to it and keeps the old key under Old keys.
               </p>
             </div>
             <div className="space-y-1.5">
@@ -1059,8 +1068,9 @@ export default function VaultPage() {
               {confirm.kind === "delete"
                 ? "This removes the key from OpenVault for good. You cannot undo this."
                 : "OpenVault stops using this key and keeps it under Old keys as a record. You cannot undo this."}{" "}
-              The key itself keeps working at {nameOf(confirm.key.provider)} until you delete it on
-              their website.
+              The key itself keeps working at{" "}
+              {providerInSentence(confirm.key.provider, nameOf(confirm.key.provider))} until you
+              delete it on their website.
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setConfirm(null)}>

@@ -369,7 +369,7 @@ function GetStarted() {
     };
   }, [load, round]);
 
-  const sealed = vault.state === "ok" && vault.value.sealed;
+  const sealed = vault.state === "ok" && vault.value?.sealed === true;
 
   // The unlock control lives in the bar above this card. While the vault is
   // locked, look again every few seconds so the steps update after unlocking.

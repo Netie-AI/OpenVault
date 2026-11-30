@@ -29,6 +29,7 @@ import {
   type KeyRow,
 } from "@/lib/api/keys";
 import { EnvTextImport } from "@/components/vault/EnvTextImport";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { keyActionError } from "@/keys/errors";
 import { rememberRegisterIntent } from "@/lib/vault/registerIntent";
 import {
@@ -570,15 +571,12 @@ export function FreeKeysWizard({
           </Link>
           .
         </p>
-        <details>
-          <summary className="cursor-pointer select-none hover:text-foreground">
-            Technical details
-          </summary>
-          <p className="mt-2 rounded-lg bg-muted/50 p-3">
+        <TechnicalDetails>
+          <p className="rounded-lg bg-muted/50 p-3">
             GitHub Models is retired, so it is not listed. Keyless providers (ones that need no
             key) are paused for now, so they are not listed either.
           </p>
-        </details>
+        </TechnicalDetails>
       </div>
     </section>
   );

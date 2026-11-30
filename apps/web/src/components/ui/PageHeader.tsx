@@ -18,16 +18,18 @@ export interface PageHeaderProps {
  *
  * Spacing: the header owns the gap under itself (mb-8). Pages that still wrap
  * PageHeader in their own `flex … mb-*` row next to a button get that row's
- * margin only, because the header drops its own margin when its parent is a
- * flex row. That keeps old call sites from doubling the gap; new call sites
- * should pass the button through `actions` instead of wrapping.
+ * margin only: the header drops its own margin when its parent's class list
+ * contains "flex" (flex, inline-flex, sm:flex, lg:flex, or a flex-1 cell of
+ * such a row). That keeps old call sites from doubling the gap; new call sites
+ * should pass the button through `actions` instead of wrapping. Outside such a
+ * row, className="mb-0" (or another mb-*) sets the gap by hand.
  */
 export function PageHeader({ title, description, eyebrow, actions, className }: PageHeaderProps) {
   return (
     <div
       className={cn(
-        "mb-8 flex flex-wrap items-start justify-between gap-x-6 gap-y-4",
-        "[.flex>&]:mb-0 [.flex>&]:min-w-0",
+        "mb-8 flex min-w-0 flex-wrap items-start justify-between gap-x-6 gap-y-4",
+        "[[class*=flex]>&]:mb-0",
         className,
       )}
     >

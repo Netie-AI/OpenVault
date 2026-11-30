@@ -758,6 +758,7 @@ export function VaultSealBar({
                         type="submit"
                         size="sm"
                         data-testid="vault-hello-unlock"
+                        autoFocus
                         disabled={busy === "passkey-unseal"}
                       >
                         {busy === "passkey-unseal" ? "Waiting for your device…" : helloLabel}

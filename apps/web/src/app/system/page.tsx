@@ -196,6 +196,15 @@ function formatGb(mb: number | undefined): string {
   return typeof mb === "number" ? `${(mb / 1024).toFixed(1)} GB` : "?";
 }
 
+/**
+ * The hint is either a shell line ("powercfg /setactive ...", "cpupower ... -g
+ * performance") or a plain sentence ("Use OS energy settings ..."). Only a
+ * lowercase tool name followed by a switch counts as a command.
+ */
+function looksLikeCommand(text: string): boolean {
+  return /^[a-z][\w.-]*\s/.test(text) && /\s[-/]\w/.test(text);
+}
+
 function ResultView({ id, result }: { id: string; result: ActionResult }) {
   if (!result.ok) {
     return (
@@ -233,6 +242,14 @@ function ResultView({ id, result }: { id: string; result: ActionResult }) {
   }
   if (result.recommendation) {
     const command = result.recommendation.split("#")[0].trim();
+    if (!looksLikeCommand(command)) {
+      return (
+        <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
+          <p className="text-foreground">OpenVault did not change anything. Its suggestion:</p>
+          <p className="mt-2 text-foreground">{result.recommendation.trim()}</p>
+        </div>
+      );
+    }
     return (
       <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
         <p className="text-foreground">

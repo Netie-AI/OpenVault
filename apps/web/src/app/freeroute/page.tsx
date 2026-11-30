@@ -86,23 +86,18 @@ type HopView = { tone: Tone; word: string; hint?: string; ready: boolean };
 
 /**
  * One status word per hop. A hop whose provider is not in the spendable list
- * cannot answer a model=auto request, even when its precheck says ok.
+ * is not picked for a model=auto request, but role routing or the Anthropic
+ * opt-in can still use it, so it is neutral unless its own checks failed.
  */
 function hopView(h: Hop, spendIds: ReadonlySet<string>): HopView {
   const precheck = (h.precheck_status || "").toLowerCase();
+  const unreachable =
+    precheck === "error" || precheck === "local_unreachable" || Boolean(h.local_reason);
   if (precheck === "auth_fail") {
     return {
       tone: "danger",
       word: "Key rejected",
       hint: "The provider did not accept this key. Replace it on the Keys page.",
-      ready: false,
-    };
-  }
-  if (h.provider && !spendIds.has(h.provider)) {
-    return {
-      tone: "neutral",
-      word: "Skipped",
-      hint: "FreeRoute does not use this kind of key for automatic answers.",
       ready: false,
     };
   }
@@ -122,8 +117,16 @@ function hopView(h: Hop, spendIds: ReadonlySet<string>): HopView {
       ready: false,
     };
   }
+  if (!unreachable && h.provider && !spendIds.has(h.provider)) {
+    return {
+      tone: "neutral",
+      word: "Not used for free answers",
+      hint: "FreeRoute does not pick this key on its own. It stays saved for other uses, such as routing rules.",
+      ready: false,
+    };
+  }
   if (precheck === "ok") return { tone: "success", word: "Ready", ready: true };
-  if (precheck === "error" || precheck === "local_unreachable" || h.local_reason) {
+  if (unreachable) {
     return {
       tone: "danger",
       word: "Not reachable",
@@ -379,7 +382,7 @@ export default function FreeRoutePage() {
                   const role = ROLE_WORDS[h.role ?? ""] ?? "";
                   const sub = h.served_local
                     ? "Runs on this computer"
-                    : [role ? `${role} key` : "", showEnding ? `ending ${keyId.slice(-4)}` : ""]
+                    : [role ? `${role} key` : "", showEnding ? `ID …${keyId.slice(-4)}` : ""]
                         .filter(Boolean)
                         .join(", ");
                   return (
@@ -387,7 +390,7 @@ export default function FreeRoutePage() {
                       key={keyId || `${name}-${i}`}
                       className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-4 py-3"
                     >
-                      <div className="min-w-0 flex-1">
+                      <div className="min-w-0 flex-1 basis-48">
                         <p className="text-sm font-medium text-foreground">{name}</p>
                         {sub ? <p className="mt-0.5 text-xs text-muted-foreground">{sub}</p> : null}
                         {view.hint ? (
@@ -406,6 +409,9 @@ export default function FreeRoutePage() {
               </Button>
               <Button asChild size="sm" variant="outline">
                 <Link href="/tool/register?provider=groq">Get a free Groq key</Link>
+              </Button>
+              <Button asChild size="sm" variant="ghost">
+                <Link href="/system">System settings</Link>
               </Button>
             </div>
           </Card>

@@ -74,6 +74,9 @@ const SAVE_ON_KEYS = { href: "/keys#byok", label: "Save it on the Keys page" };
 const SEE_ON_KEYS = { href: "/keys", label: "See it on Keys" };
 const OPENVAULT_DOWN =
   "Could not reach OpenVault on this computer. Check that it is running, then try again.";
+const TOO_SLOW = "Took too long, try again.";
+/** Just above the 30 s upstream limit in app/api/provider-cards/route.ts. */
+const ADD_TIMEOUT_MS = 35_000;
 
 function scrub(text: string, hidden: readonly string[]): string {
   let out = text;
@@ -213,11 +216,14 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
     };
     // An empty token is not sent; the route then explains what is missing.
     if (presented) headers["X-OpenVault-Admin"] = presented;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), ADD_TIMEOUT_MS);
     try {
       const res = await fetch("/api/provider-cards", {
         method: "POST",
         headers,
         body: JSON.stringify({ provider: card.id, secret: pasted }),
+        signal: ac.signal,
       });
       const raw = (await res.json().catch(() => null)) as AddBody | null;
       const hidden = [pasted, presented];
@@ -228,8 +234,14 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
       };
       setResult(describeResult(res.status, data, card.name, Boolean(presented)));
     } catch {
-      setResult({ tone: "danger", badge: "Not saved", text: OPENVAULT_DOWN });
+      // A timed-out check may still finish on the server, so do not say "Not saved".
+      setResult(
+        ac.signal.aborted
+          ? { tone: "warning", badge: "No answer", text: TOO_SLOW }
+          : { tone: "danger", badge: "Not saved", text: OPENVAULT_DOWN },
+      );
     } finally {
+      clearTimeout(timer);
       setBusy(false);
     }
   }

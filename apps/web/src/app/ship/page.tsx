@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Copy, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
+import { Check, Copy, ExternalLink, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
 import {
   LONG_TIMEOUT_MS,
   apiFetch,
@@ -92,15 +92,27 @@ const TARGET_TEXT: Record<string, string> = {
   local_demo: "Runs the deploy steps on this computer as a practice. Nothing goes online.",
 };
 
+type NextStep = {
+  text: string;
+  links?: Array<{ href: string; label: string; external?: boolean }>;
+};
+
+const KEYS_LINK = { href: "/keys", label: "Open Keys" };
+const CLOUDFLARE_TOKEN_LINK = {
+  href: "https://dash.cloudflare.com/profile/api-tokens",
+  label: "Create a Cloudflare token",
+  external: true,
+};
+
 /** What to do when a host is not ready, in words a non-engineer can act on. */
-const NEXT_STEP: Record<string, { text: string; link?: { href: string; label: string } }> = {
+const NEXT_STEP: Record<string, NextStep> = {
   cloudflare_pages: {
-    text: "Add your Cloudflare API token on the Keys page, then press Check again.",
-    link: { href: "/keys", label: "Open Keys" },
+    text: "Create a Cloudflare API token with the Cloudflare Pages: Edit permission, save it on the Keys page, then press Check again.",
+    links: [CLOUDFLARE_TOKEN_LINK, KEYS_LINK],
   },
   netlify: {
     text: "Add your Netlify access token on the Keys page, then press Check again.",
-    link: { href: "/keys", label: "Open Keys" },
+    links: [KEYS_LINK],
   },
   coolify: {
     text: "Coolify is not set up on this computer yet. It needs your Coolify server address and an access token. The technical details list the settings.",
@@ -113,9 +125,33 @@ const NEXT_STEP: Record<string, { text: string; link?: { href: string; label: st
   },
   aws_guide: {
     text: "AWS cannot be deployed from here yet. Open the AWS setup guide instead.",
-    link: { href: "/ship/cicd", label: "Open the AWS guide" },
+    links: [{ href: "/ship/cicd", label: "Open the AWS guide" }],
   },
 };
+
+/** Cloudflare can be blocked by more than a missing token; match the advice to the blocker. */
+function nextStep(target: string, blocker = ""): NextStep | undefined {
+  if (target === "cloudflare_pages") {
+    const b = blocker.toLowerCase();
+    if (b.includes("account id")) {
+      return {
+        text: "Cloudflare also needs your account ID on this computer. Open any domain in the Cloudflare dashboard; the account ID is on its Overview page. The technical details name the setting.",
+      };
+    }
+    if (b.includes("wrangler")) {
+      return {
+        text: "Cloudflare's upload tool (wrangler) is not installed on this computer. Install it with npm install -g wrangler, then press Check again.",
+      };
+    }
+    if (b.includes("rejected")) {
+      return {
+        text: "Cloudflare did not accept the saved token. Create a new one with the Cloudflare Pages: Edit permission, save it on the Keys page, then press Check again.",
+        links: [CLOUDFLARE_TOKEN_LINK, KEYS_LINK],
+      };
+    }
+  }
+  return NEXT_STEP[target];
+}
 
 const CATEGORY_TEXT: Record<string, string> = {
   static: "Website",
@@ -682,7 +718,8 @@ export default function ShipPage() {
     : Object.keys(TARGET_LABEL).map((id) => ({ id, title: TARGET_LABEL[id], blurb: "" }));
   const targetLabel = TARGET_LABEL[target] || chips.find((c) => c.id === target)?.title || target;
   const practice = preflight ? preflight.real_publish === false : target === "local_demo";
-  const next = NEXT_STEP[target];
+  const next = nextStep(target, preflight?.blocker);
+  const ghSealed = !gh?.connected && /sealed/i.test(gh?.detail || "");
 
   let deployHint = "";
   if (!stack) deployHint = "Pick your project in step 1 first.";
@@ -916,13 +953,31 @@ export default function ShipPage() {
               {!ready ? (
                 <div className="mt-2 text-sm text-foreground">
                   <p>{next?.text || "This host is not set up yet. The technical details say what is missing."}</p>
-                  {next?.link ? (
-                    <Link
-                      href={next.link.href}
-                      className="mt-1 inline-block text-sm text-primary underline-offset-4 hover:underline"
-                    >
-                      {next.link.label}
-                    </Link>
+                  {next?.links?.length ? (
+                    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                      {next.links.map((l) =>
+                        l.external ? (
+                          <a
+                            key={l.href}
+                            href={l.href}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 text-sm text-primary underline-offset-4 hover:underline"
+                          >
+                            {l.label}
+                            <ExternalLink className="size-3" aria-hidden />
+                          </a>
+                        ) : (
+                          <Link
+                            key={l.href}
+                            href={l.href}
+                            className="inline-block text-sm text-primary underline-offset-4 hover:underline"
+                          >
+                            {l.label}
+                          </Link>
+                        ),
+                      )}
+                    </div>
                   ) : null}
                 </div>
               ) : (
@@ -983,6 +1038,8 @@ export default function ShipPage() {
               </span>
             ) : gh?.connected ? (
               <Pill tone="success">Connected as {gh.login || "your account"}</Pill>
+            ) : ghSealed ? (
+              <Pill tone="warning">Vault locked</Pill>
             ) : (
               <Pill tone="muted">Not connected yet</Pill>
             )}
@@ -999,13 +1056,33 @@ export default function ShipPage() {
                   Remove saved token
                 </Button>
               </div>
-            ) : (
+            ) : gh.mode === "env" ? (
+              <p className="mt-3 text-sm text-muted-foreground">
+                Connected with a GitHub token set in this computer&apos;s environment settings. To
+                disconnect, remove it there and restart OpenVault. The technical details name it.
+              </p>
+            ) : gh.mode === "gh_cli" ? (
               <p className="mt-3 text-sm text-muted-foreground">
                 Signed in with the GitHub CLI on this computer. To sign out, run{" "}
                 <code className="rounded bg-muted px-1 text-foreground">gh auth logout</code> in a
                 terminal.
               </p>
+            ) : (
+              <p className="mt-3 text-sm text-muted-foreground">Connected to GitHub.</p>
             )
+          ) : null}
+
+          {!ghLoading && ghSealed ? (
+            <WarningCallout
+              className="mt-4"
+              title="Unlock the vault to use your saved GitHub token"
+              description="Your GitHub token is saved in the vault, and the vault is locked. Unlock it on the Keys page, then press Check again. Signing in with the GitHub CLI below works while the vault is locked."
+              actions={
+                <Button asChild variant="outline" size="sm">
+                  <Link href="/keys">Open Keys</Link>
+                </Button>
+              }
+            />
           ) : null}
 
           {!ghLoading && !gh?.connected ? (
@@ -1077,7 +1154,14 @@ export default function ShipPage() {
 
           {gh ? (
             <TechnicalDetails
-              value={{ mode: gh.mode, login: gh.login, scopes: gh.scopes, detail: gh.detail }}
+              value={{
+                mode: gh.mode,
+                login: gh.login,
+                scopes: gh.scopes,
+                detail: gh.detail,
+                token_from:
+                  gh.mode === "env" ? "GITHUB_TOKEN, GH_TOKEN or OPENVAULT_GITHUB_TOKEN" : undefined,
+              }}
             />
           ) : null}
         </StepCard>

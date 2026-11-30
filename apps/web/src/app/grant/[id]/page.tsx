@@ -64,17 +64,17 @@ const STATUS: Record<string, { label: string; tone: Tone; text: string }> = {
   ready: {
     label: "Approved",
     tone: "success",
-    text: "Approved. The app can now finish setting up. For your safety the key is never shown on this page.",
+    text: "The app can now finish setting up. For your safety the key is never shown on this page.",
   },
   delivered: {
     label: "Approved, key sent",
     tone: "success",
-    text: "Approved. The app has its key.",
+    text: "The app has its key.",
   },
   denied: {
     label: "Denied",
     tone: "danger",
-    text: "Denied. The app did not get a key.",
+    text: "The app did not get a key.",
   },
   expired: {
     label: "Expired",

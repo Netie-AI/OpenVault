@@ -26,10 +26,13 @@ function plural(n: number, one: string, many: string): string {
 
 export function EnvTextImport({
   disabled = false,
+  disabledHint,
   onImported,
   existingKeys,
 }: {
   disabled?: boolean;
+  /** Shown while disabled. Defaults to the sealed-vault hint. */
+  disabledHint?: string;
   onImported?: () => void;
   /** Keys already in the vault. Rows saved by an earlier import are skipped. */
   existingKeys?: readonly KeyRow[];
@@ -172,7 +175,9 @@ export function EnvTextImport({
           {busy ? "Saving…" : toSave > 0 ? `Save ${plural(toSave, "key", "keys")}` : "Save keys"}
         </Button>
         {disabled ? (
-          <span className="text-xs text-muted-foreground">Unlock the vault above to save keys.</span>
+          <span className="text-xs text-muted-foreground">
+            {disabledHint ?? "Unlock the vault above to save keys."}
+          </span>
         ) : null}
       </div>
 

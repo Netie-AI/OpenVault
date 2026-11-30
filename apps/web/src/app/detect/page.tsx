@@ -10,7 +10,8 @@ import { WarningCallout } from "@/components/ui/WarningCallout";
 import { cn } from "@/lib/utils";
 
 type Device = {
-  kind: string;
+  /** Can be missing or blank in a partial reply. */
+  kind?: string | null;
   name: string;
   /** Unset when the source could not score health. Never invented. */
   health_pct?: number | null;
@@ -146,8 +147,9 @@ const KIND: Record<string, { label: string; icon: LucideIcon }> = {
   cpu: { label: "Processor", icon: Cpu },
 };
 
-function kindOf(kind: string): { label: string; icon: LucideIcon } {
-  return KIND[kind.toLowerCase()] ?? { label: "Device", icon: HardDrive };
+function kindOf(kind: string | null | undefined): { label: string; icon: LucideIcon } {
+  const key = typeof kind === "string" ? kind.toLowerCase() : "";
+  return KIND[key] ?? { label: "Device", icon: HardDrive };
 }
 
 /** The health endpoint's metric labels, in plain words. */
@@ -455,7 +457,7 @@ export default function DetectPage() {
             }
             return (
               <div
-                key={`${d.kind}-${d.name}-${i}`}
+                key={`${d.kind ?? ""}-${d.name}-${i}`}
                 data-glass
                 className="rounded-2xl border border-border bg-card p-5"
               >
