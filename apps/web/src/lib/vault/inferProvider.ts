@@ -23,6 +23,8 @@ export interface ProviderGuess {
 
 interface Rule {
   id: string;
+  /** Vendor name for messages; the catalog name may differ. */
+  name: string;
   /** Matched against the trimmed secret. */
   test: RegExp;
   label: string;
@@ -30,45 +32,71 @@ interface Rule {
 }
 
 const RULES: readonly Rule[] = [
-  // ── Distinctive multi-part prefixes: unambiguous, check first ──────────
-  { id: "anthropic", test: /^sk-ant-/i, label: "Anthropic key prefix sk-ant-" },
-  { id: "openrouter", test: /^sk-or-v1-/i, label: "OpenRouter key prefix sk-or-v1-" },
-  // Catalog id is `github_models`, not `github` — a mismatch here would be
+  // -- Distinctive multi-part prefixes: unambiguous, check first ----------
+  { id: "anthropic", name: "Anthropic", test: /^sk-ant-/i, label: "Looks like an Anthropic key" },
+  { id: "openrouter", name: "OpenRouter", test: /^sk-or-v1-/i, label: "Looks like an OpenRouter key" },
+  // Catalog id is `github_models`, not `github` -- a mismatch here would be
   // recognised and then rejected as "not in the catalog".
   {
     id: "github_models",
+    name: "GitHub",
     test: /^(ghp_|gho_|ghu_|ghs_|github_pat_)/,
-    label: "GitHub token prefix",
+    label: "Looks like a GitHub token",
   },
 
-  // ── Single-token prefixes ─────────────────────────────────────────────
-  { id: "groq", test: /^gsk_/, label: "Groq key prefix gsk_" },
-  { id: "huggingface", test: /^hf_/, label: "Hugging Face token prefix hf_" },
-  { id: "google", test: /^AIza[0-9A-Za-z_-]{10,}/, label: "Google API key prefix AIza" },
-  // Google AI Studio issues a second, newer shape alongside `AIza…`. Without
-  // this the console reports "Unrecognised key format" for a key it fully
+  // -- Single-token prefixes ----------------------------------------------
+  { id: "groq", name: "Groq", test: /^gsk_/, label: "Looks like a Groq key" },
+  { id: "huggingface", name: "Hugging Face", test: /^hf_/, label: "Looks like a Hugging Face token" },
+  {
+    id: "google",
+    name: "Google",
+    test: /^AIza[0-9A-Za-z_-]{10,}/,
+    label: "Looks like a Google API key",
+  },
+  // Google AI Studio issues a second, newer shape alongside `AIza...`. Without
+  // this the console reports an unrecognised format for a key it fully
   // supports, and the user has to know to pick the provider by hand.
-  { id: "google", test: /^AQ\.[0-9A-Za-z_-]{16,}$/, label: "Google AI Studio key prefix AQ." },
-  { id: "xai", test: /^xai-/i, label: "xAI key prefix xai-" },
-  { id: "perplexity", test: /^pplx-/i, label: "Perplexity key prefix pplx-" },
-  { id: "replicate", test: /^r8_/, label: "Replicate token prefix r8_" },
-  { id: "cerebras", test: /^csk-/i, label: "Cerebras key prefix csk-" },
-  { id: "nvidia", test: /^nvapi-/i, label: "NVIDIA NIM key prefix nvapi-" },
-  { id: "fireworks", test: /^fw_/, label: "Fireworks key prefix fw_" },
-  { id: "together", test: /^tgp_v1_/, label: "Together key prefix tgp_v1_" },
-  { id: "mistral", test: /^ms-/i, label: "Mistral key prefix ms-" },
-  { id: "deepseek", test: /^sk-[0-9a-f]{32}$/i, label: "DeepSeek key shape", confidence: "weak" },
+  {
+    id: "google",
+    name: "Google AI Studio",
+    test: /^AQ\.[0-9A-Za-z_-]{16,}$/,
+    label: "Looks like a Google AI Studio key",
+  },
+  { id: "xai", name: "xAI", test: /^xai-/i, label: "Looks like an xAI key" },
+  { id: "perplexity", name: "Perplexity", test: /^pplx-/i, label: "Looks like a Perplexity key" },
+  { id: "replicate", name: "Replicate", test: /^r8_/, label: "Looks like a Replicate token" },
+  { id: "cerebras", name: "Cerebras", test: /^csk-/i, label: "Looks like a Cerebras key" },
+  { id: "nvidia", name: "NVIDIA NIM", test: /^nvapi-/i, label: "Looks like an NVIDIA NIM key" },
+  { id: "fireworks", name: "Fireworks", test: /^fw_/, label: "Looks like a Fireworks key" },
+  { id: "together", name: "Together AI", test: /^tgp_v1_/, label: "Looks like a Together AI key" },
+  { id: "mistral", name: "Mistral", test: /^ms-/i, label: "Looks like a Mistral key" },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    test: /^sk-[0-9a-f]{32}$/i,
+    label: "This may be a DeepSeek key. Check the provider below",
+    confidence: "weak",
+  },
 
-  // ── Generic OpenAI-style. Must come last: it also matches the above ───
-  { id: "openai", test: /^sk-(proj-)?[A-Za-z0-9_-]{16,}$/, label: "OpenAI key prefix sk-" },
+  // -- Generic OpenAI-style. Must come last: it also matches the above ----
+  {
+    id: "openai",
+    name: "OpenAI",
+    test: /^sk-(proj-)?[A-Za-z0-9_-]{16,}$/,
+    label: "Looks like an OpenAI key",
+  },
 ];
+
+function withArticle(name: string): string {
+  return /^[aeiou]/i.test(name) ? `an ${name}` : `a ${name}`;
+}
 
 /**
  * Guess the provider for a secret.
  *
  * `known` is the set of provider ids the catalog actually offers. A rule that
- * fires for a provider we cannot vault is worse than no guess at all — it would
- * prefill a provider the backend then rejects — so those are downgraded to
+ * fires for a provider we cannot vault is worse than no guess at all -- it would
+ * prefill a provider the backend then rejects -- so those are downgraded to
  * "no match" and the user picks manually.
  */
 export function inferProvider(secret: string, known?: ReadonlySet<string>): ProviderGuess {
@@ -84,7 +112,9 @@ export function inferProvider(secret: string, known?: ReadonlySet<string>): Prov
       return {
         providerId: null,
         confidence: "none",
-        reason: `Looks like a ${rule.id} key, but that provider is not in the catalog yet`,
+        reason:
+          `This looks like ${withArticle(rule.name)} key. That provider is not in the ` +
+          "catalog yet, so pick one below.",
       };
     }
     return {
@@ -97,7 +127,7 @@ export function inferProvider(secret: string, known?: ReadonlySet<string>): Prov
   return {
     providerId: null,
     confidence: "none",
-    reason: "Unrecognised key format — pick the provider yourself",
+    reason: "We could not tell which provider this key is for. Pick one below.",
   };
 }
 

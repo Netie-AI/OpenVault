@@ -3,7 +3,7 @@
 /**
  * Add a key by pasting it. That is the whole interaction.
  *
- * Copy rules (CLIPDROP_CONTRACT §4): name the provider, not the action;
+ * Copy rules (CLIPDROP_CONTRACT section 4): name the provider, not the action;
  * never claim a state we have not observed; register-return is a statement,
  * not a question.
  */
@@ -13,11 +13,12 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Modal } from "@/components/ui/Modal";
-import { isApiError } from "@/lib/api/client";
 import {
+  ACCEPTED_PROVIDERS,
   createKey,
-  precheckKey,
+  KEY_ROLE_INFO,
   KEY_ROLES,
+  vaultErrorText,
   type KeyRole,
   type KeyRow,
   type ProviderSpec,
@@ -35,10 +36,20 @@ interface Props {
   providers: ProviderSpec[];
   initialSecret?: string | null;
   pendingRegister?: RegisterIntent | null;
+  /**
+   * Called once the key is saved, after the dialog has closed. The page runs
+   * the first test and refreshes the list; a failure there must not reopen
+   * the dialog, or a second click would save a duplicate key.
+   */
   onStored: (created: KeyRow) => void | Promise<void>;
-  wireToProxy?: boolean;
-  onWireToProxy?: (created: KeyRow) => void;
 }
+
+function withArticle(name: string): string {
+  return /^[aeiou]/i.test(name) ? `an ${name}` : `a ${name}`;
+}
+
+const SELECT_CLASS =
+  "h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground";
 
 export function AddKeyDialog({
   isOpen,
@@ -47,8 +58,6 @@ export function AddKeyDialog({
   initialSecret = null,
   pendingRegister = null,
   onStored,
-  wireToProxy = true,
-  onWireToProxy,
 }: Props) {
   const [secret, setSecret] = useState("");
   const [manualProvider, setManualProvider] = useState<string | null>(null);
@@ -58,28 +67,41 @@ export function AddKeyDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const knownIds = useMemo(() => new Set(providers.map((p) => p.id)), [providers]);
+  // The catalog lists a few providers the store cannot hold yet; offering
+  // them only ends in a refusal.
+  const savable = useMemo(
+    () => providers.filter((p) => ACCEPTED_PROVIDERS.has(p.id)),
+    [providers],
+  );
+  const knownIds = useMemo(() => new Set(savable.map((p) => p.id)), [savable]);
   const guess = useMemo(() => inferProvider(secret, knownIds), [secret, knownIds]);
+
+  const registerId =
+    pendingRegister && knownIds.has(pendingRegister.providerId)
+      ? pendingRegister.providerId
+      : null;
 
   const providerId =
     manualProvider ??
     guess.providerId ??
-    (pendingRegister && (!guess.providerId || guess.confidence === "weak")
-      ? pendingRegister.providerId
-      : null);
+    (registerId && (!guess.providerId || guess.confidence === "weak") ? registerId : null);
 
   const spec = useMemo(
-    () => providers.find((p) => p.id === providerId) ?? null,
-    [providers, providerId],
+    () => savable.find((p) => p.id === providerId) ?? null,
+    [savable, providerId],
+  );
+  const guessSpec = useMemo(
+    () => savable.find((p) => p.id === guess.providerId) ?? null,
+    [savable, guess.providerId],
   );
 
   const role: KeyRole = manualRole ?? spec?.default_role ?? "backup";
   const label = manualLabel ?? (spec ? suggestLabel(spec.name, secret) : "");
 
   const fromRegister =
-    Boolean(pendingRegister) &&
-    providerId === pendingRegister?.providerId &&
-    (!guess.providerId || guess.providerId === pendingRegister.providerId);
+    Boolean(registerId) &&
+    providerId === registerId &&
+    (!guess.providerId || guess.providerId === registerId);
 
   useEffect(() => {
     if (!isOpen) {
@@ -95,52 +117,86 @@ export function AddKeyDialog({
   }, [isOpen, initialSecret]);
 
   useEffect(() => {
-    if (secret.trim() && !guess.providerId && !manualProvider && !pendingRegister) {
+    if (secret.trim() && !guess.providerId && !manualProvider && !registerId) {
       setShowAdvanced(true);
     }
-  }, [secret, guess.providerId, manualProvider, pendingRegister]);
+  }, [secret, guess.providerId, manualProvider, registerId]);
 
   const canSubmit = Boolean(secret.trim() && providerId && label.trim()) && !busy;
 
-  const title = spec
-    ? `${spec.name} key detected`
-    : initialSecret
-      ? "API key detected"
-      : "Add a key";
+  const title =
+    manualProvider && spec
+      ? `Add ${withArticle(spec.name)} key`
+      : spec && guess.providerId === spec.id
+        ? `${spec.name} key found`
+        : spec
+          ? `Add your ${spec.name} key`
+          : initialSecret
+            ? "API key found"
+            : "Add a key";
 
-  const subtitle = fromRegister && pendingRegister
-    ? `You registered ${formatRegisterAgo(pendingRegister.clickedAt)}.`
-    : "Paste it. We work out the provider, store it encrypted, and test it.";
+  const subtitle =
+    fromRegister && pendingRegister && spec
+      ? `You signed up for ${spec.name} ${formatRegisterAgo(pendingRegister.clickedAt)}. Paste the key you got.`
+      : "Paste your key. We work out the provider, save it encrypted on this computer, and test it.";
 
-  async function store(andWire: boolean) {
+  let hint: { tone: "ok" | "warn"; text: string } | null = null;
+  if (secret.trim()) {
+    if (spec && guess.providerId === spec.id) {
+      hint =
+        guess.confidence === "weak"
+          ? { tone: "warn", text: `${guess.reason}.` }
+          : { tone: "ok", text: `Recognised as ${withArticle(spec.name)} key.` };
+    } else if (spec && guessSpec && guessSpec.id !== spec.id) {
+      hint = {
+        tone: "warn",
+        text: `This key looks like ${withArticle(guessSpec.name)} key, not ${spec.name}. Check the provider.`,
+      };
+    } else if (!spec) {
+      hint = { tone: "warn", text: guess.reason || "Pick the provider below." };
+    }
+  }
+
+  async function store() {
     if (!canSubmit || !providerId) return;
     setBusy(true);
     setError("");
+    let created: KeyRow;
     try {
-      const created = await createKey({
+      created = await createKey({
         label: label.trim(),
         provider: providerId,
         secret: secret.trim(),
         role,
-        base_url: spec?.base_url,
+        base_url: spec?.base_url || undefined,
       });
-      // Fire-and-forget probe — no green tick until it returns (page refresh).
-      void precheckKey(created.id).catch(() => undefined);
-      if (fromRegister) clearRegisterIntent();
-      await onStored(created);
-      onClose();
-      if (andWire && wireToProxy) onWireToProxy?.(created);
     } catch (err) {
-      setError(isApiError(err) ? err.message : "Could not store the key");
-    } finally {
+      setError(vaultErrorText(err, "Could not save the key."));
       setBusy(false);
+      return;
+    }
+    // Saved. From here on nothing may leave the dialog open with the secret in it.
+    if (fromRegister) clearRegisterIntent();
+    setBusy(false);
+    setSecret("");
+    onClose();
+    try {
+      await onStored(created);
+    } catch {
+      /* the page reports its own refresh and test failures */
     }
   }
 
   return (
     <Modal isOpen={isOpen} onClose={onClose} maxWidth="34rem" minWidth="min(30rem, 92vw)">
-      <div className="space-y-4 p-1">
-        <div>
+      <form
+        className="space-y-4 p-1"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void store();
+        }}
+      >
+        <div className="pr-8">
           <h2 className="text-base font-semibold text-foreground">{title}</h2>
           <p className="mt-1 text-sm text-muted-foreground">{subtitle}</p>
         </div>
@@ -153,40 +209,39 @@ export function AddKeyDialog({
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder="sk-…"
+            placeholder="Paste the key here"
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && canSubmit) void store(true);
-            }}
           />
-          {secret.trim() && spec ? (
-            <p className="text-xs text-muted-foreground">
-              {spec.name}
-              {guess.reason ? ` · ${guess.reason}` : ""}
-            </p>
-          ) : secret.trim() ? (
-            <p className="text-xs text-warning">
-              {guess.reason || "Pick the provider below"}
+          {hint ? (
+            <p className={`text-xs ${hint.tone === "ok" ? "text-success" : "text-warning"}`}>
+              {hint.text}
             </p>
           ) : null}
         </div>
 
         {spec && !showAdvanced ? (
-          <dl className="rounded-xl border border-border bg-card/50 p-3 text-xs">
-            <div className="flex justify-between gap-4 py-0.5">
-              <dt className="text-muted-foreground">Name</dt>
-              <dd className="truncate text-foreground">{label}</dd>
-            </div>
-            <div className="flex justify-between gap-4 py-0.5">
-              <dt className="text-muted-foreground">Role</dt>
-              <dd className="capitalize text-foreground">{role}</dd>
-            </div>
-            <div className="flex justify-between gap-4 py-0.5">
-              <dt className="text-muted-foreground">Endpoint</dt>
-              <dd className="truncate text-foreground">{spec.base_url}</dd>
-            </div>
-          </dl>
+          <div className="rounded-xl border border-border bg-card/50 p-3 text-xs">
+            <dl className="space-y-1">
+              <div className="flex justify-between gap-4">
+                <dt className="text-muted-foreground">Name</dt>
+                <dd className="truncate text-foreground">{label}</dd>
+              </div>
+              <div className="flex justify-between gap-4">
+                <dt className="text-muted-foreground">Role</dt>
+                <dd className="text-right text-foreground">
+                  {KEY_ROLE_INFO[role].name}
+                  <span className="text-muted-foreground"> ({KEY_ROLE_INFO[role].blurb.toLowerCase()})</span>
+                </dd>
+              </div>
+            </dl>
+            {spec.base_url ? (
+              <details className="mt-2 text-muted-foreground">
+                <summary className="cursor-pointer select-none">Technical details</summary>
+                <p className="mt-1 break-all">Address: {spec.base_url}</p>
+              </details>
+            ) : null}
+          </div>
         ) : null}
 
         {showAdvanced ? (
@@ -195,12 +250,12 @@ export function AddKeyDialog({
               <Label htmlFor="vault-provider">Provider</Label>
               <select
                 id="vault-provider"
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground"
+                className={SELECT_CLASS}
                 value={providerId ?? ""}
                 onChange={(e) => setManualProvider(e.target.value || null)}
               >
-                <option value="">Select a provider…</option>
-                {providers.map((p) => (
+                <option value="">Pick a provider</option>
+                {savable.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
                   </option>
@@ -212,6 +267,7 @@ export function AddKeyDialog({
               <Input
                 id="vault-label"
                 value={label}
+                placeholder="For example: Work OpenAI key"
                 onChange={(e) => setManualLabel(e.target.value)}
               />
             </div>
@@ -219,13 +275,13 @@ export function AddKeyDialog({
               <Label htmlFor="vault-role">Role</Label>
               <select
                 id="vault-role"
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm capitalize text-foreground"
+                className={SELECT_CLASS}
                 value={role}
                 onChange={(e) => setManualRole(e.target.value as KeyRole)}
               >
                 {KEY_ROLES.map((r) => (
                   <option key={r} value={r}>
-                    {r}
+                    {KEY_ROLE_INFO[r].name}: {KEY_ROLE_INFO[r].blurb.toLowerCase()}
                   </option>
                 ))}
               </select>
@@ -233,28 +289,31 @@ export function AddKeyDialog({
           </div>
         ) : null}
 
-        {error ? <p className="text-sm text-destructive">{error}</p> : null}
+        {error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
 
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <Button variant="ghost" size="sm" onClick={() => setShowAdvanced((v) => !v)}>
-            {showAdvanced ? "Hide details" : "Change details"}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowAdvanced((v) => !v)}
+          >
+            {showAdvanced ? "Hide these options" : "Change name or provider"}
           </Button>
-          <div className="flex gap-2">
-            <Button variant="ghost" onClick={onClose} disabled={busy}>
-              Not now
+          <div className="ml-auto flex gap-2">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>
+              Cancel
             </Button>
-            {wireToProxy ? (
-              <Button onClick={() => void store(true)} disabled={!canSubmit}>
-                {busy ? "Stored · testing…" : "Add & open FreeRoute"}
-              </Button>
-            ) : (
-              <Button onClick={() => void store(false)} disabled={!canSubmit}>
-                {busy ? "Stored · testing…" : "Add key"}
-              </Button>
-            )}
+            <Button type="submit" disabled={!canSubmit}>
+              {busy ? "Saving…" : "Save key"}
+            </Button>
           </div>
         </div>
-      </div>
+      </form>
     </Modal>
   );
 }

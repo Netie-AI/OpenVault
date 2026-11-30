@@ -1,13 +1,18 @@
 "use client";
 
 /**
- * ClipDrop — paste/drop front door for the vault.
+ * Paste or drop a key to start adding it.
  *
- * Detect is automatic; store is one deliberate tap (CLIPDROP_CONTRACT).
- * Motion exists to show causality: pulse = we saw it; chip = identity known.
+ * Detect is automatic; saving is one deliberate tap in the add dialog
+ * (CLIPDROP_CONTRACT). The clipboard is only read from an explicit button
+ * press: reading it on window focus made the browser ask for clipboard
+ * permission and could pop the add dialog open uninvited.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { ClipboardPaste } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { providerDisplayName } from "@/lib/api/keys";
 import { inferProvider, looksLikeApiSecret } from "@/lib/vault/inferProvider";
 
 interface Props {
@@ -17,6 +22,10 @@ interface Props {
   /** Catalog ids so the chip can name the provider. */
   knownProviderIds?: ReadonlySet<string>;
   providerNames?: ReadonlyMap<string, string>;
+  /** Vault locked: ignore pastes and say why. */
+  disabled?: boolean;
+  /** What to say while disabled. Defaults to the unlock hint. */
+  disabledHint?: string;
 }
 
 export function ClipDropZone({
@@ -25,13 +34,22 @@ export function ClipDropZone({
   ignoreSecret = null,
   knownProviderIds,
   providerNames,
+  disabled = false,
+  disabledHint = "Unlock the vault above to add keys.",
 }: Props) {
-  const [hint, setHint] = useState("Paste or drop an API key");
+  const [hint, setHint] = useState<string | null>(null);
   const [chip, setChip] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [pulsing, setPulsing] = useState(false);
+  const [shortcut, setShortcut] = useState("Ctrl+V");
   const lastOffered = useRef<string | null>(null);
   const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.userAgent)) {
+      setShortcut("Cmd+V");
+    }
+  }, []);
 
   const pulseOnce = useCallback(() => {
     setPulsing(true);
@@ -40,26 +58,24 @@ export function ClipDropZone({
   }, []);
 
   const offer = useCallback(
-    (raw: string) => {
+    (raw: string, explicit = false) => {
+      if (disabled) return false;
       const secret = raw.trim();
       if (!looksLikeApiSecret(secret)) return false;
-      if (secret === ignoreSecret || secret === lastOffered.current) return false;
+      // A deliberate button press may re-offer the same key; a stray paste may not.
+      if (!explicit && (secret === ignoreSecret || secret === lastOffered.current)) return false;
       lastOffered.current = secret;
 
       const guess = inferProvider(secret, knownProviderIds);
-      const name =
-        (guess.providerId && providerNames?.get(guess.providerId)) ||
-        (guess.providerId
-          ? guess.providerId.charAt(0).toUpperCase() + guess.providerId.slice(1)
-          : null);
-      // Name the provider, not the action (CLIPDROP_CONTRACT §4).
-      setChip(name ? `${name} key detected` : "API key detected");
-      setHint(name ? `${name} key detected` : "API key detected");
+      const name = guess.providerId ? providerDisplayName(guess.providerId, providerNames) : null;
+      // Name the provider, not the action (CLIPDROP_CONTRACT section 4).
+      setChip(name ? `${name} key found` : "API key found");
+      setHint(null);
       pulseOnce();
       onSecret(secret);
       return true;
     },
-    [ignoreSecret, knownProviderIds, onSecret, providerNames, pulseOnce],
+    [disabled, ignoreSecret, knownProviderIds, onSecret, providerNames, pulseOnce],
   );
 
   useEffect(() => {
@@ -71,29 +87,6 @@ export function ClipDropZone({
     }
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }, [offer]);
-
-  // Focused-tab clipboard read only — background poll is Electron + Settings.
-  useEffect(() => {
-    async function checkClipboard() {
-      try {
-        if (!navigator.clipboard?.readText) return;
-        if (document.visibilityState !== "visible") return;
-        const text = await navigator.clipboard.readText();
-        offer(text);
-      } catch {
-        /* NotAllowedError — ignore */
-      }
-    }
-    function onFocus() {
-      void checkClipboard();
-    }
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
-    };
   }, [offer]);
 
   useEffect(() => {
@@ -112,64 +105,103 @@ export function ClipDropZone({
     [],
   );
 
+  async function pasteFromClipboard() {
+    if (disabled) return;
+    try {
+      if (!navigator.clipboard?.readText) {
+        setHint(`This browser does not allow reading the clipboard. Press ${shortcut} instead.`);
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      if (!offer(text, true)) {
+        setChip(null);
+        setHint(
+          text.trim()
+            ? "What you copied does not look like an API key. Copy the key again, then try once more."
+            : "Your clipboard is empty. Copy the key first, then try again.",
+        );
+      }
+    } catch {
+      setChip(null);
+      setHint(`The browser blocked reading the clipboard. Press ${shortcut} on this page instead.`);
+    }
+  }
+
   function onDrop(e: React.DragEvent) {
     e.preventDefault();
     setDragOver(false);
+    if (disabled) return;
     const text =
       e.dataTransfer.getData("text/plain") || e.dataTransfer.getData("text") || "";
-    if (offer(text)) return;
-    setHint("That doesn't look like an API key");
+    if (offer(text, true)) return;
+    setHint("That does not look like an API key. Drop the key text itself.");
     setChip(null);
   }
+
+  const lead = disabled
+    ? disabledHint
+    : hero
+      ? `Press ${shortcut} anywhere on this page, or drag a key here. We ask before saving it.`
+      : `Have a key copied? Press ${shortcut} on this page or drag it here.`;
+
+  const pasteButton = (
+    <Button
+      variant="outline"
+      size="sm"
+      onClick={() => void pasteFromClipboard()}
+      disabled={disabled}
+    >
+      <ClipboardPaste aria-hidden />
+      Paste from clipboard
+    </Button>
+  );
 
   return (
     <div
       role="region"
-      aria-label="Paste or drop API key"
+      aria-label="Paste or drop an API key"
+      tabIndex={0}
       onDragOver={(e) => {
         e.preventDefault();
-        setDragOver(true);
+        if (!disabled) setDragOver(true);
       }}
       onDragLeave={() => setDragOver(false)}
       onDrop={onDrop}
       data-glass
       className={
-        hero
-          ? `ov-clipdrop rounded-2xl border-2 border-dashed px-6 py-14 text-center ${
-              dragOver ? "border-foreground bg-accent/40" : "border-border bg-card"
-            }`
-          : `ov-clipdrop rounded-xl border border-dashed px-4 py-4 text-sm ${
-              dragOver ? "border-foreground bg-accent/40" : "border-border bg-card/60"
-            }`
+        (hero
+          ? "ov-clipdrop rounded-2xl border-2 border-dashed px-5 py-10 text-center sm:px-6 sm:py-12 "
+          : "ov-clipdrop flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3 text-sm ") +
+        (dragOver ? "border-foreground bg-accent/40 " : hero ? "border-border bg-card " : "border-border bg-card/60 ") +
+        "outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       }
       data-pulse={pulsing ? "1" : undefined}
     >
-      <p className={hero ? "text-base font-medium text-foreground" : "font-medium text-foreground"}>
-        {hero ? "Copy a key. We catch it." : "ClipDrop"}
-      </p>
-      {chip ? (
-        <p
-          key={chip}
-          className="ov-chip-in mx-auto mt-2 inline-block rounded-full border border-border px-2.5 py-0.5 text-xs text-foreground"
-        >
-          {chip}
-        </p>
+      {hero ? (
+        <>
+          <p className="text-base font-medium text-foreground">Paste a key to add it</p>
+          <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">{lead}</p>
+          {chip ? (
+            <p
+              key={chip}
+              className="ov-chip-in mx-auto mt-3 inline-block rounded-full border border-border px-2.5 py-0.5 text-xs text-foreground"
+            >
+              {chip}
+            </p>
+          ) : null}
+          {hint ? <p className="mx-auto mt-3 max-w-md text-xs text-warning">{hint}</p> : null}
+          <div className="mt-5 flex justify-center">{pasteButton}</div>
+        </>
       ) : (
-        <p
-          className={
-            hero
-              ? "mx-auto mt-2 max-w-md text-sm text-muted-foreground"
-              : "mt-1 text-xs text-muted-foreground"
-          }
-        >
-          {hint}
-        </p>
+        <>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm text-muted-foreground">{lead}</p>
+            {chip ? <p className="mt-1 text-xs text-foreground">{chip}</p> : null}
+            {hint ? <p className="mt-1 text-xs text-warning">{hint}</p> : null}
+          </div>
+          {pasteButton}
+        </>
       )}
-      {hero && !chip ? (
-        <p className="mt-4 text-xs text-muted-foreground">
-          Paste here or drop a key — we ask once before storing.
-        </p>
-      ) : null}
     </div>
   );
 }
