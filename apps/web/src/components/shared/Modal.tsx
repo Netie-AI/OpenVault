@@ -31,17 +31,23 @@ const Modal: React.FC<ModalProps> = ({ isOpen, onClose, title, children, maxWidt
   };
 
   return (
-    <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+    // Same scrim as ui/Modal: a theme token on light skins, a dark wash on dark ones.
+    <div className="fixed inset-0 bg-background/70 dark:bg-black/55 dim:bg-black/55 backdrop-blur-sm flex items-center justify-center z-50 p-4">
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
         className={`bg-card text-foreground rounded-[24px] border border-border/50 ${widthClasses[maxWidth]} w-full shadow-2xl max-h-[90vh] overflow-y-auto`}
       >
-        <div className="sticky top-0 bg-card border-b border-border/50 px-6 py-4 flex items-center justify-between rounded-t-[24px]">
-          <h3 className="text-lg font-semibold text-foreground">{title}</h3>
+        <div className="sticky top-0 bg-card border-b border-border/50 px-4 py-4 sm:px-6 flex items-center justify-between gap-3 rounded-t-[24px]">
+          <h3 className="min-w-0 text-lg font-semibold text-foreground">{title}</h3>
           <button
+            type="button"
             onClick={onClose}
-            className="text-muted-foreground hover:text-foreground transition-colors"
+            aria-label="Close"
+            className="shrink-0 rounded-lg text-muted-foreground hover:text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           >
-            <X className="w-5 h-5" />
+            <X className="w-5 h-5" aria-hidden="true" />
           </button>
         </div>
         <div className="p-6">{children}</div>
