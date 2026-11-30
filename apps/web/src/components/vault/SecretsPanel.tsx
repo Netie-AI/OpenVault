@@ -6,14 +6,13 @@
  * Masks in the list; reveal only on click (cleared after a short window).
  * No CVV field: the backend refuses CVV with 400 and that refusal must stay visible.
  * Sealed vault: parent shows VaultSealBar; this panel only disables mutate.
- * Every `/api/secrets*` route needs the admin token (the loopback attach does
- * not cover it), so a 401 replaces the lists with one notice instead of
- * showing false empty states.
+ * Every `/api/secrets*` route needs a signed-in browser (or the admin token
+ * from another address), so a 401 replaces the lists with one sign-in notice
+ * instead of showing false empty states.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
-import { KeyRound } from "lucide-react";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { Button } from "@/components/ui/button";
 import DropdownMenu, { type MenuAction } from "@/components/ui/DropdownMenu";
 import { Input } from "@/components/ui/input";
@@ -52,35 +51,11 @@ const TONE_CLASS: Record<Tone, string> = {
 };
 
 /**
- * One notice for "this needs the admin token", shared with the vault page so
- * the wording and the fix are the same everywhere.
+ * One notice for "this browser is not signed in", shared with the vault page
+ * so the wording and the fix are the same everywhere.
  */
-export function AdminTokenNotice({
-  title,
-  body,
-}: {
-  title: string;
-  body: string;
-}) {
-  return (
-    <div
-      data-glass
-      role="status"
-      className="flex flex-wrap items-start gap-3 rounded-2xl border border-info-border bg-info-bg p-4"
-    >
-      <KeyRound aria-hidden className="mt-0.5 size-4 shrink-0 text-info" />
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium text-foreground">{title}</p>
-        <p className="mt-1 text-sm text-muted-foreground">{body}</p>
-        <p className="mt-1 text-xs text-muted-foreground">
-          The token is in the file named admin_token in your OpenVault data folder.
-        </p>
-      </div>
-      <Button asChild variant="outline" size="sm">
-        <Link href="/providers">Open Providers</Link>
-      </Button>
-    </div>
-  );
+export function AdminTokenNotice({ title, body }: { title: string; body: string }) {
+  return <AdminRequiredNotice title={title} message={body} />;
 }
 
 function digitsOnly(value: string): string {
@@ -469,13 +444,13 @@ export function SecretsPanel({
 
       {adminNeeded && adminNoticeAbove ? (
         <p role="status" className="text-sm text-muted-foreground">
-          Passwords and cards need your admin token too. The note at the top of this page says
-          how to add it.
+          Passwords and cards load once this browser is signed in. Use the sign-in box at the top
+          of this page.
         </p>
       ) : adminNeeded ? (
         <AdminTokenNotice
-          title="Passwords and cards need your admin token"
-          body="Paste the token once at the top of the Providers page in this browser tab, then come back and reload this page."
+          title="Sign in this browser to see passwords and cards"
+          body="Passwords and cards stay hidden until this browser is signed in. You sign in once."
         />
       ) : loadError ? (
         <div

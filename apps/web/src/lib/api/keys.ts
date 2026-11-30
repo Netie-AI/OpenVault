@@ -134,15 +134,14 @@ export interface KeyRow {
 /* -- Error text a person can act on ------------------------------------ */
 
 /**
- * Shown when a route needs `X-OpenVault-Admin` and this tab has none. The
- * loopback attach covers only status, unseal, listing and adding keys; every
- * other vault action still needs the token from the Providers page.
+ * Shown when a route needs `X-OpenVault-Admin` and none was attached. Before
+ * this browser signs in, the loopback attach covers only status, unseal and
+ * the key list; every other vault action needs the one-time sign-in.
  */
 export const ADMIN_TOKEN_NEEDED =
-  "This needs your admin token. Paste it once at the top of the Providers page " +
-  "in this browser tab, then try again.";
+  "This browser is not signed in yet. Sign in with the box on this page, then try again.";
 
-/** The backend refused because this tab has no admin token. */
+/** The backend refused because this browser is not signed in (or this tab has no admin token). */
 export function needsAdminToken(err: unknown): boolean {
   return isApiError(err) && err.status === 401;
 }

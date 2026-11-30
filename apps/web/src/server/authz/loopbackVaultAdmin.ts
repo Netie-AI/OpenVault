@@ -29,8 +29,11 @@
  * passes CSRF and is refused here (its fetches are `same-site`, not
  * `same-origin`). A request with neither proof (curl, a Referer-only form, a
  * typed address bar URL, which is `none`) is refused. Page scripts cannot set
- * Origin or Sec-Fetch-*; a local process can, but it can already read the
- * admin file itself.
+ * Origin or Sec-Fetch-*, but any non-browser client can, including another OS
+ * user on this machine who cannot read the admin file. So console admin routes
+ * also need the HttpOnly, SameSite=Strict sign-in cookie from consoleSession.ts,
+ * which only a browser that signed in holds. Bootstrap routes (status, unseal,
+ * key list) keep the #125 behaviour and need no cookie.
  *
  * `/api/apikeys`, `/api/accounts/*` and the `/keys/*` signing routes are not
  * console routes and never attach. The file is not read for any other method
@@ -42,6 +45,7 @@ import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { verifySessionValue } from "./consoleSession";
 import { isLoopbackHost } from "./routeGuard";
 
 export const LOOPBACK_ADMIN_HEADER = "X-OpenVault-Admin";
@@ -224,20 +228,43 @@ export interface LoopbackAttachRequest {
   origin?: string | null;
   /** Raw request Sec-Fetch-Site header. Required for console reads. */
   fetchSite?: string | null;
+  /** The ov_console sign-in cookie value. Required for console admin routes. */
+  session?: string | null;
 }
 
-/** Whether this request may carry the local admin file token. Reads no file. */
-export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
-  if (!isLoopbackHost(input.urlHost)) return false;
-  if (!hostHeaderIsLoopback(input.hostHeader)) return false;
-  if (isLoopbackVaultBootstrap(input.method, input.pathname)) return true;
+/**
+ * Which attach rule a request falls under, before any file is read:
+ * `bootstrap` (status, unseal, key list; #125) or `console` (every other
+ * console admin route; also needs a valid sign-in cookie, checked in
+ * {@link applyLoopbackAdminHeader} against the file token). Null = no attach.
+ */
+export function loopbackAttachKind(input: LoopbackAttachRequest): "bootstrap" | "console" | null {
+  if (!isLoopbackHost(input.urlHost)) return null;
+  if (!hostHeaderIsLoopback(input.hostHeader)) return null;
+  if (isLoopbackVaultBootstrap(input.method, input.pathname)) return "bootstrap";
   if (isLoopbackConsoleRead(input.method, input.pathname)) {
-    return consoleReadIsSameOrigin(input.origin, input.fetchSite, input.hostHeader);
+    return consoleReadIsSameOrigin(input.origin, input.fetchSite, input.hostHeader)
+      ? "console"
+      : null;
   }
-  return (
+  if (
     isLoopbackConsoleWrite(input.method, input.pathname) &&
     consoleOriginMatches(input.origin, input.fetchSite, input.hostHeader)
-  );
+  ) {
+    return "console";
+  }
+  return null;
+}
+
+/**
+ * Whether this request may carry the local admin file token, apart from the
+ * sign-in cookie (which needs the file to check). Reads no file. A console
+ * route with no cookie value at all is refused here so the file is not read.
+ */
+export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
+  const kind = loopbackAttachKind(input);
+  if (kind === "bootstrap") return true;
+  return kind === "console" && Boolean(input.session);
 }
 
 function expandHome(value: string, homedir: string): string {
@@ -285,15 +312,18 @@ export function readLocalAdminToken(
  * unauthenticated at this layer. `urlHost` is the middleware URL host and
  * `hostHeader` is the raw request Host header; both must be loopback. Console
  * admin routes also need a same-origin proof (see {@link consoleOriginMatches}
- * and {@link consoleReadIsSameOrigin}).
+ * and {@link consoleReadIsSameOrigin}) and a sign-in cookie minted from this
+ * same token (see consoleSession.ts).
  */
 export function applyLoopbackAdminHeader(
   headers: Headers,
-  input: LoopbackAttachRequest & { token: string },
+  input: LoopbackAttachRequest & { token: string; nowS?: number },
 ): boolean {
-  if (!loopbackAdminAllowed(input)) return false;
+  const kind = loopbackAttachKind(input);
+  if (!kind) return false;
   const token = sanitizeAdminToken(input.token);
   if (!token) return false;
+  if (kind === "console" && !verifySessionValue(input.session, token, input.nowS)) return false;
   headers.set(LOOPBACK_ADMIN_HEADER, token);
   return true;
 }

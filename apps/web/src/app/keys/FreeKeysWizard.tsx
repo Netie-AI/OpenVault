@@ -186,7 +186,7 @@ export function FreeKeysWizard({
           ok: "Saved to the vault.",
           info:
             isApiError(err) && err.status === 401
-              ? "Not tested yet. The quick test needs your admin token, so this key was not checked."
+              ? "Not tested yet. This browser is not signed in, so the quick test did not run."
               : "Not tested yet. The quick test could not run, so this key was not checked.",
         });
       });

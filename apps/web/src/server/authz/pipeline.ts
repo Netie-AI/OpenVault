@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { classifyRoute } from "./classify";
+import { CONSOLE_SESSION_COOKIE } from "./consoleSession";
 import { validateBrowserMutationOrigin, isMutationMethod } from "./csrf";
 import {
   AUTHZ_HEADER_PEER_LOCALITY,
@@ -159,18 +160,13 @@ export async function runAuthzPipeline(
   // The URL host alone is not a gate: `next start -H 127.0.0.1` builds it from
   // the bind address, so it is loopback for a DNS-rebinding request too. The raw
   // Host header must also be loopback. A spoofed X-Forwarded-For must not load
-  // the admin file. Console admin routes also need a same-origin proof.
-  const attach = {
-    method,
-    pathname,
-    urlHost: request.nextUrl.hostname,
-    hostHeader: request.headers.get("host"),
-    origin: request.headers.get("origin"),
-    fetchSite: request.headers.get("sec-fetch-site"),
-  };
+  // the admin file. Console admin routes also need a same-origin proof and the
+  // sign-in cookie.
+  const attach = attachInput(request);
   if (loopbackAdminAllowed(attach)) {
     applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() });
   }
+  dropSessionCookie(requestHeaders);
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   applyCorsHeaders(response, request);
@@ -185,14 +181,7 @@ export async function runAuthzPipeline(
  * origin check and forwards the header to POST /api/keys/cards.
  */
 export function attachLoopbackAdminForConsoleRoute(request: NextRequest): NextResponse {
-  const attach = {
-    method: request.method.toUpperCase(),
-    pathname: request.nextUrl.pathname,
-    urlHost: request.nextUrl.hostname,
-    hostHeader: request.headers.get("host"),
-    origin: request.headers.get("origin"),
-    fetchSite: request.headers.get("sec-fetch-site"),
-  };
+  const attach = attachInput(request);
   if (!loopbackAdminAllowed(attach)) return NextResponse.next();
   const requestHeaders = new Headers(request.headers);
   for (const trusted of AUTHZ_TRUSTED_HEADERS) {
@@ -201,5 +190,30 @@ export function attachLoopbackAdminForConsoleRoute(request: NextRequest): NextRe
   if (!applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() })) {
     return NextResponse.next();
   }
+  dropSessionCookie(requestHeaders);
   return NextResponse.next({ request: { headers: requestHeaders } });
+}
+
+function attachInput(request: NextRequest) {
+  return {
+    method: request.method.toUpperCase(),
+    pathname: request.nextUrl.pathname,
+    urlHost: request.nextUrl.hostname,
+    hostHeader: request.headers.get("host"),
+    origin: request.headers.get("origin"),
+    fetchSite: request.headers.get("sec-fetch-site"),
+    session: request.cookies.get(CONSOLE_SESSION_COOKIE)?.value ?? null,
+  };
+}
+
+/** The sign-in cookie is for this middleware only; never forward it upstream. */
+function dropSessionCookie(headers: Headers): void {
+  const raw = headers.get("cookie");
+  if (!raw) return;
+  const kept = raw
+    .split(";")
+    .map((part) => part.trim())
+    .filter((part) => part && !part.startsWith(`${CONSOLE_SESSION_COOKIE}=`));
+  if (kept.length) headers.set("cookie", kept.join("; "));
+  else headers.delete("cookie");
 }

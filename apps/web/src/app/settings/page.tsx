@@ -6,12 +6,20 @@
  */
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, LogOut } from "lucide-react";
+import { ConsoleSignIn } from "@/components/shared/ConsoleSignIn";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Switch } from "@/components/ui/Switch";
+import { LOCAL_CONSOLE_URL } from "@/keys/copy";
 import { apiGet, isApiError } from "@/lib/api/client";
+import {
+  fetchConsoleSession,
+  onLoopbackConsole,
+  signOutConsole,
+  type ConsoleSessionState,
+} from "@/lib/api/consoleSession";
 import { cn } from "@/lib/utils";
 
 const CLIPBOARD_PREF_KEY = "openvault.clipboard_watch";
@@ -78,6 +86,14 @@ export default function SettingsPage() {
   const [origin, setOrigin] = useState("");
   const [round, setRound] = useState(0);
 
+  // This browser's sign-in. "checking" until the first answer; null if the check failed.
+  const [session, setSession] = useState<ConsoleSessionState | null | "checking">("checking");
+  const [sessionRound, setSessionRound] = useState(0);
+  const [onThisComputer, setOnThisComputer] = useState(true);
+  const [linkExpired, setLinkExpired] = useState(false);
+  const [signOutErr, setSignOutErr] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+
   useEffect(() => {
     let cancelled = false;
     setIsDesktop(Boolean(window.openvault?.isDesktop));
@@ -126,6 +142,36 @@ export default function SettingsPage() {
     return () => ctrl.abort();
   }, [round]);
 
+  useEffect(() => {
+    setOnThisComputer(onLoopbackConsole());
+    setLinkExpired(new URLSearchParams(window.location.search).get("signin") === "expired");
+  }, []);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void fetchConsoleSession(ctrl.signal).then((state) => {
+      if (!ctrl.signal.aborted) setSession(state);
+    });
+    return () => ctrl.abort();
+  }, [sessionRound]);
+
+  function afterSignIn() {
+    setLinkExpired(false);
+    window.history.replaceState(null, "", window.location.pathname);
+    setSessionRound((n) => n + 1);
+  }
+
+  async function signOut() {
+    setSigningOut(true);
+    setSignOutErr("");
+    const ok = await signOutConsole();
+    setSigningOut(false);
+    if (ok) setSessionRound((n) => n + 1);
+    else setSignOutErr("Could not sign out. Try again.");
+  }
+
+  const signedIn = session !== "checking" && session !== null && session.signedIn;
+
   async function onToggle(next: boolean) {
     const previous = watchClipboard;
     setToggleErr("");
@@ -164,6 +210,60 @@ export default function SettingsPage() {
       />
 
       <div className="space-y-6">
+        <section data-glass aria-labelledby="browser-title" className="rounded-2xl border border-border bg-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="browser-title" className="text-sm font-semibold text-foreground">
+              This browser
+            </h2>
+            {session === "checking" ? (
+              <StatusBadge tone="neutral">Checking...</StatusBadge>
+            ) : signedIn ? (
+              <StatusBadge tone="success">Signed in</StatusBadge>
+            ) : (
+              <StatusBadge tone="neutral">Not signed in</StatusBadge>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {signedIn
+              ? "This browser can save, test, show and remove keys, passwords and cards. The sign-in lasts 30 days."
+              : "Sign in once so this browser can save, test, show and remove keys, passwords and cards."}
+          </p>
+          {linkExpired && !signedIn ? (
+            <p role="alert" className="mt-2 text-sm text-danger">
+              That sign-in link expired or was not right. A link works for 10 minutes. Run the
+              script again, or paste the admin token below.
+            </p>
+          ) : null}
+
+          {!onThisComputer ? (
+            <p className="mt-3 text-sm text-muted-foreground">
+              Sign-in only works on the computer that runs OpenVault. Open{" "}
+              <code className="font-mono text-foreground">{LOCAL_CONSOLE_URL}</code> there.
+            </p>
+          ) : session === "checking" ? null : session === null ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <p className="text-sm text-danger">Could not check this browser&apos;s sign-in.</p>
+              <Button size="sm" variant="outline" onClick={() => setSessionRound((n) => n + 1)}>
+                Check again
+              </Button>
+            </div>
+          ) : signedIn ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" disabled={signingOut} onClick={() => void signOut()}>
+                <LogOut aria-hidden="true" />
+                {signingOut ? "Signing out..." : "Sign out this browser"}
+              </Button>
+              {signOutErr ? <p className="text-sm text-danger">{signOutErr}</p> : null}
+            </div>
+          ) : !session.ready ? (
+            <p className="mt-3 text-sm text-muted-foreground">
+              OpenVault has not made its admin token yet. Start OpenVault once, then reload this page.
+            </p>
+          ) : (
+            <ConsoleSignIn className="mt-4" onSignedIn={afterSignIn} />
+          )}
+        </section>
+
         <section data-glass aria-labelledby="clip-title" className="rounded-2xl border border-border bg-card p-5">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
