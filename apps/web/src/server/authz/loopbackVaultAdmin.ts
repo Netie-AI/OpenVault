@@ -5,8 +5,9 @@
  * including from 127.0.0.1. The browser must not paste that token. When the
  * request is addressed to a loopback host, this reads the local admin file and
  * sets the header on the upstream request for status, passphrase unseal, Hello
- * unseal, and GET /api/keys. Next applies that header to the /ov-api rewrite
- * and strips it from the browser response.
+ * unseal, and the masked reads in BOOTSTRAP (key list, price list, key health,
+ * secrets list, env scan). Next applies that header to the /ov-api rewrite and
+ * strips it from the browser response.
  *
  * "Addressed to a loopback host" means BOTH of these hold:
  *   1. the middleware URL host is loopback, and
@@ -17,7 +18,8 @@
  * for every request. A DNS-rebinding page sends `Host: evil.example:3010` to
  * 127.0.0.1:3010 and only the Host header differs. (2) is what refuses it.
  *
- * Console writes (save a key, issue the operator Cortex key) also attach, but
+ * Console writes (save a key, test it, issue the operator Cortex key, add the
+ * local placeholders, lock the vault) also attach, but
  * only when the browser proves the page is the console itself: `Origin` must
  * equal the console origin built from the same loopback `Host`, and
  * `Sec-Fetch-Site`, when sent, must be `same-origin`. The CSRF layer accepts
@@ -38,18 +40,35 @@ import { isLoopbackHost } from "./routeGuard";
 
 export const LOOPBACK_ADMIN_HEADER = "X-OpenVault-Admin";
 
-const BOOTSTRAP: ReadonlyArray<{ method: string; path: string }> = [
+type RouteRow = { method: string; path: string | RegExp };
+
+/** One key id path segment, as the backend issues them. */
+const KEY_ID = "[A-Za-z0-9_-]{1,128}";
+
+const BOOTSTRAP: ReadonlyArray<RouteRow> = [
   { method: "GET", path: "/api/vault/status" },
   { method: "POST", path: "/api/vault/unseal" },
   { method: "POST", path: "/api/vault/webauthn/unseal/begin" },
   { method: "POST", path: "/api/vault/webauthn/unseal/finish" },
   { method: "GET", path: "/api/keys" },
+  // Reads the Keys and Vault pages make on open. Each is masked or holds no
+  // secret: the Subscribe price list, per-key health stats, the secrets list
+  // and the env scan. None decrypts anything. A page that proves a pasted
+  // token must use an admin-only read that is not on this list.
+  { method: "GET", path: "/api/keys/packs" },
+  { method: "GET", path: new RegExp(`^/api/keys/${KEY_ID}/health$`) },
+  { method: "GET", path: "/api/secrets" },
+  { method: "GET", path: "/api/vault/env-scan" },
 ];
 
 /** Writes from the console page. Attach also needs a same-origin proof. */
-const CONSOLE_WRITES: ReadonlyArray<{ method: string; path: string }> = [
+const CONSOLE_WRITES: ReadonlyArray<RouteRow> = [
   { method: "POST", path: "/api/keys" },
+  { method: "POST", path: new RegExp(`^/api/keys/${KEY_ID}/precheck$`) },
   { method: "POST", path: "/api/keys/cortex" },
+  // Local placeholder slots (no secret), and Lock, which only removes access.
+  { method: "POST", path: "/api/vault/seed-essentials" },
+  { method: "POST", path: "/api/vault/lock" },
 ];
 
 /** Path after the /ov-api prefix, with no query and no traversal. */
@@ -116,15 +135,14 @@ export function hostHeaderIsLoopback(hostHeader: string | null | undefined): boo
   return LOOPBACK_HOST_NAMES.has(name.toLowerCase());
 }
 
-function matchesRoute(
-  rows: ReadonlyArray<{ method: string; path: string }>,
-  method: string,
-  pathname: string,
-): boolean {
+function matchesRoute(rows: ReadonlyArray<RouteRow>, method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
   const bare = vaultBackendPath(pathname);
   if (!bare) return false;
-  return rows.some((row) => row.method === verb && row.path === bare);
+  return rows.some(
+    (row) =>
+      row.method === verb && (typeof row.path === "string" ? row.path === bare : row.path.test(bare)),
+  );
 }
 
 export function isLoopbackVaultBootstrap(method: string, pathname: string): boolean {

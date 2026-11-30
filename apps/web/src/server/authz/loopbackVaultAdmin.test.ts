@@ -119,6 +119,20 @@ test("bootstrap paths are exact", () => {
     isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/webauthn/register/begin"),
     false,
   );
+  // Masked reads the Keys and Vault pages make on open.
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/packs"), true);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/keys/packs/simulate"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/health?window=24h"), true);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/a/b/health"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/reveal"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets"), true);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets/abc123/reveal"), false);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/secrets/passwords"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/vault/env-scan"), true);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/ingest-env"), false);
+  // Kept off both lists so a page can still prove a pasted token with it.
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/quota"), false);
+  assert.equal(isLoopbackConsoleWrite("GET", "/ov-api/api/keys/quota"), false);
   assert.equal(isLoopbackVaultBootstrap("HEAD", "/ov-api/api/vault/status"), false);
   assert.equal(sanitizeAdminToken(`  ${TOKEN}\n`), TOKEN);
   assert.equal(sanitizeAdminToken(`${TOKEN}\nnope`), "");
@@ -175,7 +189,7 @@ test("apply refuses a non-loopback host and a mutation", () => {
   assert.equal(headers.get("x-openvault-admin"), TOKEN);
 });
 
-test("loopback bootstrap and console key saves attach; other mutations do not", async () => {
+test("loopback bootstrap, masked reads and console writes attach; other mutations do not", async () => {
   await withTokenFile("token", async () => {
     assert.equal(readLocalAdminToken(), TOKEN);
 
@@ -224,10 +238,30 @@ test("loopback bootstrap and console key saves attach; other mutations do not", 
       "content-type": "application/json",
     });
     assert.equal(upstreamAdmin(rotate), null);
+    // Lock, precheck and the local placeholders are console writes too.
     const lock = await call("http://127.0.0.1:3010/ov-api/api/vault/lock", "POST", {
       origin: "http://127.0.0.1:3010",
     });
-    assert.equal(upstreamAdmin(lock), null);
+    assert.equal(upstreamAdmin(lock), TOKEN);
+    const precheck = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/precheck", "POST", {
+      origin: "http://127.0.0.1:3010",
+    });
+    assert.equal(upstreamAdmin(precheck), TOKEN);
+    const seed = await call("http://127.0.0.1:3010/ov-api/api/vault/seed-essentials", "POST", {
+      origin: "http://127.0.0.1:3010",
+      "content-type": "application/json",
+    });
+    assert.equal(upstreamAdmin(seed), TOKEN);
+    const lockElsewhere = await call("http://127.0.0.1:3010/ov-api/api/vault/lock", "POST", {
+      origin: "http://127.0.0.1:5173",
+    });
+    assert.equal(upstreamAdmin(lockElsewhere), null);
+    const health = await call("http://127.0.0.1:3010/ov-api/api/keys/abc/health?window=24h");
+    assert.equal(upstreamAdmin(health), TOKEN);
+    const secretsList = await call("http://127.0.0.1:3010/ov-api/api/secrets");
+    assert.equal(upstreamAdmin(secretsList), TOKEN);
+    const quota = await call("http://127.0.0.1:3010/ov-api/api/keys/quota");
+    assert.equal(upstreamAdmin(quota), null);
     const register = await call(
       "http://127.0.0.1:3010/ov-api/api/vault/webauthn/register/begin",
       "POST",
@@ -264,11 +298,18 @@ test("console write paths are exact", () => {
   assert.equal(isLoopbackConsoleWrite("PATCH", "/ov-api/api/keys/abc"), false);
   assert.equal(isLoopbackConsoleWrite("DELETE", "/ov-api/api/keys/abc"), false);
   assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/rotate"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/precheck"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/precheck"), true);
+  assert.equal(isLoopbackConsoleWrite("GET", "/ov-api/api/keys/abc/precheck"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/a/b/precheck"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/precheck-all"), false);
   assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/cortex/extra"), false);
   assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/../keys"), false);
   assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/secrets"), false);
-  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/lock"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/lock"), true);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/seed-essentials"), true);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/passphrase"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/vault/ingest-env"), false);
+  assert.equal(isLoopbackConsoleWrite("POST", "/ov-api/api/keys/abc/revoke"), false);
 });
 
 test("console origin must equal the loopback Host it was sent to", () => {
