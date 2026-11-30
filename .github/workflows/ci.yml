@@ -77,6 +77,55 @@ jobs:
           name: demo-report-${{ matrix.os }}-py${{ matrix.python-version }}
           path: reports/
 
+  # Profiler/ has its own pyproject.toml / uv.lock. nvme-sentinel comes from the repo root.
+  test-profiler:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync Profiler dependencies
+        working-directory: Profiler
+        run: uv sync --all-extras --dev
+
+      - name: Pytest Profiler
+        working-directory: Profiler
+        run: uv run pytest -q
+
+  # apps/shell node --test. Node 22: the test script passes a glob, and node --test
+  # expands globs from Node 21 on. The tests use node builtins only, so the
+  # Electron binary is not downloaded.
+  test-shell:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/shell/package-lock.json
+
+      - name: Install dependencies
+        working-directory: apps/shell
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci
+
+      - name: Test
+        working-directory: apps/shell
+        run: npm test
+
   # Product gate: OpenMW has its own pyproject.toml / uv.lock (cryptography, etc.).
   test-openmw:
     runs-on: ubuntu-latest
@@ -104,7 +153,7 @@ jobs:
           --cov-report=term-missing
           --cov-fail-under=75
 
-  # apps/web npm test. Node 20: no .nvmrc and no engines field.
+  # apps/web npm test and tsc. Node 20: no .nvmrc and no engines field.
   test-web:
     runs-on: ubuntu-latest
     steps:
@@ -125,3 +174,33 @@ jobs:
       - name: Test
         working-directory: apps/web
         run: npm test
+
+      # tsx runs the tests without type-checking. next build does type-check.
+      - name: Type-check
+        working-directory: apps/web
+        run: npx tsc --noEmit
+
+  # High and critical advisories in apps/web, apps/shell, and the OpenMW server
+  # lock. security/audit-ignore.txt is the only bypass, and only for an
+  # unfixable finding with a reason.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Audit gate
+        run: python3 scripts/ci_audit.py

@@ -138,7 +138,7 @@ from openmw.openvault.vault.http_guard import (
     dev_docs_enabled,
     install_lease_access_filter,
 )
-from openmw.openvault.vault.local_hop import served_response_headers
+from openmw.openvault.vault.local_hop import downgrade_response_headers, served_response_headers
 from openmw.openvault.vault.pm_import import ingest_import_dir, ingest_pm_csv
 from openmw.openvault.vault.precheck import PrecheckLoop, precheck_all, precheck_one
 from openmw.openvault.vault.providers import (
@@ -171,6 +171,7 @@ from openmw.openvault.vault.route_packs import (
 )
 from openmw.openvault.vault.route_policy import (
     BUDGET_ERROR_TYPE,
+    COST_UNKNOWN,
     ROUTE_ROLES,
     RoutePolicyError,
     SpendGuard,
@@ -794,7 +795,8 @@ class ChatBody(BaseModel):
     role: Any = Field(
         default=None,
         description=(
-            "Route role: sql | tool | reason | summarize. Picks the ordered model list "
+            "Route role: sql | tool | reason | summarize | grain | ontology. "
+            "Picks the ordered model list "
             "from the route policy (free first) and falls back down it in order. "
             "Omit for the pre-role pool walk. Anything else is 422 openvault_unknown_role. "
             "Cannot be combined with strict or local_only (422 openvault_role_conflict)."
@@ -3622,6 +3624,7 @@ def create_app(
             completion_tokens_in: int = 0,
             tokens_in: int | None = None,
             tokens_out: int | None = None,
+            limited_by: str = "",
         ) -> None:
             """One ledger row per request. Never fails the request it describes."""
             keep_hold = False
@@ -3644,11 +3647,21 @@ def create_app(
                         status=status,
                         error_type=trace.error_type,
                         latency_ms=int((time.time() - started_at) * 1000),
+                        limited_by=limited_by,
                         service_id=caller_id,
                         route_role=spend.route_role or "",
-                        est_cost_usd=spend.cost_for(
-                            trace.provider, trace.model_served, tokens_in, tokens_out
+                        est_cost_usd=(
+                            None
+                            if spend.cost_status_for(trace.provider, trace.model_served)
+                            == COST_UNKNOWN
+                            else spend.cost_for(
+                                trace.provider, trace.model_served, tokens_in, tokens_out
+                            )
                         ),
+                        cost_status=spend.cost_status_for(trace.provider, trace.model_served),
+                        served_downgraded=trace.served_downgraded,
+                        downgraded_from=trace.downgraded_from,
+                        downgraded_to=trace.downgraded_to,
                     )
                 )
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
@@ -3724,7 +3737,13 @@ def create_app(
         )
         if not decision.allowed:
             trace.error_type = "rate_limited"
-            _record_usage(status=429, total_tokens=0, estimated=False, stream=bool(body.stream))
+            _record_usage(
+                status=429,
+                total_tokens=0,
+                estimated=False,
+                stream=bool(body.stream),
+                limited_by=decision.limited_by,
+            )
             return JSONResponse(
                 status_code=429,
                 content={
@@ -3928,6 +3947,11 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
             provider=trace.provider,
             model=trace.model_served,
             served_local=trace.served_local,
+        ),
+        **downgrade_response_headers(
+            downgraded=trace.served_downgraded,
+            downgraded_from=trace.downgraded_from,
+            downgraded_to=trace.downgraded_to,
         ),
     }
     if trace.retry_after_s is not None:
