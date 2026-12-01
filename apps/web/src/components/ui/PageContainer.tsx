@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
+import { SectionTabs } from "@/components/shell/SectionTabs";
 
 interface PageContainerProps {
   children: ReactNode;
@@ -37,11 +38,13 @@ export function PageContainer({
       id={Element === "main" ? "main" : undefined}
       tabIndex={Element === "main" ? -1 : undefined}
       className={cn(
-        "mx-auto w-full max-w-[1600px] px-4 pb-16 outline-none sm:px-6 lg:px-8",
+        // Bottom room clears the phone bottom bar (0 from lg up).
+        "mx-auto w-full max-w-[1600px] px-4 pb-[calc(4rem+var(--ov-bottombar-h))] outline-none sm:px-6 lg:px-8",
         "pt-[calc(var(--ov-topbar-h)+1.5rem)] sm:pt-[calc(var(--ov-topbar-h)+2rem)]",
         className,
       )}
     >
+      {Element === "main" && <SectionTabs />}
       {children}
     </Element>
   );

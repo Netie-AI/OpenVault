@@ -1,5 +1,5 @@
-import type { Metadata } from "next";
-import { AppBar } from "@/components/shell";
+import type { Metadata, Viewport } from "next";
+import { AppBar, BottomBar } from "@/components/shell";
 import { ThemeProvider, ThemeScript } from "@/components/theme-provider";
 import { ToastProvider } from "@/components/ui/toast";
 import "./globals.css";
@@ -9,6 +9,13 @@ export const metadata: Metadata = {
   // "Vault | OpenVault"; without one it stays "OpenVault".
   title: { default: "OpenVault", template: "%s | OpenVault" },
   description: "Keep your AI keys, passwords and deploys safe on this computer.",
+};
+
+// viewport-fit=cover lets the bottom bar pad itself past a phone's home bar.
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({
@@ -33,6 +40,7 @@ export default function RootLayout({
             </a>
             <AppBar />
             {children}
+            <BottomBar />
           </ToastProvider>
         </ThemeProvider>
       </body>

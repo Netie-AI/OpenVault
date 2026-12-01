@@ -1128,7 +1128,7 @@ export default function VaultPage() {
       </Modal>
 
       {toast ? (
-        <div className="pointer-events-none fixed inset-x-4 bottom-4 z-50 flex justify-center">
+        <div className="pointer-events-none fixed inset-x-4 bottom-[calc(1rem+var(--ov-bottombar-h))] z-50 flex justify-center">
           <div
             data-glass
             className="pointer-events-auto w-full max-w-md rounded-xl border border-border bg-card px-4 py-3 shadow-lg"
