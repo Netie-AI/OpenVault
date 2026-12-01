@@ -6,32 +6,44 @@ interface PageContainerProps {
   className?: string;
   outerClassName?: string;
   fullScreen?: boolean;
+  /**
+   * Element for the content wrapper. Defaults to `main` (with id="main", the
+   * skip link's target). Pass "div" when this renders inside another page.
+   */
+  as?: "main" | "div" | "section";
 }
 
 /**
  * The one place in the app that owns page-level top padding.
  *
- * The app bar is fixed and full-width, so every page has to be pushed down by
- * exactly its height. That height lives in `--ov-topbar-h` (defined with the
- * theme tokens) and is read here — nowhere else. If a page sets its own `pt-*`
- * it will double- or under-pad against the bar; that is the bug this component
- * exists to prevent, so treat any `pt-*` on a page as a defect.
+ * The app bar is fixed and full-width, so every page is pushed down by its
+ * height (`--ov-topbar-h`, defined with the theme tokens) plus one fixed gap,
+ * read here and nowhere else. If a page sets its own `pt-*` it will double- or
+ * under-pad against the bar; that is the bug this component exists to prevent,
+ * so treat any `pt-*` on a page as a defect.
+ *
+ * Side padding matches the AppBar (px-4 / sm:px-6 / lg:px-8) so the logo and
+ * the page title line up at every width.
  */
 export function PageContainer({
   children,
   className,
   outerClassName,
   fullScreen = true,
+  as: Element = "main",
 }: PageContainerProps) {
   const inner = (
-    <div
+    <Element
+      id={Element === "main" ? "main" : undefined}
+      tabIndex={Element === "main" ? -1 : undefined}
       className={cn(
-        "max-w-[1600px] mx-auto px-6 lg:px-8 pt-[var(--ov-topbar-h)] pb-10",
+        "mx-auto w-full max-w-[1600px] px-4 pb-16 outline-none sm:px-6 lg:px-8",
+        "pt-[calc(var(--ov-topbar-h)+1.5rem)] sm:pt-[calc(var(--ov-topbar-h)+2rem)]",
         className,
       )}
     >
       {children}
-    </div>
+    </Element>
   );
 
   if (!fullScreen) return inner;

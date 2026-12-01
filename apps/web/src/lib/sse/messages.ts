@@ -81,7 +81,16 @@ export interface BuildMessageCallbacks {
   ) => void;
   onCanceled?: (message?: string) => void;
   onPhaseChange?: (phase: string) => void;
-  onProgress?: (currentStep: number, progress: number) => void;
+  /**
+   * `stepStatus` and `step` are passed when the frame carried them, so a pane
+   * can draw a failed or skipped step as such instead of as "done".
+   */
+  onProgress?: (
+    currentStep: number,
+    progress: number,
+    stepStatus?: StepStatus,
+    step?: string,
+  ) => void;
   onReconnected?: () => void;
   onContainerExit?: (exitCode: number, message?: string) => void;
   onPrompt?: (prompt: {
@@ -118,7 +127,7 @@ export const createBuildMessageProcessor = (
     const progress = message.progress ?? derivedProgress;
 
     if (currentStep === undefined || progress === undefined) return;
-    callbacks.onProgress?.(currentStep, progress);
+    callbacks.onProgress?.(currentStep, progress, message.stepStatus, step);
   };
 
   return {
@@ -218,7 +227,7 @@ export const createBuildMessageProcessor = (
             callbacks.onSuccess?.(message);
           } else if (message.success === false) {
             callbacks.onFailure?.(
-              message.message || message.error || "Build completed with errors",
+              message.message || message.error || "The deploy finished with problems.",
               message.errorCode,
               message.errorDetails,
             );
@@ -228,7 +237,7 @@ export const createBuildMessageProcessor = (
             callbacks.onFailure?.(
               message.message ||
                 message.error ||
-                `Build exited with code ${message.exitCode}`,
+                `The deploy stopped with an error (code ${message.exitCode}).`,
               message.errorCode,
               message.errorDetails,
             );
@@ -236,7 +245,7 @@ export const createBuildMessageProcessor = (
             callbacks.onFailure?.(
               message.message ||
                 message.error ||
-                "Build ended without reporting success or failure",
+                "The deploy ended without saying whether it worked. Treat it as failed and check the steps.",
               message.errorCode,
               message.errorDetails,
             );
@@ -269,7 +278,7 @@ export const createBuildMessageProcessor = (
           break;
 
         case "cancelled":
-          callbacks.onCanceled?.(message.message || "Build cancelled by user");
+          callbacks.onCanceled?.(message.message || "Deploy cancelled.");
           break;
 
         case "phase":
@@ -292,7 +301,8 @@ export const createBuildMessageProcessor = (
         case "end":
           if (message.exitCode !== undefined && message.exitCode !== 0) {
             const exitMessage =
-              message.message || `Process exited with code ${message.exitCode}`;
+              message.message ||
+              `The deploy stopped with an error (code ${message.exitCode}).`;
             callbacks.onContainerExit?.(message.exitCode, exitMessage);
           }
           break;
@@ -305,13 +315,14 @@ export const createBuildMessageProcessor = (
           ) {
             callbacks.onContainerExit?.(
               message.exitCode,
-              `Not running (exit code: ${message.exitCode})`,
+              `Not running (stopped with code ${message.exitCode}).`,
             );
           }
           break;
 
         case "error": {
-          const errorMsg = message.error || message.message || "Stream error";
+          const errorMsg =
+            message.error || message.message || "The deploy log stopped unexpectedly.";
           callbacks.onFailure?.(errorMsg, message.errorCode, message.errorDetails);
           break;
         }
@@ -320,7 +331,7 @@ export const createBuildMessageProcessor = (
           if (message.promptId && message.message) {
             callbacks.onPrompt?.({
               promptId: message.promptId,
-              title: message.title || "Action Required",
+              title: message.title || "Needs your decision",
               message: message.message,
               actions: message.actions || [],
               details: message.details,
@@ -416,7 +427,7 @@ export const createLogMessageProcessor = (
           ) {
             callbacks.onContainerExit?.(
               message.exitCode,
-              `Not running (exit code: ${message.exitCode})`,
+              `Not running (stopped with code ${message.exitCode}).`,
             );
           }
           break;
@@ -425,13 +436,13 @@ export const createLogMessageProcessor = (
           if (message.exitCode !== undefined && message.exitCode !== 0) {
             callbacks.onContainerExit?.(
               message.exitCode,
-              message.message || `Process exited with code ${message.exitCode}`,
+              message.message || `The process stopped with an error (code ${message.exitCode}).`,
             );
           }
           break;
 
         case "error": {
-          callbacks.onError?.(message.error || message.message || "Stream error");
+          callbacks.onError?.(message.error || message.message || "The log stopped unexpectedly.");
           break;
         }
       }

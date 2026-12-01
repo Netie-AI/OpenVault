@@ -15,6 +15,8 @@ export interface EnvPreviewRow {
   envKey: string;
   provider: string;
   masked: string;
+  /** True for a custom key with no endpoint: it can be stored but not tested. */
+  noAddress: boolean;
 }
 
 export interface EnvAddBody {
@@ -31,6 +33,8 @@ export interface EnvAddOutcome {
   provider: string;
   ok: boolean;
   error: string;
+  /** Not posted because the caller said this name is already in the vault. */
+  skipped?: boolean;
 }
 
 interface KnownEnv {
@@ -70,8 +74,10 @@ const KNOWN: Readonly<Record<string, KnownEnv>> = {
   OPENAI_API_KEY: { provider: "openai", postProvider: "openai", role: "backup" },
   OLLAMA_API_KEY: { provider: "ollama", postProvider: "ollama", role: "free" },
   VLLM_API_KEY: { provider: "custom", postProvider: "custom", role: "backup" },
-  GH_TOKEN: { provider: "custom", postProvider: "custom", role: "backup" },
-  GITHUB_TOKEN: { provider: "custom", postProvider: "custom", role: "backup" },
+  // GitHub tokens work against GitHub Models, the catalog entry inferProvider
+  // also maps ghp_ tokens to. As "custom" they had no endpoint and never tested.
+  GH_TOKEN: { provider: "github_models", postProvider: "github_models", role: "free" },
+  GITHUB_TOKEN: { provider: "github_models", postProvider: "github_models", role: "free" },
   OPENSHIP_API_TOKEN: { provider: "custom", postProvider: "custom", role: "backup" },
   LITELLM_API_KEY: { provider: "litellm", postProvider: "litellm", role: "backup" },
 };
@@ -213,21 +219,35 @@ export function previewEnvText(text: string): EnvPreviewRow[] {
     envKey: plan.envKey,
     provider: plan.provider,
     masked: maskEnvSecret(plan.body.secret),
+    noAddress: plan.body.provider === "custom" && !plan.body.base_url,
   }));
 }
 
 /**
  * Post each known row. Outcomes name the env key and ok/fail only.
- * Secret bodies are scrubbed out of error text.
+ * Secret bodies are scrubbed out of error text. Env names in `skipEnvKeys`
+ * are reported as skipped and not posted, so a second import of the same
+ * file does not create duplicate keys.
  */
 export async function runEnvAdds(
   text: string,
   post: (body: EnvAddBody) => Promise<unknown>,
   extraHidden: readonly string[] = [],
+  skipEnvKeys: ReadonlySet<string> = new Set(),
 ): Promise<EnvAddOutcome[]> {
   const plans = plansFromText(text);
   const outcomes: EnvAddOutcome[] = [];
   for (const plan of plans) {
+    if (skipEnvKeys.has(plan.envKey)) {
+      outcomes.push({
+        envKey: plan.envKey,
+        provider: plan.provider,
+        ok: true,
+        error: "",
+        skipped: true,
+      });
+      continue;
+    }
     try {
       await post(plan.body);
       outcomes.push({

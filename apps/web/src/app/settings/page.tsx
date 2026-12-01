@@ -5,34 +5,93 @@
  * turns it on here (CLIPDROP_CONTRACT §3).
  */
 
-import { useEffect, useState } from "react";
-import { OPENVAULT_API } from "@/lib/config";
+import { useEffect, useState, type ReactNode } from "react";
+import { Check, Copy } from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Switch } from "@/components/ui/Switch";
+import { apiGet, isApiError } from "@/lib/api/client";
+import { cn } from "@/lib/utils";
 
 const CLIPBOARD_PREF_KEY = "openvault.clipboard_watch";
 
-export default function SettingsPage() {
-  const isDesktop = Boolean(
-    typeof window !== "undefined" && window.openvault?.isDesktop,
+type Bind = { default_host?: string; custody_port?: number };
+
+type Tone = "success" | "danger" | "neutral";
+
+const TONE: Record<Tone, { box: string; dot: string }> = {
+  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
+  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
+  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
+};
+
+function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
+        TONE[tone].box,
+      )}
+    >
+      <span aria-hidden className={cn("size-1.5 rounded-full", TONE[tone].dot)} />
+      {children}
+    </span>
   );
+}
+
+function storePref(enabled: boolean): void {
+  try {
+    localStorage.setItem(CLIPBOARD_PREF_KEY, enabled ? "1" : "0");
+  } catch {
+    /* storage blocked: the switch still reflects the live state */
+  }
+}
+
+function readPref(): boolean {
+  try {
+    return localStorage.getItem(CLIPBOARD_PREF_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+/** Apps reach the gateway on the API port, never the console port. */
+function gatewayAddress(bind: Bind): string {
+  const raw = bind.default_host || "127.0.0.1";
+  const host = raw === "0.0.0.0" || raw === "::" ? "127.0.0.1" : raw;
+  const port = bind.custody_port ?? 5000;
+  return `http://${host}:${port}/v1`;
+}
+
+export default function SettingsPage() {
+  // Read the desktop bridge after mount, so the server and client render the same first frame.
+  const [isDesktop, setIsDesktop] = useState(false);
   const [watchClipboard, setWatchClipboard] = useState(false);
   const [ready, setReady] = useState(false);
+  const [toggleErr, setToggleErr] = useState("");
+
+  const [running, setRunning] = useState<"checking" | "yes" | "no">("checking");
+  const [address, setAddress] = useState<string | null>(null);
+  const [addressErr, setAddressErr] = useState("");
+  const [copied, setCopied] = useState<"" | "ok" | "fail">("");
+  const [origin, setOrigin] = useState("");
+  const [round, setRound] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
+    setIsDesktop(Boolean(window.openvault?.isDesktop));
+    setOrigin(window.location.origin);
     void (async () => {
       try {
         if (window.openvault?.getClipboardWatch) {
           const { enabled } = await window.openvault.getClipboardWatch();
           if (!cancelled) setWatchClipboard(enabled);
-        } else {
-          const raw = localStorage.getItem(CLIPBOARD_PREF_KEY);
-          if (!cancelled) setWatchClipboard(raw === "1");
+        } else if (!cancelled) {
+          setWatchClipboard(readPref());
         }
       } catch {
-        /* ignore */
+        /* keep the default (off) */
       } finally {
         if (!cancelled) setReady(true);
       }
@@ -42,15 +101,58 @@ export default function SettingsPage() {
     };
   }, []);
 
+  useEffect(() => {
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+    void Promise.allSettled([
+      apiGet<unknown>("/api/healthz", { signal }),
+      apiGet<Bind>("/api/system/bind", { signal }),
+    ]).then(([health, bind]) => {
+      if (signal.aborted) return;
+      setRunning(health.status === "fulfilled" ? "yes" : "no");
+      if (bind.status === "fulfilled") {
+        setAddress(gatewayAddress(bind.value ?? {}));
+        setAddressErr("");
+      } else {
+        setAddress(null);
+        const err = bind.reason;
+        setAddressErr(
+          isApiError(err) && (err.status === 401 || err.status === 403)
+            ? "Open this page on the computer running OpenVault to see the address."
+            : "Could not load the address. Check that OpenVault is running, then click Check again.",
+        );
+      }
+    });
+    return () => ctrl.abort();
+  }, [round]);
+
   async function onToggle(next: boolean) {
+    const previous = watchClipboard;
+    setToggleErr("");
     setWatchClipboard(next);
     try {
-      localStorage.setItem(CLIPBOARD_PREF_KEY, next ? "1" : "0");
+      let enabled = next;
       if (window.openvault?.setClipboardWatch) {
-        await window.openvault.setClipboardWatch(next);
+        const res = await window.openvault.setClipboardWatch(next);
+        enabled = res?.enabled ?? next;
+        setWatchClipboard(enabled);
       }
+      // Save only what the desktop app accepted.
+      storePref(enabled);
     } catch {
-      setWatchClipboard(!next);
+      setWatchClipboard(previous);
+      setToggleErr("Could not change this setting. Try again.");
+    }
+  }
+
+  async function copyAddress() {
+    if (!address) return;
+    try {
+      await navigator.clipboard.writeText(address);
+      setCopied("ok");
+      window.setTimeout(() => setCopied(""), 2000);
+    } catch {
+      setCopied("fail");
     }
   }
 
@@ -58,38 +160,106 @@ export default function SettingsPage() {
     <PageContainer>
       <PageHeader
         title="Settings"
-        description="Local desktop defaults. Theme skins live in the top bar picker."
+        description="Choices for this computer. Change the color theme with the button at the top right."
       />
-      <div data-glass className="space-y-4 rounded-2xl border border-border bg-card p-5 text-sm">
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <p className="font-medium text-foreground">Watch clipboard for API keys</p>
-            <p className="mt-1 text-muted-foreground">
-              {isDesktop
-                ? "When on, the desktop shell notices credential-shaped copies even if OpenVault is in the background. Off by default."
-                : "Desktop shell only. In the browser, paste or return to the Vault tab after copying."}
-            </p>
+
+      <div className="space-y-6">
+        <section data-glass aria-labelledby="clip-title" className="rounded-2xl border border-border bg-card p-5">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <h2 id="clip-title" className="text-sm font-semibold text-foreground">
+                Watch the clipboard for API keys
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                {isDesktop
+                  ? "When on, OpenVault notices when you copy an API key, even while it runs in the background. Off until you turn it on."
+                  : "Only works in the OpenVault desktop app. In a browser, paste the key on the Keys page instead."}
+              </p>
+              {toggleErr ? <p className="mt-2 text-sm text-danger">{toggleErr}</p> : null}
+            </div>
+            <Switch
+              checked={watchClipboard}
+              onChange={(next) => void onToggle(next)}
+              disabled={!ready || !isDesktop}
+              ariaLabel="Watch the clipboard for API keys"
+            />
           </div>
-          <Switch
-            checked={watchClipboard}
-            onChange={(next) => void onToggle(next)}
-            disabled={!ready || !isDesktop}
-            ariaLabel="Watch clipboard for API keys"
-          />
-        </div>
+        </section>
 
-        <hr className="border-border" />
+        <section data-glass aria-labelledby="connect-title" className="rounded-2xl border border-border bg-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="connect-title" className="text-sm font-semibold text-foreground">
+              Connect your apps
+            </h2>
+            {running === "checking" ? (
+              <StatusBadge tone="neutral">Checking...</StatusBadge>
+            ) : running === "yes" ? (
+              <StatusBadge tone="success">OpenVault is running</StatusBadge>
+            ) : (
+              <StatusBadge tone="danger">OpenVault is not answering</StatusBadge>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Point your apps at this address. They use your saved keys without ever seeing them.
+          </p>
 
-        <p>
-          OpenVault API: <code className="text-foreground">{OPENVAULT_API}</code>
-        </p>
-        <p className="text-muted-foreground">
-          Apps get a gateway, not a key — point clients at{" "}
-          <code className="text-foreground">http://127.0.0.1:5000/v1</code>.
-        </p>
-        <p className="text-muted-foreground">
-          Topology: Electron → FastAPI <code>:5000</code> + Next <code>:3010</code>.
-        </p>
+          {address ? (
+            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+              <code className="min-w-0 flex-1 break-all rounded-lg border border-border bg-background/60 px-3 py-2 font-mono text-sm text-foreground">
+                {address}
+              </code>
+              <Button size="sm" onClick={() => void copyAddress()} className="shrink-0 self-start sm:self-auto">
+                {copied === "ok" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                {copied === "ok" ? "Copied" : "Copy address"}
+              </Button>
+            </div>
+          ) : (
+            <p className="mt-4 text-sm text-muted-foreground">{addressErr || "Loading the address..."}</p>
+          )}
+          {copied === "fail" ? (
+            <p className="mt-2 text-sm text-danger">
+              Could not copy. Select the address and copy it yourself.
+            </p>
+          ) : null}
+          {running === "no" || (running === "yes" && !address && addressErr) ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {running === "no" ? (
+                <p className="text-sm text-danger">Start OpenVault on this computer, then check again.</p>
+              ) : null}
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setRunning("checking");
+                  setRound((n) => n + 1);
+                }}
+              >
+                Check again
+              </Button>
+            </div>
+          ) : null}
+
+          <details className="mt-4 text-xs text-muted-foreground">
+            <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
+              Technical details
+            </summary>
+            <ul className="mt-2 space-y-1.5">
+              <li>
+                Apps send OpenAI-style requests to the <code className="font-mono text-foreground">/v1</code> path
+                of the OpenVault API.
+              </li>
+              <li>
+                If you started OpenVault on a different port, use that port in the address instead.
+              </li>
+              {origin ? (
+                <li>
+                  This console: <code className="break-all font-mono text-foreground">{origin}</code>. Apps do
+                  not connect here.
+                </li>
+              ) : null}
+            </ul>
+          </details>
+        </section>
       </div>
     </PageContainer>
   );

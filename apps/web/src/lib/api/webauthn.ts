@@ -5,11 +5,44 @@
  * key; passphrase on disk stays the backup.
  */
 
+import { LOCAL_CONSOLE_URL } from "@/keys/copy";
 import { apiPost } from "./client";
 import type { VaultStatus } from "./secrets";
 
+/** A passkey step failed on this device. The message is already plain words for the user. */
+export class PasskeyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PasskeyError";
+  }
+}
+
 export function webauthnAvailable(): boolean {
   return typeof window !== "undefined" && typeof window.PublicKeyCredential === "function";
+}
+
+/**
+ * True when this device has its own fingerprint, face or PIN unlock that a
+ * passkey can use. A browser can support passkeys without one (a PC with no
+ * Windows Hello), so the "set up" button checks this, not webauthnAvailable().
+ */
+export async function platformPasskeyAvailable(): Promise<boolean> {
+  if (!webauthnAvailable()) return false;
+  try {
+    return await window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+  } catch {
+    return false;
+  }
+}
+
+/** What this device calls its built-in unlock, for button labels. */
+export function platformUnlockName(): string {
+  if (typeof navigator === "undefined") return "Windows Hello";
+  const ua = navigator.userAgent || "";
+  if (/Windows/i.test(ua)) return "Windows Hello";
+  if (/iPhone|iPad/i.test(ua)) return "Face ID or Touch ID";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "Touch ID";
+  return "this device's fingerprint or face unlock";
 }
 
 function b64urlToBuf(text: string): ArrayBuffer {
@@ -83,12 +116,25 @@ function decodeRequestOptions(publicKey: RequestPublicKey): PublicKeyCredentialR
   } as PublicKeyCredentialRequestOptions;
 }
 
-function ceremonyError(err: unknown): Error {
-  if (err instanceof Error && err.name === "NotAllowedError") {
-    return new Error("Passkey was cancelled, or this device has no Windows Hello / Touch ID.");
+function ceremonyError(err: unknown): PasskeyError {
+  const name = err instanceof Error ? err.name : "";
+  if (name === "NotAllowedError" || name === "AbortError") {
+    return new PasskeyError(
+      "The passkey step was cancelled or timed out, or this device does not have it set up. Try again, or use your passphrase.",
+    );
   }
-  if (err instanceof Error) return err;
-  return new Error("Passkey ceremony failed");
+  if (name === "InvalidStateError") {
+    return new PasskeyError("This device is already set up to unlock the vault.");
+  }
+  if (name === "SecurityError") {
+    return new PasskeyError(
+      `Passkeys only work on the console's own address. Open the console at ${LOCAL_CONSOLE_URL} on this computer and try again.`,
+    );
+  }
+  if (name === "NotSupportedError") {
+    return new PasskeyError("This browser or device cannot use a passkey for the vault.");
+  }
+  return new PasskeyError("Something went wrong with the passkey. Try again.");
 }
 
 export async function registerVaultPasskey(hybrid: boolean): Promise<VaultStatus> {
@@ -105,17 +151,17 @@ export async function registerVaultPasskey(hybrid: boolean): Promise<VaultStatus
     throw ceremonyError(err);
   }
   if (!(cred instanceof PublicKeyCredential)) {
-    throw new Error("no passkey created");
+    throw new PasskeyError("No passkey was created. Try again.");
   }
   const att = cred.response as AuthenticatorAttestationResponse;
   const spki = att.getPublicKey?.();
   if (!spki) {
-    throw new Error("authenticator did not return a public key");
+    throw new PasskeyError("Your device did not finish setting up the passkey. Try again.");
   }
   const first = prfFirst(cred.getClientExtensionResults());
   if (!first) {
-    throw new Error(
-      "this authenticator did not return a PRF secret. Use Windows Hello / Touch ID, or passphrase. iPhone: try the iPhone button.",
+    throw new PasskeyError(
+      "This device cannot be used to unlock the vault. Use Windows Hello, your iPhone, or your passphrase.",
     );
   }
   return apiPost<VaultStatus>("/api/vault/webauthn/register/finish", {
@@ -140,14 +186,12 @@ export async function unsealVaultWithPasskey(): Promise<VaultStatus> {
     throw ceremonyError(err);
   }
   if (!(cred instanceof PublicKeyCredential)) {
-    throw new Error("no passkey assertion");
+    throw new PasskeyError("Your device did not answer. Try again, or use your passphrase.");
   }
   const assertion = cred.response as AuthenticatorAssertionResponse;
   const first = prfFirst(cred.getClientExtensionResults());
   if (!first) {
-    throw new Error(
-      "this authenticator did not return a PRF secret. Use passphrase this time.",
-    );
+    throw new PasskeyError("This device could not unlock the vault. Use your passphrase this time.");
   }
   return apiPost<VaultStatus>("/api/vault/webauthn/unseal/finish", {
     session_id: begin.session_id,

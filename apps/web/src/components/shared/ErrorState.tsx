@@ -1,9 +1,10 @@
 "use client";
 
-import { useRouter } from "next/navigation";
+import Link from "next/link";
 import {
   AlertTriangle,
   GitBranch,
+  KeyRound,
   Lock,
   ArrowLeft,
   Plus,
@@ -12,10 +13,17 @@ import {
   HelpCircle,
 } from "lucide-react";
 import { PageContainer } from "@/components/ui/PageContainer";
+import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 /* ── Error type configs ─────────────────────────────────────────────── */
 
-type ErrorType = "repo-not-found" | "project-not-found" | "access-denied" | "api-unreachable";
+type ErrorType =
+  | "repo-not-found"
+  | "project-not-found"
+  | "access-denied"
+  | "api-unreachable"
+  | "admin-required";
 
 interface ErrorAction {
   label: string;
@@ -35,6 +43,18 @@ interface ErrorStateProps {
   actions?: ErrorAction[];
   /** Extra help text under the card. Omit to hide the help panel. */
   help?: string;
+  /**
+   * Called by an action that has no `path` and no `onClick` (the default
+   * "Try again"). Pass the page's own reload so only its data is fetched again.
+   * Without it the whole page reloads.
+   */
+  onRetry?: () => void;
+  /**
+   * Render just the card, without the full-page PageContainer, for use inside
+   * a page or panel.
+   */
+  inline?: boolean;
+  className?: string;
 }
 
 const ERROR_CONFIGS: Record<
@@ -45,6 +65,7 @@ const ERROR_CONFIGS: Record<
     iconBg: string;
     title: string;
     subtitle: string;
+    hintsTitle: string;
     hints: string[];
     actions: ErrorAction[];
   }
@@ -54,15 +75,16 @@ const ERROR_CONFIGS: Record<
     iconColor: "text-destructive",
     iconBg: "bg-destructive/10",
     title: "Repository not found",
-    subtitle: "We could not read that repository.",
+    subtitle: "OpenVault could not open that repository.",
+    hintsTitle: "What usually causes this",
     hints: [
-      "The repository was renamed, moved, or deleted",
-      "Your GitHub token no longer has access to it",
-      "It is private and the token is missing the `repo` scope",
+      "The repository was renamed, moved or deleted",
+      "Your GitHub token can no longer see it",
+      "It is private and your GitHub token is not allowed to read private repositories",
     ],
     actions: [
       { label: "Back to Ship", icon: ArrowLeft, variant: "secondary", path: "/ship" },
-      { label: "Pick another repo", icon: Plus, variant: "primary", path: "/ship" },
+      { label: "Pick another repository", icon: Plus, variant: "primary", path: "/ship" },
     ],
   },
   "project-not-found": {
@@ -70,13 +92,11 @@ const ERROR_CONFIGS: Record<
     iconColor: "text-destructive",
     iconBg: "bg-destructive/10",
     title: "Project not found",
-    subtitle: "This project is no longer in the library.",
-    hints: [
-      "The folder was moved or deleted on disk",
-      "The library entry was removed",
-    ],
+    subtitle: "This project is no longer in your list.",
+    hintsTitle: "What usually causes this",
+    hints: ["Its folder was moved or deleted", "It was removed from the list"],
     actions: [
-      { label: "Back to overview", icon: ArrowLeft, variant: "secondary", path: "/" },
+      { label: "Back to Overview", icon: ArrowLeft, variant: "secondary", path: "/" },
       { label: "Add a project", icon: Plus, variant: "primary", path: "/ship" },
     ],
   },
@@ -84,26 +104,45 @@ const ERROR_CONFIGS: Record<
     icon: Lock,
     iconColor: "text-warning",
     iconBg: "bg-warning-bg",
-    title: "Access denied",
-    subtitle: "This action is restricted to the local machine.",
+    title: "This only works on the computer that runs OpenVault",
+    subtitle: "OpenVault turned this down because the page was opened somewhere else.",
+    hintsTitle: "What usually causes this",
     hints: [
-      "Deploy and device-control routes only answer on loopback",
-      "You are reaching the UI through a tunnel or another host",
+      "You opened this page from another device or through a tunnel",
+      "On the computer that runs OpenVault, open the OpenVault app and try again",
     ],
-    actions: [{ label: "Back to overview", icon: ArrowLeft, variant: "secondary", path: "/" }],
+    actions: [{ label: "Back to Overview", icon: ArrowLeft, variant: "secondary", path: "/" }],
   },
   "api-unreachable": {
     icon: PlugZap,
     iconColor: "text-destructive",
     iconBg: "bg-destructive/10",
-    title: "OpenVault API is not responding",
-    subtitle: "The UI is running, but the backend on port 5000 did not answer.",
+    title: "OpenVault is not responding",
+    subtitle: "This page loaded, but the OpenVault service did not answer.",
+    hintsTitle: "What usually causes this",
     hints: [
-      "The server process is still starting up",
-      "It exited — check the desktop shell's server log",
-      "Another process is holding port 5000",
+      "It is still starting. Wait a few seconds, then try again",
+      "It stopped. Restart the OpenVault app",
+      "Another program is using its port. Close that program and restart OpenVault",
     ],
-    actions: [{ label: "Retry", icon: RefreshCw, variant: "primary" }],
+    actions: [{ label: "Try again", icon: RefreshCw, variant: "primary" }],
+  },
+  "admin-required": {
+    icon: KeyRound,
+    iconColor: "text-warning",
+    iconBg: "bg-warning-bg",
+    title: "OpenVault needs the admin token for this",
+    subtitle: "OpenVault did not let this page do that. Only the owner of this vault can.",
+    hintsTitle: "How to fix it",
+    hints: [
+      "Paste the admin token on the Providers page. It is the admin_token file in your OpenVault folder",
+      "If you opened this page from another device, open OpenVault on the computer that runs it",
+      "Then come back and try again",
+    ],
+    actions: [
+      { label: "Open Providers", icon: KeyRound, variant: "primary", path: "/providers" },
+      { label: "Try again", icon: RefreshCw, variant: "secondary" },
+    ],
   },
 };
 
@@ -114,9 +153,10 @@ export default function ErrorState({
   type = "repo-not-found",
   actions,
   help,
+  onRetry,
+  inline = false,
+  className,
 }: ErrorStateProps) {
-  const router = useRouter();
-
   const config = ERROR_CONFIGS[type] ?? ERROR_CONFIGS["repo-not-found"];
   const Icon = config.icon;
 
@@ -124,85 +164,95 @@ export default function ErrorState({
   const subtitle = error.details || config.subtitle;
   const resolvedActions = actions ?? config.actions;
 
-  return (
-    <PageContainer>
-      <div className="max-w-xl mx-auto pt-12">
-        {/* ── Error card ───────────────────────────────────────── */}
-        <div className="bg-card rounded-2xl border border-border/50">
-          <div className="px-6 py-5 border-b border-border/50">
-            <div className="flex items-center gap-4">
-              <div
-                className={`w-11 h-11 rounded-xl ${config.iconBg} flex items-center justify-center`}
-              >
-                <Icon className={`size-5 ${config.iconColor}`} />
-              </div>
-              <div>
-                <h2 className="text-lg font-semibold text-foreground">{title}</h2>
-                <p className="text-sm text-muted-foreground/70 mt-0.5">{subtitle}</p>
-              </div>
+  // No path and no handler means "try again". The console pages load their
+  // data in the browser, so a server refresh would not re-run anything: use
+  // the page's own reload when given, otherwise reload the whole page.
+  const retry = () => {
+    if (onRetry) onRetry();
+    else window.location.reload();
+  };
+
+  const card = (
+    <div className={cn(inline ? "w-full" : "mx-auto max-w-xl pt-6", className)}>
+      {/* ── Error card ───────────────────────────────────────── */}
+      <div role="alert" className="rounded-2xl border border-border bg-card">
+        <div className="border-b border-border px-5 py-5 sm:px-6">
+          <div className="flex items-start gap-4">
+            <div
+              className={`flex size-11 shrink-0 items-center justify-center rounded-xl ${config.iconBg}`}
+            >
+              <Icon className={`size-5 ${config.iconColor}`} aria-hidden="true" />
             </div>
-          </div>
-
-          <div className="px-6 py-5 space-y-5">
-            {config.hints.length > 0 && (
-              <div>
-                <h3 className="text-sm font-medium text-foreground mb-2.5">Common causes</h3>
-                <ul className="space-y-1.5">
-                  {config.hints.map((hint, i) => (
-                    <li
-                      key={i}
-                      className="flex items-start gap-2.5 text-sm text-muted-foreground"
-                    >
-                      <span className="mt-1.5 size-1 rounded-full bg-muted-foreground/40 shrink-0" />
-                      {hint}
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            <div className="flex gap-3 pt-1">
-              {resolvedActions.map((action, i) => {
-                const ActionIcon = action.icon;
-                return (
-                  <button
-                    key={i}
-                    // No path and no handler means "just reload" — that is the
-                    // right retry for a backend that was not up yet.
-                    onClick={() =>
-                      action.onClick
-                        ? action.onClick()
-                        : action.path
-                          ? router.push(action.path)
-                          : router.refresh()
-                    }
-                    className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-                      action.variant === "primary"
-                        ? "bg-foreground text-background hover:bg-foreground/90"
-                        : "bg-muted/60 text-foreground hover:bg-muted"
-                    }`}
-                  >
-                    <ActionIcon className="size-4" />
-                    {action.label}
-                  </button>
-                );
-              })}
+            <div className="min-w-0">
+              <h2 className="text-lg font-semibold text-foreground">{title}</h2>
+              <p className="mt-0.5 text-sm text-muted-foreground">{subtitle}</p>
             </div>
           </div>
         </div>
 
-        {/* ── Help card ────────────────────────────────────────── */}
-        {help && (
-          <div className="bg-card rounded-2xl border border-border/50 mt-4 px-5 py-4">
-            <div className="flex items-start gap-3">
-              <div className="w-9 h-9 rounded-xl bg-primary/10 flex items-center justify-center shrink-0">
-                <HelpCircle className="size-[18px] text-primary" />
-              </div>
-              <p className="text-xs text-muted-foreground/70 leading-relaxed">{help}</p>
+        <div className="space-y-5 px-5 py-5 sm:px-6">
+          {config.hints.length > 0 && (
+            <div>
+              <h3 className="mb-2.5 text-sm font-medium text-foreground">{config.hintsTitle}</h3>
+              <ul className="space-y-1.5">
+                {config.hints.map((hint) => (
+                  <li key={hint} className="flex items-start gap-2.5 text-sm text-muted-foreground">
+                    <span
+                      className="mt-2 size-1 shrink-0 rounded-full bg-muted-foreground/60"
+                      aria-hidden="true"
+                    />
+                    {hint}
+                  </li>
+                ))}
+              </ul>
             </div>
-          </div>
-        )}
+          )}
+
+          {resolvedActions.length > 0 && (
+            <div className="flex flex-wrap gap-3 pt-1">
+              {resolvedActions.map((action) => {
+                const ActionIcon = action.icon;
+                const variant = action.variant === "primary" ? "default" : "outline";
+                if (action.path && !action.onClick) {
+                  return (
+                    <Button key={action.label} asChild variant={variant}>
+                      <Link href={action.path}>
+                        <ActionIcon aria-hidden="true" />
+                        {action.label}
+                      </Link>
+                    </Button>
+                  );
+                }
+                return (
+                  <Button
+                    key={action.label}
+                    variant={variant}
+                    onClick={action.onClick ?? retry}
+                  >
+                    <ActionIcon aria-hidden="true" />
+                    {action.label}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
+        </div>
       </div>
-    </PageContainer>
+
+      {/* ── Help card ────────────────────────────────────────── */}
+      {help && (
+        <div className="mt-4 rounded-2xl border border-border bg-card px-5 py-4">
+          <div className="flex items-start gap-3">
+            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10">
+              <HelpCircle className="size-[18px] text-primary" aria-hidden="true" />
+            </div>
+            <p className="text-sm leading-relaxed text-muted-foreground">{help}</p>
+          </div>
+        </div>
+      )}
+    </div>
   );
+
+  if (inline) return card;
+  return <PageContainer>{card}</PageContainer>;
 }

@@ -1,11 +1,14 @@
 import type { Metadata } from "next";
 import { AppBar } from "@/components/shell";
 import { ThemeProvider, ThemeScript } from "@/components/theme-provider";
+import { ToastProvider } from "@/components/ui/toast";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "OpenVault",
-  description: "Custody · Keys · FreeRoute · FreeBuild · Cortex",
+  // A route segment can export `metadata.title` and the tab then reads
+  // "Vault | OpenVault"; without one it stays "OpenVault".
+  title: { default: "OpenVault", template: "%s | OpenVault" },
+  description: "Keep your AI keys, passwords and deploys safe on this computer.",
 };
 
 export default function RootLayout({
@@ -20,8 +23,17 @@ export default function RootLayout({
       </head>
       <body>
         <ThemeProvider>
-          <AppBar />
-          {children}
+          {/* One toast stack for the whole app, so useToast() works on every page. */}
+          <ToastProvider>
+            <a
+              href="#main"
+              className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-2 focus:z-50 focus:rounded-lg focus:bg-primary focus:px-3 focus:py-2 focus:text-sm focus:font-medium focus:text-primary-foreground"
+            >
+              Skip to page content
+            </a>
+            <AppBar />
+            {children}
+          </ToastProvider>
         </ThemeProvider>
       </body>
     </html>
