@@ -92,6 +92,7 @@ def test_core_byok_auto_resolves_concrete_model() -> None:
 
 def test_alias_without_catalogued_pool_is_skipped_not_guessed() -> None:
     """ "auto" with nothing catalogued is exactly the case that 404'd upstream."""
+    assert resolve_model("github_models", "auto") is None
     assert resolve_model("github_models", "") is None
     assert resolve_model("anthropic", "auto") == models_for("anthropic")[0]
     assert resolve_model("together", "auto") == "Prism-ML/Ternary-Bonsai-27B"
@@ -196,3 +197,4 @@ def test_spendable_freeroute_pool_includes_wired_free_providers() -> None:
     assert "github_models" not in ids
     assert "huggingface" not in ids
     assert "deepgram" not in ids
+    assert "litellm" not in ids

@@ -276,7 +276,11 @@ export default function FreeRoutePage() {
   const kids = status?.kids ?? [];
   const kidCount = status?.kid_count ?? kids.length;
   const hops = status?.hops ?? [];
-  const spendable = status?.spendable ?? [];
+  // A LiteLLM proxy only counts as spendable once one of its hops passed a check.
+  const spendable = (status?.spendable ?? []).filter((p) => {
+    if (p.id !== "litellm") return true;
+    return hops.some((h) => h.provider === "litellm" && h.precheck_status === "ok");
+  });
   const spendIds = new Set(spendable.map((p) => p.id));
   const moreProviders = spendIds.has(GROQ.id) ? spendable : [GROQ, ...spendable];
   const views = hops.map((h) => hopView(h, spendIds));

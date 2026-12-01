@@ -19,7 +19,15 @@
  * "$8" there, with no hop vendor name.
  */
 
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,6 +53,7 @@ import { BYOK } from "@/keys/copy";
 import { keyActionError } from "@/keys/errors";
 import { vaultBlocksWrites, type VaultState } from "@/lib/vault/sealedGate";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
+import { looksLikeSitePasswordKey } from "@/lib/vault/inferProvider";
 import { FreeKeysWizard } from "./FreeKeysWizard";
 
 type KeyPath = "subscribe" | "byok" | "free";
@@ -256,7 +265,8 @@ export default function KeysPage() {
   const sealed = vault === "sealed";
   const writesOff = vaultBlocksWrites(vault);
 
-  useEffect(() => {
+  // Layout effect: pick the view from the hash before paint, so the wrong one never flashes.
+  useLayoutEffect(() => {
     const q = new URLSearchParams(window.location.search).get("provider");
     if (q) setFocusProvider(q);
     const sync = () => {
@@ -405,6 +415,10 @@ export default function KeysPage() {
         setByokMsg({ tone: "error", text: BYOK.badAddress });
         return;
       }
+    }
+    if (looksLikeSitePasswordKey(label, provider, baseUrl ?? "")) {
+      setByokMsg({ tone: "error", text: BYOK.sitePassword });
+      return;
     }
     setSavingByok(true);
     setByokMsg(null);

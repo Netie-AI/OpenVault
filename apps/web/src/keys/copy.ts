@@ -47,6 +47,7 @@ export const BYOK = {
   addressHint: "We do not know this provider. Paste its API address from its docs.",
   needAddress: "We do not know this provider. Add its API address, then save.",
   badAddress: "The address must start with https:// or http://.",
+  sitePassword: "This looks like a website password. Save it under Passwords on the Vault page instead.",
 } as const;
 
 /** The console address OpenVault trusts for admin steps and passkeys. */
