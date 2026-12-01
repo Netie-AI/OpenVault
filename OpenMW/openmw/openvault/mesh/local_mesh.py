@@ -10,7 +10,7 @@ import json
 import os
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -245,79 +245,95 @@ def refresh_mesh(state: LocalMeshState | None = None) -> LocalMeshState:
     return state
 
 
+#: Pending handshakes kept on disk. An unauthenticated loopback caller can
+#: announce, so the list is bounded; the oldest pending entries go first.
+MAX_PENDING_HANDSHAKES = 64
+
+
+def _trim_pending(state: LocalMeshState) -> None:
+    pending = [k for k, hs in state.handshakes.items() if hs.status == "pending"]
+    for key in pending[: max(0, len(pending) - MAX_PENDING_HANDSHAKES)]:
+        del state.handshakes[key]
+
+
 def announce_peer(
     *,
     peer_kind: PeerKind,
     name: str,
     base_url: str,
     capabilities: list[str] | None = None,
-    auto_approve: bool | None = None,
+    admin: bool = False,
 ) -> dict[str, Any]:
-    """FreeIDE / Cortex call this to join the local mesh."""
+    """FreeIDE / Cortex call this to join the local mesh.
+
+    A handshake is a request, never a write (OpenVault#189). It does not
+    touch ``state.peers``, so it cannot change the URL OpenVault advertises.
+    Approval comes from the operator: ``decide_handshake`` behind loopback
+    plus X-OpenVault-Admin. Two cases approve at once:
+    - the kind is already approved at this exact URL (a re-announce), or
+    - the caller presented the admin token, the operator's
+      ``auto_approve_loopback`` is on, and the URL is loopback.
+    The caller cannot ask for approval itself.
+    """
     state = load_mesh()
     caps = capabilities or []
+    url = base_url.rstrip("/")
     req_id = uuid.uuid4().hex[:12]
     hs = HandshakeRequest(
         request_id=req_id,
         peer_kind=peer_kind,
         name=name,
-        base_url=base_url.rstrip("/"),
+        base_url=url,
         capabilities=caps,
         created_at=time.time(),
     )
-    approve = (
-        auto_approve
-        if auto_approve is not None
-        else (state.auto_approve_loopback and _is_loopback(base_url))
-    )
-    peer_key = peer_kind
-    peer = Peer(
-        kind=peer_kind,
-        name=name,
-        base_url=base_url.rstrip("/"),
-        status="pending_approve",
-        meta={"capabilities": caps},
-    )
-    probe_peer(peer)
-    if approve:
+    current = state.peers.get(peer_kind)
+    reannounce = current is not None and current.approved and current.base_url == url
+    operator_ok = admin and state.auto_approve_loopback and _is_loopback(url)
+    if reannounce or operator_ok:
         hs.status = "approved"
-        hs.note = "auto-approved loopback" if _is_loopback(base_url) else "auto-approved"
-        peer.approved = True
-        if peer.status != "online":
-            peer.detail = f"{peer.detail}; approved (offline until process starts)"
-        else:
-            peer.status = "approved"
+        hs.note = "re-announce of the approved peer" if reannounce else "auto-approved loopback"
+        peer = _approve(state, hs)
     else:
         hs.status = "pending"
-        peer.status = "pending_approve"
+        peer = current
     state.handshakes[req_id] = hs
-    state.peers[peer_key] = peer
+    _trim_pending(state)
     save_mesh(state)
     return {
         "handshake": hs.to_dict(),
-        "peer": peer.to_dict(),
+        "peer": peer.to_dict() if peer else None,
         "connect_pack": build_connect_pack(state),
     }
 
 
+def _approve(state: LocalMeshState, hs: HandshakeRequest) -> Peer:
+    """Create or update the peer from an approved handshake."""
+    peer = state.peers.get(hs.peer_kind)
+    if peer is None:
+        peer = Peer(kind=hs.peer_kind, name=hs.name, base_url=hs.base_url)
+        state.peers[hs.peer_kind] = peer
+    peer.name = hs.name
+    peer.base_url = hs.base_url
+    peer.meta = {**peer.meta, "capabilities": hs.capabilities}
+    peer.approved = True
+    probe_peer(peer)
+    if peer.status == "online":
+        peer.status = "approved"
+    elif "approved" not in peer.detail:
+        peer.detail = f"{peer.detail}; approved (offline until process starts)"
+    return peer
+
+
 def decide_handshake(request_id: str, *, approve: bool, note: str = "") -> dict[str, Any]:
+    """Operator decision. A reject leaves the current peer exactly as it was."""
     state = load_mesh()
     hs = state.handshakes.get(request_id)
     if hs is None:
         raise KeyError(request_id)
     hs.status = "approved" if approve else "rejected"
     hs.note = note
-    peer = state.peers.get(hs.peer_kind)
-    if peer is not None:
-        peer.approved = approve
-        peer.base_url = hs.base_url
-        peer.name = hs.name
-        if approve:
-            probe_peer(peer)
-            if peer.status == "online":
-                peer.status = "approved"
-        else:
-            peer.status = "rejected"
+    peer = _approve(state, hs) if approve else state.peers.get(hs.peer_kind)
     state.handshakes[request_id] = hs
     save_mesh(state)
     return {"handshake": hs.to_dict(), "peer": peer.to_dict() if peer else None}
@@ -330,13 +346,26 @@ def _rust_auth_ui(rust: Peer | None) -> str | None:
     return f"{rust.base_url.rstrip('/')}/#auth"
 
 
+def _advertised(state: LocalMeshState, kind: str) -> Peer | None:
+    """The peer as the pack may advertise it (OpenVault#189).
+
+    An unapproved peer keeps its status but is advertised at the operator's
+    env default, never at a URL an old unauthenticated handshake wrote.
+    """
+    peer = state.peers.get(kind)
+    if peer is None or peer.approved:
+        return peer
+    seeded = default_mesh().peers.get(kind)
+    return replace(peer, base_url=seeded.base_url) if seeded is not None else peer
+
+
 def build_connect_pack(state: LocalMeshState | None = None) -> dict[str, Any]:
     """Single JSON pack FreeIDE + Cortex paste/load for perfect local wiring."""
     state = state if state is not None else load_mesh()
     ov = state.peers.get("openvault")
-    cortex = state.peers.get("cortex")
-    openide = state.peers.get("openide")
-    rust = state.peers.get("rust_console")
+    cortex = _advertised(state, "cortex")
+    openide = _advertised(state, "openide")
+    rust = _advertised(state, "rust_console")
     pack = {
         "schema": "openvault.local.connect_pack/v1",
         "generated_at": time.time(),

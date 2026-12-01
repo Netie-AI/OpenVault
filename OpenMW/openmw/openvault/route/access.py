@@ -207,8 +207,16 @@ def _peer(state: _MeshRecord, kind: str) -> _PeerRecord | None:
 
 
 def _peer_url(state: _MeshRecord, kind: str, fallback: str = "") -> str:
+    """An approved peer's URL, else the operator's env default (OpenVault#189).
+
+    A peer that is on disk but not approved is never advertised: an old
+    unauthenticated handshake could have written it.
+    """
     peer = _peer(state, kind)
-    return (peer.base_url if peer is not None else "") or fallback
+    if peer is not None and peer.approved and peer.base_url:
+        return peer.base_url
+    seeded = _default_mesh().peers.get(kind)
+    return (seeded.base_url if seeded is not None else "") or fallback
 
 
 def _peer_reachable(state: _MeshRecord, kind: str) -> bool | None:

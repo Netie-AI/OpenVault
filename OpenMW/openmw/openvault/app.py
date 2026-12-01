@@ -115,7 +115,11 @@ from openmw.openvault.ship.openship import (
 from openmw.openvault.ship.playwright_smoke import load_smoke, run_playwright_smoke
 from openmw.openvault.vault import webauthn_unlock
 from openmw.openvault.vault.accounts import AccountStore, AuthProvider
-from openmw.openvault.vault.admin_token import ensure_admin_token
+from openmw.openvault.vault.admin_token import (
+    ADMIN_HEADER,
+    admin_token_matches,
+    ensure_admin_token,
+)
 from openmw.openvault.vault.airgpt_keyvault import keyvault_snapshot, upsert_env_secret
 from openmw.openvault.vault.api_keys import ApiKeyError, ApiKeyStore
 from openmw.openvault.vault.app_grants import (
@@ -1128,6 +1132,7 @@ class HandshakeBody(BaseModel):
     name: str
     base_url: str
     capabilities: list[str] = Field(default_factory=list)
+    #: Accepted for old clients and ignored (OpenVault#189): the operator approves.
     auto_approve: bool | None = None
 
 
@@ -1535,31 +1540,45 @@ def create_app(
         return {"mesh": state.to_dict(), "connect_pack": build_connect_pack(state)}
 
     @app.put("/api/local/mesh/config")
-    def local_mesh_config(body: MeshConfigUpdate) -> dict[str, Any]:
+    def local_mesh_config(body: MeshConfigUpdate, request: Request) -> dict[str, Any]:
+        # OpenVault#189: X-OpenVault-Admin is enforced by HttpGuard
+        # (path_needs_admin); this handler adds the loopback check. A URL the
+        # operator sets here is an approved peer.
+        _require_loopback(request, "mesh config")
         state = load_mesh()
         state.auto_approve_loopback = body.auto_approve_loopback
-        if body.cortex_url:
-            state.peers["cortex"].base_url = body.cortex_url.rstrip("/")
-        if body.openide_url:
-            state.peers["openide"].base_url = body.openide_url.rstrip("/")
-        if body.rust_console_url:
-            state.peers["rust_console"].base_url = body.rust_console_url.rstrip("/")
+        for kind, url in (
+            ("cortex", body.cortex_url),
+            ("openide", body.openide_url),
+            ("rust_console", body.rust_console_url),
+        ):
+            if url:
+                state.peers[kind].base_url = url.rstrip("/")
+                state.peers[kind].approved = True
         save_mesh(state)
         state = refresh_mesh(state)
         return {"mesh": state.to_dict(), "connect_pack": build_connect_pack(state)}
 
     @app.post("/api/local/handshake")
-    def local_handshake(body: HandshakeBody) -> dict[str, Any]:
+    def local_handshake(body: HandshakeBody, request: Request) -> dict[str, Any]:
+        # OpenVault#189: loopback only, and a request, not a write. The
+        # caller's auto_approve is ignored; the operator decides.
+        _require_loopback(request, "mesh handshake")
+        presented = (request.headers.get(ADMIN_HEADER) or "").strip()
         return announce_peer(
             peer_kind=body.peer_kind,
             name=body.name,
             base_url=body.base_url,
             capabilities=body.capabilities,
-            auto_approve=body.auto_approve,
+            admin=bool(presented) and admin_token_matches(presented),
         )
 
     @app.post("/api/local/handshake/{request_id}/decide")
-    def local_handshake_decide(request_id: str, body: HandshakeDecision) -> dict[str, Any]:
+    def local_handshake_decide(
+        request_id: str, body: HandshakeDecision, request: Request
+    ) -> dict[str, Any]:
+        # X-OpenVault-Admin is enforced by HttpGuard (path_needs_admin).
+        _require_loopback(request, "mesh handshake decision")
         try:
             return decide_handshake(request_id, approve=body.approve, note=body.note)
         except KeyError as exc:
