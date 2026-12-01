@@ -12,6 +12,7 @@ import {
   isApiError,
   ovUrl,
 } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -700,9 +701,7 @@ export default function ShipPage() {
       if (isApiError(e) && e.status === 409) {
         setDeployErr("A deploy for this project is already running. Wait for it to finish, then try again.");
       } else if (isApiError(e) && e.status === 401) {
-        setDeployErr(
-          "This deploy needs the admin token. Paste it on the Providers page, then press Deploy again.",
-        );
+        setDeployErr(adminRequiredMessage());
       } else {
         setDeployErr(`The deploy did not start. ${describeError(e)}`);
       }

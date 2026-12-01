@@ -1,6 +1,6 @@
 "use client";
 
-import { useId, useState, type FormEvent } from "react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { LogIn } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -22,6 +22,12 @@ export function ConsoleSignIn({ onSignedIn, className }: ConsoleSignInProps) {
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // The desktop app signs itself in; the script only reaches the default browser.
+  const [desktop, setDesktop] = useState(false);
+
+  useEffect(() => {
+    setDesktop(Boolean(window.openvault?.isDesktop));
+  }, []);
 
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -30,11 +36,11 @@ export function ConsoleSignIn({ onSignedIn, className }: ConsoleSignInProps) {
     setError("");
     const result = await signInConsole(token);
     setBusy(false);
+    setToken("");
     if (!result.ok) {
       setError(result.message);
       return;
     }
-    setToken("");
     if (onSignedIn) onSignedIn();
     else window.location.reload();
   }
@@ -48,7 +54,12 @@ export function ConsoleSignIn({ onSignedIn, className }: ConsoleSignInProps) {
         <Input
           id={fieldId}
           type="password"
-          autoComplete="off"
+          // Not a password to remember: keep browser and extension password
+          // managers from offering to save it.
+          autoComplete="one-time-code"
+          data-1p-ignore=""
+          data-lpignore="true"
+          data-bwignore=""
           spellCheck={false}
           value={token}
           onChange={(e) => {
@@ -70,9 +81,16 @@ export function ConsoleSignIn({ onSignedIn, className }: ConsoleSignInProps) {
         </p>
       ) : null}
       <p className="text-xs leading-relaxed text-muted-foreground">
-        The token is in the admin_token file in your OpenVault data folder. To skip pasting, run{" "}
-        <code className="break-all font-mono text-foreground/80">{CONSOLE_SIGNIN_SCRIPT}</code> on
-        this computer. Either way this browser stays signed in for 30 days.
+        The token is in the admin_token file in your OpenVault data folder.
+        {desktop ? null : (
+          <>
+            {" "}
+            To skip pasting, run{" "}
+            <code className="break-all font-mono text-foreground/80">{CONSOLE_SIGNIN_SCRIPT}</code>{" "}
+            on this computer. It opens your default browser already signed in.
+          </>
+        )}{" "}
+        This browser then stays signed in for 30 days.
       </p>
     </form>
   );

@@ -3,6 +3,7 @@
 import { useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { apiPost, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { fetchVaultStatus } from "@/lib/api/secrets";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
@@ -114,8 +115,9 @@ function describeError(err: unknown): string {
     if (err.kind === "network" || err.kind === "timeout") {
       return "OpenVault is not answering. Make sure it is running, then try again.";
     }
-    if (err.status === 401 || err.status === 403) {
-      return "OpenVault wants the admin key for this. Open the console on this computer, or paste the admin token on the Providers page.";
+    if (err.status === 401) return adminRequiredMessage();
+    if (err.status === 403) {
+      return "OpenVault only allows this on the computer it runs on. Open the console there.";
     }
     if (err.kind === "http" && typeof err.detail === "string" && err.detail.trim()) {
       return `OpenVault said: ${err.detail.trim()}`;

@@ -12,9 +12,9 @@
  *    real provider probe returned: "unknown" is displayed as not tested rather
  *    than optimistically as fine. Empty vaults show a paste zone, not role dots.
  *
- * Before this browser signs in, only the seal status, unseal and the key list
- * work from this page (the loopback attach). Every other action answers 401;
- * the page shows the sign-in box once instead of failing row by row.
+ * Before this browser signs in, only the seal status and unlock work from this
+ * page. The key list and every other action answer 401, so the page shows the
+ * sign-in box once, up front, instead of failing row by row.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -64,7 +64,9 @@ import {
   type RegisterIntent,
 } from "@/lib/vault/registerIntent";
 import { KeyHealthSpark } from "@/components/vault/KeyHealthSpark";
-import { AdminTokenNotice, SecretsPanel } from "@/components/vault/SecretsPanel";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { SecretsPanel } from "@/components/vault/SecretsPanel";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 import { EnvTextImport } from "@/components/vault/EnvTextImport";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { AddKeyDialog } from "./AddKeyDialog";
@@ -257,6 +259,16 @@ export default function VaultPage() {
   const [sealState, setSealState] = useState<boolean | null>(null);
   const vaultSealed = sealState !== false;
   const [adminNeeded, setAdminNeeded] = useState(false);
+  // The key list answered 401: show where keys will appear, not an error.
+  const [keysLocked, setKeysLocked] = useState(false);
+  // Bumped after a sign-in so every list on the page loads again.
+  const [signInRound, setSignInRound] = useState(0);
+  const session = useConsoleSession();
+  const showSignIn =
+    adminNeeded ||
+    session.status === "signed-out" ||
+    session.status === "other-local" ||
+    session.status === "remote";
   const [confirm, setConfirm] = useState<{ kind: "delete" | "retire"; key: KeyRow } | null>(null);
   const [rotateTarget, setRotateTarget] = useState<KeyRow | null>(null);
   const [rotateValue, setRotateValue] = useState("");
@@ -295,12 +307,18 @@ export default function VaultPage() {
   useEffect(() => {
     const ac = new AbortController();
     setLoadError(null);
+    setKeysLocked(false);
     void (async () => {
       try {
         const rows = await listKeys(ac.signal);
         if (!ac.signal.aborted) setKeys(rows);
       } catch (err) {
         if (ac.signal.aborted || wasAborted(err)) return;
+        if (needsAdminToken(err)) {
+          setAdminNeeded(true);
+          setKeysLocked(true);
+          return;
+        }
         setLoadError(
           failed(
             err,
@@ -356,7 +374,7 @@ export default function VaultPage() {
       }
     })();
     return () => ac.abort();
-  }, []);
+  }, [signInRound]);
 
   useEffect(() => {
     setPendingRegister(readRegisterIntent());
@@ -727,18 +745,34 @@ export default function VaultPage() {
           sealReported.current = true;
           setSealState(st.sealed);
         }}
+        pageShowsSignIn={showSignIn}
       />
 
-      {adminNeeded ? (
-        <div className="mb-5">
-          <AdminTokenNotice
-            title="Sign in this browser to manage keys"
-            body="Seeing your keys works without signing in. To add, test, show, change or remove a key, and to use Passwords and cards, sign this browser in once."
-          />
-        </div>
+      {showSignIn ? (
+        <AdminRequiredNotice
+          title="Sign in this browser to see your keys"
+          message="Your keys, passwords and cards show here once this browser is signed in. You sign in once and it lasts 30 days."
+          className="mb-5"
+          onSignedIn={() => {
+            setAdminNeeded(false);
+            setHealthBlocked(false);
+            setReloadTick((n) => n + 1);
+            setSignInRound((n) => n + 1);
+            session.refresh();
+          }}
+        />
       ) : null}
 
-      {loadError ? (
+      {keysLocked ? (
+        <div
+          data-glass
+          className="mb-5 rounded-2xl border border-dashed border-border bg-card p-6 text-center"
+        >
+          <p className="text-sm text-muted-foreground">
+            Your keys show here once this browser is signed in.
+          </p>
+        </div>
+      ) : loadError ? (
         <div
           data-glass
           role="alert"
@@ -985,7 +1019,7 @@ export default function VaultPage() {
         </div>
       </details>
 
-      <SecretsPanel sealed={sealState} adminNoticeAbove={adminNeeded} />
+      <SecretsPanel key={signInRound} sealed={sealState} adminNoticeAbove={showSignIn} />
 
       <AddKeyDialog
         isOpen={addOpen}

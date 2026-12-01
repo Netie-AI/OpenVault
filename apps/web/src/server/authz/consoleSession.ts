@@ -5,27 +5,38 @@
  * console admin action, reveal included. Origin and Sec-Fetch-Site prove the
  * page is the console against other web pages, but any non-browser client
  * (another OS user on this machine, a WSL or container process with localhost
- * forwarding) can set those headers. So console admin routes also need this
- * session cookie, which only a browser that signed in holds.
+ * forwarding) can set those headers. So console admin routes also need a
+ * session value that only a signed-in console page holds.
  *
- * A browser signs in once, either by opening a short-lived sign-in link that a
+ * The value travels in the `X-OpenVault-Console` request header, never in a
+ * cookie. Cookies are not isolated by port: a browser sends a 127.0.0.1 cookie
+ * to every 127.0.0.1 port, so any local listener the user visits would get a
+ * replayable copy (security review 2026-11-30). The console page keeps the
+ * value in localStorage, which the browser scopes to scheme, host and port, and
+ * only its own same-origin requests carry the header. The middleware strips the
+ * header before anything is forwarded.
+ *
+ * A browser signs in once, either through a ten-minute sign-in link that a
  * process able to read the admin file computes (scripts/windows/
- * Open-OpenVaultConsole.ps1), or by pasting the admin token once. The cookie
- * is HttpOnly, SameSite=Strict and host-only. Its value is a timestamp plus
- * HMAC-SHA256(admin token, purpose + timestamp), so it carries no secret,
- * nobody without the admin file can mint one, and rotating the admin token
- * signs every browser out. Cookies are shared across ports on one host, so the
- * attach still requires the Origin / Sec-Fetch-Site proof as well.
+ * Open-OpenVaultConsole.ps1, or the desktop shell), or by pasting the admin
+ * token once. Both go through POST /console/login, which returns the session
+ * value in a no-store JSON body. The value is a timestamp plus
+ * HMAC-SHA256(admin token, purpose + timestamp): it carries no secret, nobody
+ * without the admin file can mint one, and rotating the admin token signs every
+ * browser out.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
 
-export const CONSOLE_SESSION_COOKIE = "ov_console";
+/** Request header that carries the session value from the console page. */
+export const CONSOLE_SESSION_HEADER = "X-OpenVault-Console";
 
-/** Sign-in and sign-out live under this prefix; the middleware handles them. */
+/** Middleware endpoints. */
 export const CONSOLE_SIGNIN_PATH = "/console/login";
-export const CONSOLE_SIGNOUT_PATH = "/console/logout";
 export const CONSOLE_SESSION_PATH = "/console/session";
+
+/** The console page a sign-in link opens: `/signin#code=<code>&next=<path>`. */
+export const CONSOLE_SIGNIN_PAGE = "/signin";
 
 /** A sign-in link is good for ten minutes. */
 export const LOGIN_CODE_TTL_S = 10 * 60;
@@ -56,7 +67,7 @@ function verify(
   nowS: number,
 ): boolean {
   if (!value || !token) return false;
-  const m = STAMPED.exec(value.trim());
+  const m = STAMPED.exec(value);
   if (!m) return false;
   const ts = Number(m[1]);
   if (!Number.isSafeInteger(ts)) return false;
@@ -102,15 +113,4 @@ export function pastedTokenMatches(pasted: string, token: string): boolean {
   const a = createHmac("sha256", "openvault-console-paste").update(pasted).digest();
   const b = createHmac("sha256", "openvault-console-paste").update(token).digest();
   return timingSafeEqual(a, b);
-}
-
-/** Set-Cookie attributes. Host-only (no Domain), whole console, not readable by scripts. */
-export function sessionCookieAttributes(maxAgeS: number = SESSION_TTL_S): {
-  httpOnly: true;
-  sameSite: "strict";
-  path: "/";
-  maxAge: number;
-  secure: false;
-} {
-  return { httpOnly: true, sameSite: "strict", path: "/", maxAge: maxAgeS, secure: false };
 }

@@ -1,12 +1,12 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { KeyRound, RefreshCw } from "lucide-react";
+import { ExternalLink, KeyRound, RefreshCw } from "lucide-react";
 import { ConsoleSignIn } from "@/components/shared/ConsoleSignIn";
 import { Button } from "@/components/ui/button";
 import { LOCAL_CONSOLE_URL } from "@/keys/copy";
-import { onLoopbackConsole } from "@/lib/api/consoleSession";
+import { consolePlace, signInHostUrl, type ConsolePlace } from "@/lib/api/consoleSession";
 import { cn } from "@/lib/utils";
 
 /** Default wording for a 401 from an action that needs a signed-in browser. */
@@ -14,7 +14,10 @@ export const ADMIN_REQUIRED_TITLE = "Sign in this browser to do this";
 export const ADMIN_REQUIRED_TEXT =
   "OpenVault only lets a signed-in browser on this computer change keys, passwords and cards. " +
   "You sign in once.";
-/** Shown instead when the page is open from another device or address. */
+/** Shown on localhost or [::1]: sign-in lives on 127.0.0.1 only. */
+export const ADMIN_REQUIRED_OTHER_LOCAL_TEXT =
+  "Sign-in works at http://127.0.0.1, not at localhost. Open this page there and sign in once.";
+/** Shown when the page is open from another device or address. */
 export const ADMIN_REQUIRED_REMOTE_TEXT =
   `Open the console on the computer that runs OpenVault, at ${LOCAL_CONSOLE_URL}, and sign in ` +
   "there. From here, you can paste the admin token on the Providers page for this tab only.";
@@ -32,9 +35,9 @@ export interface AdminRequiredNoticeProps {
 }
 
 /**
- * Shown when OpenVault answered 401 because this browser is not signed in.
- * On this computer it offers the one-time sign-in in place. From another
- * address sign-in is refused, so it says where to go instead.
+ * Shown when this browser is not signed in. On http://127.0.0.1 it offers the
+ * one-time sign-in in place. On localhost it links to the same page on
+ * 127.0.0.1. From another address sign-in is refused, so it says where to go.
  */
 export function AdminRequiredNotice({
   title = ADMIN_REQUIRED_TITLE,
@@ -43,7 +46,22 @@ export function AdminRequiredNotice({
   onRetry,
   className,
 }: AdminRequiredNoticeProps) {
-  const local = onLoopbackConsole();
+  // Read the address after mount so the server and first client render match.
+  const [place, setPlace] = useState<ConsolePlace | null>(null);
+  const [hereUrl, setHereUrl] = useState("");
+  useEffect(() => {
+    setPlace(consolePlace());
+    setHereUrl(signInHostUrl());
+  }, []);
+  if (!place) return null;
+
+  const text =
+    place === "signin-host"
+      ? message
+      : place === "other-local"
+        ? ADMIN_REQUIRED_OTHER_LOCAL_TEXT
+        : ADMIN_REQUIRED_REMOTE_TEXT;
+
   return (
     <div
       data-glass
@@ -56,13 +74,19 @@ export function AdminRequiredNotice({
       <KeyRound className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">{title}</p>
-        <div className="mt-0.5 text-sm leading-relaxed text-foreground/80">
-          {local ? message : ADMIN_REQUIRED_REMOTE_TEXT}
-        </div>
-        {local ? <ConsoleSignIn onSignedIn={onSignedIn} className="mt-3" /> : null}
-        {!local || onRetry ? (
+        <div className="mt-0.5 text-sm leading-relaxed text-foreground/80">{text}</div>
+        {place === "signin-host" ? <ConsoleSignIn onSignedIn={onSignedIn} className="mt-3" /> : null}
+        {place !== "signin-host" || onRetry ? (
           <div className="mt-3 flex flex-wrap items-center gap-2">
-            {!local ? (
+            {place === "other-local" ? (
+              <Button asChild size="sm">
+                <a href={hereUrl}>
+                  <ExternalLink aria-hidden="true" />
+                  Open on 127.0.0.1
+                </a>
+              </Button>
+            ) : null}
+            {place === "remote" ? (
               <Button asChild size="sm" variant="outline">
                 <Link href="/providers">Open Providers</Link>
               </Button>

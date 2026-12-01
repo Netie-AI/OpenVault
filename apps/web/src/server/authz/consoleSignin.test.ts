@@ -1,6 +1,6 @@
 /**
- * Console sign-in: the signed cookie, the sign-in link code, the
- * /console/login|logout|session handlers, the middleware wiring and the
+ * Console sign-in: the session value, the sign-in link code, the
+ * /console/login and /console/session handlers, the middleware wiring and the
  * framing headers. Fixture token only. No live credential. No network.
  *
  * Run: npx tsx --test src/server/authz/consoleSignin.test.ts
@@ -15,18 +15,17 @@ import { NextRequest } from "next/server";
 
 import { config as proxyConfig, proxy } from "../../proxy.ts";
 import {
-  CONSOLE_SESSION_COOKIE,
+  CONSOLE_SESSION_HEADER,
   LOGIN_CODE_TTL_S,
   SESSION_TTL_S,
   mintLoginCode,
   mintSessionValue,
   nowSeconds,
   pastedTokenMatches,
-  sessionCookieAttributes,
   verifyLoginCode,
   verifySessionValue,
 } from "./consoleSession.ts";
-import { CONSOLE_AUTH_PATHS, handleConsoleAuth, safeNextPath } from "./consoleSignin.ts";
+import { CONSOLE_AUTH_PATHS, handleConsoleAuth } from "./consoleSignin.ts";
 
 const TOKEN = "unit-console-signin-not-a-live-token";
 const CONSOLE = "http://127.0.0.1:3010";
@@ -71,26 +70,38 @@ function fromPage(extra: Record<string, string> = {}): Record<string, string> {
   };
 }
 
-function signIn(token: string, headers: Record<string, string> = fromPage()) {
+function post(body: unknown, headers: Record<string, string> = fromPage(), base?: string) {
   return handleConsoleAuth(
-    request("/console/login", { method: "POST", headers, body: JSON.stringify({ token }) }),
+    request("/console/login", {
+      method: "POST",
+      headers,
+      body: typeof body === "string" ? body : JSON.stringify(body),
+      base,
+    }),
   );
-}
-
-/** The session cookie a response sets, or null. */
-function setCookie(res: Response): string | null {
-  const raw = res.headers.get("set-cookie");
-  if (!raw || !raw.startsWith(`${CONSOLE_SESSION_COOKIE}=`)) return null;
-  return raw;
-}
-
-function cookieValue(raw: string): string {
-  return raw.slice(`${CONSOLE_SESSION_COOKIE}=`.length).split(";")[0] ?? "";
 }
 
 function assertNoSecret(res: Response, body: string): void {
   assert.equal(body.includes(TOKEN), false);
   for (const [, value] of res.headers) assert.equal(value.includes(TOKEN), false);
+}
+
+function assertNoCookie(res: Response): void {
+  assert.equal(res.headers.get("set-cookie"), null);
+}
+
+/** A good sign-in answer: a fresh session value in a no-store body, no cookie. */
+async function assertSignedIn(res: Response): Promise<string> {
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  assertNoCookie(res);
+  const text = await res.text();
+  assertNoSecret(res, text);
+  const body = JSON.parse(text) as { signed_in: boolean; session: string; expires_in: number };
+  assert.equal(body.signed_in, true);
+  assert.equal(body.expires_in, SESSION_TTL_S);
+  assert.equal(verifySessionValue(body.session, TOKEN), true);
+  return body.session;
 }
 
 /* ── consoleSession.ts ─────────────────────────────────────────────── */
@@ -118,6 +129,8 @@ test("a login code is good for ten minutes and only for this token", () => {
     code.toUpperCase(),
     `${code}.x`,
     `x${code}`,
+    ` ${code}`,
+    `${code}\n`,
     code.slice(0, -2),
     `${now}.${"0".repeat(64)}`,
     `-${code}`,
@@ -144,142 +157,23 @@ test("a pasted token must match exactly", () => {
   assert.equal(pastedTokenMatches(TOKEN, ""), false);
 });
 
-test("the cookie is HttpOnly, SameSite=Strict, host-only and whole-console", () => {
-  assert.deepEqual(sessionCookieAttributes(), {
-    httpOnly: true,
-    sameSite: "strict",
-    path: "/",
-    maxAge: SESSION_TTL_S,
-    secure: false,
-  });
-  assert.equal(sessionCookieAttributes(0).maxAge, 0);
-});
+/* ── POST /console/login ───────────────────────────────────────────── */
 
-test("the next path after sign-in stays inside the console", () => {
-  assert.equal(safeNextPath("/vault"), "/vault");
-  assert.equal(safeNextPath("/keys#byok"), "/keys#byok");
-  assert.equal(safeNextPath("/settings?x=1"), "/settings?x=1");
-  for (const bad of [
-    null,
-    "",
-    "vault",
-    "//evil.example",
-    "/\\evil.example",
-    "\\\\evil.example",
-    "https://evil.example",
-    "javascript:alert(1)",
-    "/console/login?code=x",
-  ]) {
-    assert.equal(safeNextPath(bad), "/", String(bad));
-  }
-});
-
-/* ── POST /console/login (paste once) ──────────────────────────────── */
-
-test("pasting the right token from the console page signs the browser in", async () => {
+test("pasting the right token from the console page returns a session value, not a cookie", async () => {
   await withTokenFile(true, async () => {
-    const res = await signIn(`  ${TOKEN}\n`);
-    assert.equal(res.status, 200);
-    const body = await res.text();
-    assert.deepEqual(JSON.parse(body), { signed_in: true });
-    assertNoSecret(res, body);
-    assert.equal(res.headers.get("cache-control"), "no-store");
-    const raw = setCookie(res);
-    assert.ok(raw, "sets the session cookie");
-    assert.match(raw, /HttpOnly/i);
-    assert.match(raw, /SameSite=strict/i);
-    assert.match(raw, /Path=\//);
-    assert.match(raw, new RegExp(`Max-Age=${SESSION_TTL_S}`));
-    assert.doesNotMatch(raw, /Domain=/i);
-    assert.equal(verifySessionValue(cookieValue(raw), TOKEN), true);
+    await assertSignedIn(await post({ token: `  ${TOKEN}\n` }));
   });
 });
 
-test("a wrong token, a foreign page or no token file signs nobody in", async () => {
+test("a fresh sign-in link code returns a session value", async () => {
   await withTokenFile(true, async () => {
-    const wrong = await signIn("not-the-token");
-    assert.equal(wrong.status, 401);
-    assert.equal(setCookie(wrong), null);
-    assertNoSecret(wrong, await wrong.text());
-
-    const malformed = await handleConsoleAuth(
-      request("/console/login", { method: "POST", headers: fromPage(), body: "{" }),
-    );
-    assert.equal(malformed.status, 401);
-    assert.equal(setCookie(malformed), null);
-
-    for (const headers of [
-      { "content-type": "application/json" },
-      fromPage({ origin: "http://127.0.0.1:8080" }),
-      fromPage({ origin: "http://localhost:3010" }),
-      fromPage({ "sec-fetch-site": "same-site" }),
-      fromPage({ "sec-fetch-site": "cross-site", origin: "http://evil.example" }),
-    ]) {
-      const res = await signIn(TOKEN, headers);
-      assert.equal(res.status, 403, JSON.stringify(headers));
-      assert.equal(setCookie(res), null);
-    }
-
-    // DNS rebinding: the bound URL is loopback, the Host header is not.
-    const rebound = await handleConsoleAuth(
-      request("/console/login", {
-        method: "POST",
-        headers: fromPage({ host: "evil.example:3010", origin: "http://evil.example:3010" }),
-        body: JSON.stringify({ token: TOKEN }),
-      }),
-    );
-    assert.equal(rebound.status, 403);
-    assert.equal(setCookie(rebound), null);
-
-    const remote = await handleConsoleAuth(
-      request("/console/login", {
-        method: "POST",
-        base: "http://192.168.1.20:3010",
-        headers: fromPage({ origin: "http://192.168.1.20:3010" }),
-        body: JSON.stringify({ token: TOKEN }),
-      }),
-    );
-    assert.equal(remote.status, 403);
-    assert.equal(setCookie(remote), null);
-  });
-  await withTokenFile(false, async () => {
-    const res = await signIn(TOKEN);
-    assert.equal(res.status, 503);
-    assert.equal(setCookie(res), null);
+    await assertSignedIn(await post({ code: mintLoginCode(TOKEN) }));
+    // A code stamped nine minutes ago still works.
+    await assertSignedIn(await post({ code: mintLoginCode(TOKEN, nowSeconds() - 540) }));
   });
 });
 
-/* ── GET /console/login?code= (sign-in link) ───────────────────────── */
-
-test("a fresh sign-in link sets the cookie and lands on the asked page", async () => {
-  await withTokenFile(true, async () => {
-    const code = mintLoginCode(TOKEN);
-    const res = await handleConsoleAuth(
-      request(`/console/login?code=${code}&next=${encodeURIComponent("/vault")}`),
-    );
-    assert.equal(res.status, 303);
-    assert.equal(res.headers.get("location"), `${CONSOLE}/vault`);
-    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
-    assert.equal(res.headers.get("cache-control"), "no-store");
-    const raw = setCookie(res);
-    assert.ok(raw);
-    assert.equal(verifySessionValue(cookieValue(raw), TOKEN), true);
-
-    // The redirect keeps the loopback name the browser used.
-    const viaLocalhost = await handleConsoleAuth(
-      request(`/console/login?code=${code}`, { base: "http://localhost:3010" }),
-    );
-    assert.equal(viaLocalhost.headers.get("location"), "http://localhost:3010/");
-
-    // An off-site next is ignored.
-    const offsite = await handleConsoleAuth(
-      request(`/console/login?code=${code}&next=${encodeURIComponent("//evil.example/x")}`),
-    );
-    assert.equal(offsite.headers.get("location"), `${CONSOLE}/`);
-  });
-});
-
-test("an old, foreign or missing link code sends the browser to Settings, signed out", async () => {
+test("an old, foreign, wrong-purpose or broken code signs nobody in", async () => {
   await withTokenFile(true, async () => {
     const now = nowSeconds();
     for (const code of [
@@ -288,58 +182,149 @@ test("an old, foreign or missing link code sends the browser to Settings, signed
       mintSessionValue(TOKEN, now),
       "",
       "garbage",
+      TOKEN,
     ]) {
-      const res = await handleConsoleAuth(request(`/console/login?code=${code}&next=/vault`));
-      assert.equal(res.status, 303, code);
-      assert.equal(res.headers.get("location"), `${CONSOLE}/settings?signin=expired`);
-      assert.equal(setCookie(res), null, code);
+      const res = await post({ code });
+      assert.equal(res.status, 401, code.slice(0, 12));
+      assertNoCookie(res);
+      const text = await res.text();
+      assertNoSecret(res, text);
+      assert.equal(text.includes("session"), false);
     }
-    const noCode = await handleConsoleAuth(request("/console/login"));
-    assert.equal(noCode.headers.get("location"), `${CONSOLE}/settings?signin=expired`);
-
-    const rebound = await handleConsoleAuth(
-      request(`/console/login?code=${mintLoginCode(TOKEN)}`, {
-        headers: { host: "evil.example:3010" },
-      }),
-    );
-    assert.equal(rebound.status, 403);
-    assert.equal(setCookie(rebound), null);
-  });
-  await withTokenFile(false, async () => {
-    const res = await handleConsoleAuth(request(`/console/login?code=${mintLoginCode(TOKEN)}`));
-    assert.equal(res.headers.get("location"), `${CONSOLE}/settings?signin=expired`);
-    assert.equal(setCookie(res), null);
   });
 });
 
-/* ── /console/session and /console/logout ──────────────────────────── */
+test("a wrong token, a foreign page or no token file signs nobody in", async () => {
+  await withTokenFile(true, async () => {
+    const wrong = await post({ token: "not-the-token" });
+    assert.equal(wrong.status, 401);
+    assertNoCookie(wrong);
+    assertNoSecret(wrong, await wrong.text());
 
-test("the session endpoint says whether this browser is signed in, and nothing else", async () => {
+    for (const body of ["{", "null", "[]", "{}", JSON.stringify({ token: 1 })]) {
+      const res = await post(body);
+      assert.equal(res.status, 401, body);
+    }
+
+    for (const headers of [
+      { "content-type": "application/json" },
+      fromPage({ origin: "http://127.0.0.1:8080" }),
+      fromPage({ origin: "http://localhost:3010" }),
+      fromPage({ "sec-fetch-site": "same-site" }),
+      fromPage({ "sec-fetch-site": "cross-site", origin: "http://evil.example" }),
+    ]) {
+      const res = await post({ token: TOKEN }, headers);
+      assert.equal(res.status, 403, JSON.stringify(headers));
+      assertNoCookie(res);
+      assert.equal((await res.text()).includes("session"), false);
+    }
+
+    // DNS rebinding: the bound URL is loopback, the Host header is not.
+    const rebound = await post(
+      { token: TOKEN },
+      fromPage({ host: "evil.example:3010", origin: "http://evil.example:3010" }),
+    );
+    assert.equal(rebound.status, 403);
+
+    const remote = await post(
+      { token: TOKEN },
+      fromPage({ origin: "http://192.168.1.20:3010" }),
+      "http://192.168.1.20:3010",
+    );
+    assert.equal(remote.status, 403);
+  });
+  await withTokenFile(false, async () => {
+    const res = await post({ token: TOKEN });
+    assert.equal(res.status, 503);
+    assertNoCookie(res);
+  });
+});
+
+test("sign-in only works with Host 127.0.0.1, not localhost or [::1]", async () => {
+  await withTokenFile(true, async () => {
+    for (const base of ["http://localhost:3010", "http://[::1]:3010"]) {
+      const host = new URL(base).host;
+      const res = await post({ token: TOKEN }, fromPage({ origin: base, host }), base);
+      assert.equal(res.status, 403, base);
+      assert.match(await res.text(), /127\.0\.0\.1/);
+      const code = await post({ code: mintLoginCode(TOKEN) }, fromPage({ origin: base, host }), base);
+      assert.equal(code.status, 403, base);
+      const session = await handleConsoleAuth(request("/console/session", { base }));
+      assert.equal(session.status, 403, base);
+    }
+    // The bound URL is 127.0.0.1 but the browser dialed localhost.
+    const named = await post(
+      { token: TOKEN },
+      fromPage({ host: "localhost:3010", origin: "http://localhost:3010" }),
+    );
+    assert.equal(named.status, 403);
+  });
+});
+
+test("an oversized sign-in body is refused before it is read", async () => {
+  await withTokenFile(true, async () => {
+    const big = await post({ token: TOKEN, pad: "x".repeat(5000) });
+    assert.equal(big.status, 401);
+    const declared = await handleConsoleAuth(
+      request("/console/login", {
+        method: "POST",
+        headers: fromPage({ "content-length": "999999" }),
+        body: JSON.stringify({ token: TOKEN }),
+      }),
+    );
+    assert.equal(declared.status, 401);
+  });
+});
+
+test("only POST signs in; GET /console/login does nothing", async () => {
+  await withTokenFile(true, async () => {
+    const get = await handleConsoleAuth(request(`/console/login?code=${mintLoginCode(TOKEN)}`));
+    assert.equal(get.status, 405);
+    assertNoCookie(get);
+    assert.equal(get.headers.get("location"), null);
+  });
+});
+
+/* ── GET /console/session ──────────────────────────────────────────── */
+
+test("the session endpoint checks the session header and says nothing else", async () => {
   await withTokenFile(true, async () => {
     const out = await handleConsoleAuth(request("/console/session"));
     assert.equal(out.status, 200);
+    assert.equal(out.headers.get("cache-control"), "no-store");
     assert.deepEqual(await out.json(), { signed_in: false, ready: true });
 
     const value = mintSessionValue(TOKEN);
     const signed = await handleConsoleAuth(
-      request("/console/session", { headers: { cookie: `${CONSOLE_SESSION_COOKIE}=${value}` } }),
+      request("/console/session", { headers: { [CONSOLE_SESSION_HEADER]: value } }),
     );
     const body = await signed.text();
     assert.deepEqual(JSON.parse(body), { signed_in: true, ready: true });
     assertNoSecret(signed, body);
     assert.equal(body.includes(value), false);
 
-    const stale = await handleConsoleAuth(
-      request("/console/session", {
-        headers: {
-          cookie: `${CONSOLE_SESSION_COOKIE}=${mintSessionValue(TOKEN, nowSeconds() - SESSION_TTL_S - 1)}`,
-        },
-      }),
-    );
-    assert.deepEqual(await stale.json(), { signed_in: false, ready: true });
+    for (const bad of [
+      mintSessionValue(TOKEN, nowSeconds() - SESSION_TTL_S - 1),
+      mintSessionValue("rotated-admin-token"),
+      mintLoginCode(TOKEN),
+      "garbage",
+    ]) {
+      const res = await handleConsoleAuth(
+        request("/console/session", { headers: { [CONSOLE_SESSION_HEADER]: bad } }),
+      );
+      assert.deepEqual(await res.json(), { signed_in: false, ready: true }, bad.slice(0, 12));
+    }
 
-    const post = await handleConsoleAuth(request("/console/session", { method: "POST", headers: fromPage() }));
-    assert.equal(post.status, 405);
+    // The old cookie no longer counts.
+    const cookie = await handleConsoleAuth(
+      request("/console/session", { headers: { cookie: `ov_console=${value}` } }),
+    );
+    assert.deepEqual(await cookie.json(), { signed_in: false, ready: true });
+
+    const postSession = await handleConsoleAuth(
+      request("/console/session", { method: "POST", headers: fromPage() }),
+    );
+    assert.equal(postSession.status, 405);
     const rebound = await handleConsoleAuth(
       request("/console/session", { headers: { host: "evil.example:3010" } }),
     );
@@ -351,27 +336,10 @@ test("the session endpoint says whether this browser is signed in, and nothing e
   });
 });
 
-test("sign-out clears the cookie, only from the console page", async () => {
+test("there is no sign-out endpoint: signing out forgets the value in the browser", async () => {
   await withTokenFile(true, async () => {
-    const res = await handleConsoleAuth(
-      request("/console/logout", { method: "POST", headers: fromPage() }),
-    );
-    assert.equal(res.status, 200);
-    const raw = setCookie(res);
-    assert.ok(raw);
-    assert.equal(cookieValue(raw), "");
-    assert.match(raw, /Max-Age=0/);
-
-    const foreign = await handleConsoleAuth(
-      request("/console/logout", {
-        method: "POST",
-        headers: fromPage({ origin: "http://127.0.0.1:8080", "sec-fetch-site": "same-site" }),
-      }),
-    );
-    assert.equal(foreign.status, 403);
-    assert.equal(setCookie(foreign), null);
-    const get = await handleConsoleAuth(request("/console/logout"));
-    assert.equal(get.status, 405);
+    assert.equal(CONSOLE_AUTH_PATHS.includes("/console/logout"), false);
+    assert.equal(proxyConfig.matcher.includes("/console/logout"), false);
   });
 });
 
@@ -386,6 +354,14 @@ test("the middleware answers the sign-in paths itself", async () => {
     const res = await proxy(request("/console/session"));
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { signed_in: false, ready: true });
+    const signIn = await proxy(
+      request("/console/login", {
+        method: "POST",
+        headers: fromPage(),
+        body: JSON.stringify({ token: TOKEN }),
+      }),
+    );
+    await assertSignedIn(signIn);
     // Pages are not touched.
     const page = await proxy(request("/settings"));
     assert.equal(page.headers.get("x-middleware-next"), "1");

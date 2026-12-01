@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 
 import { classifyRoute } from "./classify";
-import { CONSOLE_SESSION_COOKIE } from "./consoleSession";
+import { CONSOLE_SESSION_HEADER } from "./consoleSession";
 import { validateBrowserMutationOrigin, isMutationMethod } from "./csrf";
 import {
   AUTHZ_HEADER_PEER_LOCALITY,
@@ -160,16 +160,22 @@ export async function runAuthzPipeline(
   // The URL host alone is not a gate: `next start -H 127.0.0.1` builds it from
   // the bind address, so it is loopback for a DNS-rebinding request too. The raw
   // Host header must also be loopback. A spoofed X-Forwarded-For must not load
-  // the admin file. Console admin routes also need a same-origin proof and the
-  // sign-in cookie.
+  // the admin file. Console admin routes also need Host 127.0.0.1, a
+  // same-origin proof and the console session header.
   const attach = attachInput(request);
+  let attached = false;
   if (loopbackAdminAllowed(attach)) {
-    applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() });
+    attached = applyLoopbackAdminHeader(requestHeaders, {
+      ...attach,
+      token: readLocalAdminToken(),
+    });
   }
-  dropSessionCookie(requestHeaders);
+  dropSessionHeader(requestHeaders);
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
-  applyCorsHeaders(response, request);
+  // An answer made with the local admin token is for the console page itself,
+  // which is same-origin and needs no CORS. No other origin may read it.
+  if (!attached) applyCorsHeaders(response, request);
   return stampResponse(response, requestId, classification, peerLocality);
 }
 
@@ -177,20 +183,20 @@ export async function runAuthzPipeline(
  * The console's provider-cards route (`/api/provider-cards`) is a Next route,
  * not an /ov-api rewrite, and it must never read the admin file itself. This
  * attaches the local admin header for it under the same rules as /ov-api
- * console writes and changes nothing else: the route still runs its own
- * origin check and forwards the header to POST /api/keys/cards.
+ * console writes, and drops the console session header and the trusted authz
+ * headers. The route still runs its own origin check and forwards the admin
+ * header to POST /api/keys/cards.
  */
 export function attachLoopbackAdminForConsoleRoute(request: NextRequest): NextResponse {
   const attach = attachInput(request);
-  if (!loopbackAdminAllowed(attach)) return NextResponse.next();
   const requestHeaders = new Headers(request.headers);
   for (const trusted of AUTHZ_TRUSTED_HEADERS) {
     requestHeaders.delete(trusted);
   }
-  if (!applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() })) {
-    return NextResponse.next();
+  if (loopbackAdminAllowed(attach)) {
+    applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() });
   }
-  dropSessionCookie(requestHeaders);
+  dropSessionHeader(requestHeaders);
   return NextResponse.next({ request: { headers: requestHeaders } });
 }
 
@@ -202,18 +208,11 @@ function attachInput(request: NextRequest) {
     hostHeader: request.headers.get("host"),
     origin: request.headers.get("origin"),
     fetchSite: request.headers.get("sec-fetch-site"),
-    session: request.cookies.get(CONSOLE_SESSION_COOKIE)?.value ?? null,
+    session: request.headers.get(CONSOLE_SESSION_HEADER),
   };
 }
 
-/** The sign-in cookie is for this middleware only; never forward it upstream. */
-function dropSessionCookie(headers: Headers): void {
-  const raw = headers.get("cookie");
-  if (!raw) return;
-  const kept = raw
-    .split(";")
-    .map((part) => part.trim())
-    .filter((part) => part && !part.startsWith(`${CONSOLE_SESSION_COOKIE}=`));
-  if (kept.length) headers.set("cookie", kept.join("; "));
-  else headers.delete("cookie");
+/** The console session header is for this middleware only; never forward it. */
+function dropSessionHeader(headers: Headers): void {
+  headers.delete(CONSOLE_SESSION_HEADER);
 }

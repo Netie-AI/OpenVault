@@ -4,9 +4,8 @@
  * FastAPI still requires X-OpenVault-Admin on /api/vault and /api/keys,
  * including from 127.0.0.1. The browser must not paste that token. When the
  * request is addressed to a loopback host, this reads the local admin file and
- * sets the header on the upstream request for status, passphrase unseal, Hello
- * unseal, and GET /api/keys. Next applies that header to the /ov-api rewrite
- * and strips it from the browser response.
+ * sets the header on the upstream request. Next applies that header to the
+ * /ov-api rewrite and strips it from the browser response.
  *
  * "Addressed to a loopback host" means BOTH of these hold:
  *   1. the middleware URL host is loopback, and
@@ -17,23 +16,29 @@
  * for every request. A DNS-rebinding page sends `Host: evil.example:3010` to
  * 127.0.0.1:3010 and only the Host header differs. (2) is what refuses it.
  *
- * Console admin routes (every key, secret, vault and GitHub-token action the
- * console page makes, reveal included; founder decision 2026-11-30) also
- * attach, but only when the browser proves the page is the console itself:
- *   - a write (POST, PUT, PATCH, DELETE) must send `Origin` equal to the
- *     console origin built from the same loopback `Host`, and
- *     `Sec-Fetch-Site`, when sent, must be `same-origin`;
- *   - a read (GET) must send `Sec-Fetch-Site: same-origin`, because browsers
- *     omit Origin on a same-origin GET; an Origin, when sent, must match too.
- * The CSRF layer accepts any loopback Origin, so a page on another local port
- * passes CSRF and is refused here (its fetches are `same-site`, not
- * `same-origin`). A request with neither proof (curl, a Referer-only form, a
- * typed address bar URL, which is `none`) is refused. Page scripts cannot set
- * Origin or Sec-Fetch-*, but any non-browser client can, including another OS
- * user on this machine who cannot read the admin file. So console admin routes
- * also need the HttpOnly, SameSite=Strict sign-in cookie from consoleSession.ts,
- * which only a browser that signed in holds. Bootstrap routes (status, unseal,
- * key list) keep the #125 behaviour and need no cookie.
+ * Bootstrap routes (vault status, passphrase unseal, Hello unseal; #125) need
+ * no sign-in, so the vault can be unlocked from a fresh browser or the CLI.
+ * When a browser sends them, it must be the console page itself: a
+ * `Sec-Fetch-Site` other than `same-origin` or `none`, or an `Origin` other
+ * than the console's, gets nothing. A page on another local port could
+ * otherwise drive them, and loopback CORS would let it read the answer.
+ *
+ * Console admin routes (every other key, secret, vault and GitHub-token action
+ * the console page makes, the key list and reveal included; founder decision
+ * 2026-11-30) attach only when all of these hold:
+ *   - the Host header is 127.0.0.1 (with any port). `localhost` can resolve to
+ *     ::1, where another OS user could listen on the same port while the
+ *     console only binds 127.0.0.1, so sign-in lives on one address only;
+ *   - the browser proves the page is the console: a write (POST, PUT, PATCH,
+ *     DELETE) sends `Origin` equal to the console origin and `Sec-Fetch-Site`,
+ *     when sent, is `same-origin`; a read (GET) sends
+ *     `Sec-Fetch-Site: same-origin` (browsers omit Origin on a same-origin
+ *     GET) and an Origin, when sent, matches too;
+ *   - the `X-OpenVault-Console` header carries a session value minted from the
+ *     same admin token (consoleSession.ts). Page scripts cannot set Origin or
+ *     Sec-Fetch-*, but any non-browser client can, so the session value is the
+ *     part such a client cannot produce. It lives in the console origin's
+ *     localStorage, which no other port can read.
  *
  * `/api/apikeys`, `/api/accounts/*` and the `/keys/*` signing routes are not
  * console routes and never attach. The file is not read for any other method
@@ -55,7 +60,6 @@ const BOOTSTRAP: ReadonlyArray<{ method: string; path: string }> = [
   { method: "POST", path: "/api/vault/unseal" },
   { method: "POST", path: "/api/vault/webauthn/unseal/begin" },
   { method: "POST", path: "/api/vault/webauthn/unseal/finish" },
-  { method: "GET", path: "/api/keys" },
 ];
 
 /** Console admin roots: the root itself and every path under it. */
@@ -157,6 +161,32 @@ function matchesRoute(
   return rows.some((row) => row.method === verb && row.path === bare);
 }
 
+/**
+ * True only for a Host header naming 127.0.0.1, with an optional port. Console
+ * sign-in and console admin attaches use this address only (see the header
+ * comment on why not `localhost`).
+ */
+export function hostHeaderIsSignInHost(hostHeader: string | null | undefined): boolean {
+  if (!hostHeader || !hostHeaderIsLoopback(hostHeader)) return false;
+  return hostHeader === "127.0.0.1" || /^127\.0\.0\.1:\d{1,5}$/.test(hostHeader);
+}
+
+/**
+ * A bootstrap request may come from the console page or from a client that is
+ * not a browser page (CLI, scripts). It may not come from another web page:
+ * those always send Sec-Fetch-Site (`same-site` or `cross-site`) and an Origin
+ * that is not the console's.
+ */
+export function bootstrapCallerAllowed(
+  origin: string | null | undefined,
+  fetchSite: string | null | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
+  if (fetchSite != null && fetchSite !== "same-origin" && fetchSite !== "none") return false;
+  if (origin != null && !consoleOriginMatches(origin, null, hostHeader)) return false;
+  return true;
+}
+
 export function isLoopbackVaultBootstrap(method: string, pathname: string): boolean {
   return matchesRoute(BOOTSTRAP, method, pathname);
 }
@@ -228,20 +258,25 @@ export interface LoopbackAttachRequest {
   origin?: string | null;
   /** Raw request Sec-Fetch-Site header. Required for console reads. */
   fetchSite?: string | null;
-  /** The ov_console sign-in cookie value. Required for console admin routes. */
+  /** The X-OpenVault-Console session value. Required for console admin routes. */
   session?: string | null;
 }
 
 /**
  * Which attach rule a request falls under, before any file is read:
- * `bootstrap` (status, unseal, key list; #125) or `console` (every other
- * console admin route; also needs a valid sign-in cookie, checked in
+ * `bootstrap` (status, unseal; #125) or `console` (every other console admin
+ * route; also needs a valid session value, checked in
  * {@link applyLoopbackAdminHeader} against the file token). Null = no attach.
  */
 export function loopbackAttachKind(input: LoopbackAttachRequest): "bootstrap" | "console" | null {
   if (!isLoopbackHost(input.urlHost)) return null;
   if (!hostHeaderIsLoopback(input.hostHeader)) return null;
-  if (isLoopbackVaultBootstrap(input.method, input.pathname)) return "bootstrap";
+  if (isLoopbackVaultBootstrap(input.method, input.pathname)) {
+    return bootstrapCallerAllowed(input.origin, input.fetchSite, input.hostHeader)
+      ? "bootstrap"
+      : null;
+  }
+  if (!hostHeaderIsSignInHost(input.hostHeader)) return null;
   if (isLoopbackConsoleRead(input.method, input.pathname)) {
     return consoleReadIsSameOrigin(input.origin, input.fetchSite, input.hostHeader)
       ? "console"
@@ -258,8 +293,8 @@ export function loopbackAttachKind(input: LoopbackAttachRequest): "bootstrap" | 
 
 /**
  * Whether this request may carry the local admin file token, apart from the
- * sign-in cookie (which needs the file to check). Reads no file. A console
- * route with no cookie value at all is refused here so the file is not read.
+ * session value (which needs the file to check). Reads no file. A console
+ * route with no session value at all is refused here so the file is not read.
  */
 export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
   const kind = loopbackAttachKind(input);
@@ -311,9 +346,9 @@ export function readLocalAdminToken(
  * Set the upstream admin header. Returns false when the request must stay
  * unauthenticated at this layer. `urlHost` is the middleware URL host and
  * `hostHeader` is the raw request Host header; both must be loopback. Console
- * admin routes also need a same-origin proof (see {@link consoleOriginMatches}
- * and {@link consoleReadIsSameOrigin}) and a sign-in cookie minted from this
- * same token (see consoleSession.ts).
+ * admin routes also need Host 127.0.0.1, a same-origin proof (see
+ * {@link consoleOriginMatches} and {@link consoleReadIsSameOrigin}) and a
+ * session value minted from this same token (see consoleSession.ts).
  */
 export function applyLoopbackAdminHeader(
   headers: Headers,

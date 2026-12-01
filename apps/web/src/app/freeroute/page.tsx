@@ -15,6 +15,7 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Textarea } from "@/components/ui/textarea";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { LONG_TIMEOUT_MS, apiGet, apiPost, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { cn } from "@/lib/utils";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 
@@ -166,7 +167,8 @@ function describeChatError(e: unknown): ChatFailure {
       details,
     };
   }
-  if (e.status === 401 || e.status === 403) {
+  if (e.status === 401) return { text: adminRequiredMessage(), details };
+  if (e.status === 403) {
     return {
       text: "OpenVault did not allow this test from here. Open the console on the computer where OpenVault runs, then try again.",
       details,

@@ -14,10 +14,9 @@ import { attachLoopbackAdminForConsoleRoute, runAuthzPipeline } from "./server/a
  * React never attaches — Detect stuck on DEMO forever).
  *
  * The other paths are not documents: the console sign-in endpoints
- * (`/console/login`, `/console/logout`, `/console/session`), answered here so
- * only the middleware ever reads the admin file, and the provider-cards API
- * route, which only gets the loopback admin header attached under the console
- * rules.
+ * (`/console/login`, `/console/session`), answered here so only the middleware
+ * ever reads the admin file, and the provider-cards API route, which only gets
+ * the loopback admin header attached under the console rules.
  */
 export async function proxy(request: NextRequest) {
   const { pathname } = request.nextUrl;
@@ -39,7 +38,6 @@ export const config = {
     "/ov-api/:path*",
     "/api/provider-cards",
     "/console/login",
-    "/console/logout",
     "/console/session",
   ],
 };

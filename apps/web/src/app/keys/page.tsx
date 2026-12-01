@@ -34,6 +34,7 @@ import {
   type RoutePack,
 } from "@/lib/api/keys";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 import { guessByokProvider, honestByokLabel } from "@/keys/byok";
 import { BYOK } from "@/keys/copy";
 import { keyActionError } from "@/keys/errors";
@@ -143,7 +144,14 @@ export default function KeysPage() {
   const [byokBaseUrl, setByokBaseUrl] = useState("");
   const [byokMsg, setByokMsg] = useState<Msg>(null);
   // Which action answered 401, so the sign-in box can say to press it again.
-  const [signInFor, setSignInFor] = useState<"issue" | "byok" | null>(null);
+  const [signInFor, setSignInFor] = useState<"issue" | "byok" | "other" | null>(null);
+  const session = useConsoleSession();
+  // Every way to add a key here needs a signed-in browser, so say so up front.
+  const showSignIn =
+    signInFor !== null ||
+    session.status === "signed-out" ||
+    session.status === "other-local" ||
+    session.status === "remote";
 
   const [packs, setPacks] = useState<RoutePack[]>([]);
   const [focusProvider, setFocusProvider] = useState("");
@@ -316,18 +324,19 @@ export default function KeysPage() {
         description="Add the AI keys OpenVault uses: get a Cortex API key, save a key you already have, or connect free providers."
       />
 
-      <VaultSealBar onState={setVault} />
+      <VaultSealBar onState={setVault} pageShowsSignIn={showSignIn} />
 
-      {signInFor ? (
+      {showSignIn ? (
         <AdminRequiredNotice
-          title="Sign in this browser to save keys"
-          message="Saving a key and getting a Cortex API key need this browser signed in. You sign in once; what you typed stays in the form."
+          title="Sign in this browser to add keys"
+          message="Saving your own key, free keys and getting a Cortex API key need this browser signed in. You sign in once; anything you typed stays in the form."
           className="mb-5"
           onSignedIn={() => {
             const next: Msg = { tone: "info", text: "Signed in. Press the button again." };
             if (signInFor === "issue") setSubscribeMsg(next);
-            else setByokMsg(next);
+            else if (signInFor === "byok") setByokMsg(next);
             setSignInFor(null);
+            session.refresh();
           }}
         />
       ) : null}
@@ -529,6 +538,7 @@ export default function KeysPage() {
           focusProvider={focusProvider}
           sealed={sealed}
           checking={vault === "checking"}
+          onAdminNeeded={() => setSignInFor("other")}
         />
       )}
 

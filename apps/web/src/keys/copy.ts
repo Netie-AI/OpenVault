@@ -69,7 +69,7 @@ export const ADMIN_REQUIRED =
 
 /** Shown when OpenVault answers 401 and the page is already on this computer. */
 export const ADMIN_REQUIRED_HERE =
-  "This browser is not signed in yet. Sign in with the box at the top of this page, then try again.";
+  "This browser is not signed in yet. Sign in at the top of this page, then try again.";
 
 /** The vault status call itself was refused, so lock state is unknown. */
 export const VAULT_UNREACHABLE =

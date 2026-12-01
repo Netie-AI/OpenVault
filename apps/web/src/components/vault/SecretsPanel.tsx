@@ -54,8 +54,16 @@ const TONE_CLASS: Record<Tone, string> = {
  * One notice for "this browser is not signed in", shared with the vault page
  * so the wording and the fix are the same everywhere.
  */
-export function AdminTokenNotice({ title, body }: { title: string; body: string }) {
-  return <AdminRequiredNotice title={title} message={body} />;
+export function AdminTokenNotice({
+  title,
+  body,
+  onSignedIn,
+}: {
+  title: string;
+  body: string;
+  onSignedIn?: () => void;
+}) {
+  return <AdminRequiredNotice title={title} message={body} onSignedIn={onSignedIn} />;
 }
 
 function digitsOnly(value: string): string {
@@ -89,7 +97,7 @@ export function SecretsPanel({
   adminNoticeAbove = false,
 }: {
   sealed: boolean | null;
-  /** The page already shows the admin token notice; point to it, not a second card. */
+  /** The page already shows a sign-in box; point to it, not a second one. */
   adminNoticeAbove?: boolean;
 }) {
   // null means the seal state is not known yet: keep actions off, but do not
@@ -451,6 +459,7 @@ export function SecretsPanel({
         <AdminTokenNotice
           title="Sign in this browser to see passwords and cards"
           body="Passwords and cards stay hidden until this browser is signed in. You sign in once."
+          onSignedIn={() => setReloadTick((n) => n + 1)}
         />
       ) : loadError ? (
         <div

@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { WarningCallout } from "@/components/ui/WarningCallout";
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
 import { cn } from "@/lib/utils";
 
 type ProviderCard = {
@@ -222,7 +223,7 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
     try {
       const res = await fetch("/api/provider-cards", {
         method: "POST",
-        headers,
+        headers: { ...consoleSessionHeaders("/api/provider-cards"), ...headers },
         body: JSON.stringify({ provider: card.id, secret: pasted }),
         signal: ac.signal,
       });

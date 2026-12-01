@@ -16,6 +16,7 @@ import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { apiGet, apiPost, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { cn } from "@/lib/utils";
 
 type Bind = {
@@ -93,6 +94,7 @@ function isLocalOnly(err: unknown): boolean {
 }
 
 function errorText(err: unknown, fallback: string): string {
+  if (isApiError(err) && err.status === 401) return adminRequiredMessage();
   if (isLocalOnly(err)) return LOCAL_ONLY;
   if (isApiError(err) && (err.kind === "network" || err.kind === "timeout")) {
     return "Could not reach OpenVault. Check that it is running, then click Refresh.";

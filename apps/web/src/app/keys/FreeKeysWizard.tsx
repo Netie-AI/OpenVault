@@ -112,12 +112,15 @@ export function FreeKeysWizard({
   focusProvider = "",
   sealed = false,
   checking = false,
+  onAdminNeeded,
 }: {
   focusProvider?: string;
   /** The vault is locked: saves are off and a warning shows. */
   sealed?: boolean;
   /** The vault state is still loading: saves wait, no warning. */
   checking?: boolean;
+  /** A save answered 401: the page shows its sign-in box. */
+  onAdminNeeded?: () => void;
 }) {
   const writesOff = sealed || checking;
   const [rows, setRows] = useState<FreeKeyOnboardRow[]>([...FREE_KEYS_ONBOARD]);
@@ -229,6 +232,7 @@ export function FreeKeysWizard({
       setOpenId(row.id);
       patchDraft(row.id, { secret: "", ok: "Saved to the vault. Running a quick test…" });
     } catch (err) {
+      if (isApiError(err) && err.status === 401) onAdminNeeded?.();
       patchDraft(row.id, { msg: keyActionError(err, "Could not save that key. Try again.") });
     } finally {
       setBusy(null);
@@ -249,6 +253,7 @@ export function FreeKeysWizard({
       });
       void refreshKeys();
     } catch (err) {
+      if (isApiError(err) && err.status === 401) onAdminNeeded?.();
       setSeedMsg({ ok: false, text: keyActionError(err, "Could not add local models. Try again.") });
     } finally {
       setBusy(null);

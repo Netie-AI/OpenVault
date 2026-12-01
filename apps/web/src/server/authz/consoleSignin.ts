@@ -1,42 +1,42 @@
 /**
  * Middleware handlers for console sign-in (see consoleSession.ts).
  *
- *   GET  /console/login?code=…  sign-in link from Open-OpenVaultConsole.ps1
- *   POST /console/login {token} paste the admin token once
- *   POST /console/logout        sign this browser out
- *   GET  /console/session       { signed_in } for the UI; no secret
+ *   POST /console/login {code}   from the /signin page a sign-in link opens
+ *   POST /console/login {token}  paste the admin token once
+ *   GET  /console/session        { signed_in, ready } for the session header sent
  *
- * Every handler needs a loopback URL host and a loopback raw Host header (the
- * DNS-rebinding gate). The POSTs also need Origin to be this console's origin.
- * Nothing here logs or returns the admin token or the cookie value.
+ * Both need the middleware URL host to be loopback and the raw Host header to
+ * be 127.0.0.1 (the DNS-rebinding gate; sign-in lives on that one address).
+ * The POST also needs Origin to be this console's origin. A good sign-in
+ * returns the session value in a no-store JSON body; the console page keeps it
+ * in localStorage and sends it back in the X-OpenVault-Console header. Nothing
+ * here sets a cookie, redirects, logs, or returns the admin token.
  */
 
 import { NextResponse, type NextRequest } from "next/server";
 
 import {
-  CONSOLE_SESSION_COOKIE,
+  CONSOLE_SESSION_HEADER,
   CONSOLE_SESSION_PATH,
   CONSOLE_SIGNIN_PATH,
-  CONSOLE_SIGNOUT_PATH,
+  SESSION_TTL_S,
   mintSessionValue,
   pastedTokenMatches,
-  sessionCookieAttributes,
   verifyLoginCode,
   verifySessionValue,
 } from "./consoleSession";
 import {
   consoleOriginMatches,
-  hostHeaderIsLoopback,
+  hostHeaderIsSignInHost,
   readLocalAdminToken,
   sanitizeAdminToken,
 } from "./loopbackVaultAdmin";
 import { isLoopbackHost } from "./routeGuard";
 
-export const CONSOLE_AUTH_PATHS: readonly string[] = [
-  CONSOLE_SIGNIN_PATH,
-  CONSOLE_SIGNOUT_PATH,
-  CONSOLE_SESSION_PATH,
-];
+export const CONSOLE_AUTH_PATHS: readonly string[] = [CONSOLE_SIGNIN_PATH, CONSOLE_SESSION_PATH];
+
+/** A sign-in body is `{"token": "..."}` or `{"code": "..."}`; anything bigger is refused. */
+const MAX_BODY_BYTES = 4096;
 
 const NO_STORE = { "cache-control": "no-store" };
 
@@ -44,9 +44,9 @@ function json(body: Record<string, unknown>, status: number): NextResponse {
   return NextResponse.json(body, { status, headers: NO_STORE });
 }
 
-function isLoopbackRequest(request: NextRequest): boolean {
+function onSignInHost(request: NextRequest): boolean {
   return (
-    isLoopbackHost(request.nextUrl.hostname) && hostHeaderIsLoopback(request.headers.get("host"))
+    isLoopbackHost(request.nextUrl.hostname) && hostHeaderIsSignInHost(request.headers.get("host"))
   );
 }
 
@@ -58,77 +58,57 @@ function fromConsolePage(request: NextRequest): boolean {
   );
 }
 
-/** Only a same-console path: starts with one slash, no scheme, no backslash. */
-export function safeNextPath(raw: string | null): string {
-  if (!raw || !raw.startsWith("/") || raw.startsWith("//") || raw.includes("\\")) return "/";
-  if (raw.startsWith(CONSOLE_SIGNIN_PATH)) return "/";
-  return raw;
-}
+type SignInBody = { token: string } | { code: string } | null;
 
-/** Redirect within the console, built from the loopback Host the browser dialed. */
-function redirectTo(request: NextRequest, pathAndQuery: string): NextResponse {
-  const host = request.headers.get("host") ?? request.nextUrl.host;
-  const res = NextResponse.redirect(`${request.nextUrl.protocol}//${host}${pathAndQuery}`, 303);
-  res.headers.set("cache-control", "no-store");
-  res.headers.set("referrer-policy", "no-referrer");
-  return res;
-}
-
-function setSession(res: NextResponse, token: string): NextResponse {
-  res.cookies.set(CONSOLE_SESSION_COOKIE, mintSessionValue(token), sessionCookieAttributes());
-  return res;
-}
-
-async function pastedToken(request: NextRequest): Promise<string> {
+async function readSignInBody(request: NextRequest): Promise<SignInBody> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (!Number.isFinite(declared) || declared > MAX_BODY_BYTES) return null;
   try {
-    const body = (await request.json()) as { token?: unknown } | null;
-    return typeof body?.token === "string" ? sanitizeAdminToken(body.token) : "";
+    const text = await request.text();
+    if (!text || text.length > MAX_BODY_BYTES) return null;
+    const body = JSON.parse(text) as { token?: unknown; code?: unknown } | null;
+    if (typeof body?.code === "string") return { code: body.code };
+    if (typeof body?.token === "string") return { token: sanitizeAdminToken(body.token) };
+    return null;
   } catch {
-    return "";
+    return null;
   }
 }
 
 export async function handleConsoleAuth(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
   const method = request.method.toUpperCase();
-  if (!isLoopbackRequest(request)) {
-    return json({ error: "Console sign-in only works on this computer." }, 403);
+  if (!onSignInHost(request)) {
+    return json(
+      { error: "Sign-in only works at http://127.0.0.1 on the computer that runs OpenVault." },
+      403,
+    );
   }
 
   if (pathname === CONSOLE_SESSION_PATH) {
     if (method !== "GET") return json({ error: "Method not allowed" }, 405);
     const token = readLocalAdminToken();
-    const signedIn = verifySessionValue(request.cookies.get(CONSOLE_SESSION_COOKIE)?.value, token);
+    const signedIn = verifySessionValue(request.headers.get(CONSOLE_SESSION_HEADER), token);
     return json({ signed_in: signedIn, ready: Boolean(token) }, 200);
   }
 
-  if (pathname === CONSOLE_SIGNOUT_PATH) {
-    if (method !== "POST") return json({ error: "Method not allowed" }, 405);
-    if (!fromConsolePage(request)) return json({ error: "Not from the console page." }, 403);
-    const res = json({ signed_in: false }, 200);
-    res.cookies.set(CONSOLE_SESSION_COOKIE, "", sessionCookieAttributes(0));
-    return res;
-  }
-
   // CONSOLE_SIGNIN_PATH
+  if (method !== "POST") return json({ error: "Method not allowed" }, 405);
+  if (!fromConsolePage(request)) return json({ error: "Not from the console page." }, 403);
   const token = readLocalAdminToken();
-  if (method === "GET") {
-    const next = safeNextPath(request.nextUrl.searchParams.get("next"));
-    if (!token || !verifyLoginCode(request.nextUrl.searchParams.get("code"), token)) {
-      return redirectTo(request, "/settings?signin=expired");
-    }
-    return setSession(redirectTo(request, next), token);
+  if (!token) {
+    return json({ signed_in: false, error: "OpenVault has no admin token file yet." }, 503);
   }
-  if (method === "POST") {
-    if (!fromConsolePage(request)) return json({ error: "Not from the console page." }, 403);
-    if (!token) {
-      return json({ signed_in: false, error: "OpenVault has no admin token file yet." }, 503);
+  const body = await readSignInBody(request);
+  if (body && "code" in body) {
+    if (!verifyLoginCode(body.code, token)) {
+      return json({ signed_in: false, error: "That sign-in link expired or is not right." }, 401);
     }
-    const pasted = await pastedToken(request);
-    if (!pastedTokenMatches(pasted, token)) {
-      return json({ signed_in: false, error: "That admin token is not right." }, 401);
-    }
-    return setSession(json({ signed_in: true }, 200), token);
+  } else if (!body || !pastedTokenMatches(body.token, token)) {
+    return json({ signed_in: false, error: "That admin token is not right." }, 401);
   }
-  return json({ error: "Method not allowed" }, 405);
+  return json(
+    { signed_in: true, session: mintSessionValue(token), expires_in: SESSION_TTL_S },
+    200,
+  );
 }
