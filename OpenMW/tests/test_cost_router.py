@@ -247,7 +247,7 @@ def test_claude_example_policy_loads_with_cheaper_light_tiers(
             if hop.provider == "anthropic":
                 price = policy.price_for(hop.provider, hop.model)
                 assert price.usd_per_1m_in is not None, hop
-    assert policy.caller_caps["dms"].ask_usd == pytest.approx(0.1)
+    assert policy.caller_caps["dms"].ask_usd == pytest.approx(0.15)
     assert not SpendCap(ask_usd=1.0).has_usd_cap
 
 

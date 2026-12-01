@@ -1,5 +1,5 @@
 {
-  "_doc": "DMS Claude serving example. Not loaded unless OPENVAULT_ROUTE_POLICY points at this file. See docs/reference/freeroute-role-budget.md. Prices are Claude API base rates (USD per million tokens): Haiku 5.5 input 0.10, output 0.50 (prompts up to 100K tokens); Sonnet 5.5 input 2, output 10; Opus 5.5 input 4, output 20. Source: https://platform.claude.com/docs/en/about-claude/pricing . Spend knobs: caps.callers.dms.daily_usd (one daily ceiling for every Claude model) and caps.callers.dms.ask_usd (most one question may spend; needs OV_ASK_BUDGET=1 and an X-OV-Ask-Id from the caller). COST-ROUTER-01: callers ask for sql_light / reason_light first and send X-OV-Escalate: retry_heavier once when their checker fails; the light lists start on Haiku and Sonnet, the heavy lists on Sonnet and Opus.",
+  "_doc": "DMS Claude serving example. Not loaded unless OPENVAULT_ROUTE_POLICY points at this file. See docs/reference/freeroute-role-budget.md. Prices are Claude API base rates (USD per million tokens): Haiku 5.5 input 0.10, output 0.50 (prompts up to 100K tokens); Sonnet 5.5 input 2, output 10; Opus 5.5 input 4, output 20. Source: https://platform.claude.com/docs/en/about-claude/pricing . Spend knobs: caps.callers.dms.daily_usd (one daily ceiling for every Claude model) and caps.callers.dms.ask_usd (most one question may spend; needs OV_ASK_BUDGET=1 and an X-OV-Ask-Id from the caller; 0.15 leaves room for one Opus escalation at 4096 output tokens, whose worst-case hold is about 0.08 plus the prompt, after a Sonnet light leg). COST-ROUTER-01: callers ask for sql_light / reason_light first and send X-OV-Escalate: retry_heavier once when their checker fails; the light lists start on Haiku and Sonnet, the heavy lists on Sonnet and Opus.",
   "roles": {
     "sql": [
       {"provider": "anthropic", "model": "claude-sonnet-5-5"},
@@ -69,7 +69,7 @@
   },
   "caps": {
     "callers": {
-      "dms": {"daily_usd": 20, "ask_usd": 0.1}
+      "dms": {"daily_usd": 20, "ask_usd": 0.15}
     }
   }
 }

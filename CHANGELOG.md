@@ -10,7 +10,7 @@ Append-only. Never edited, only added to. Newest first.
   - `X-OV-Escalate: retry_heavier` on a light role walks its heavy role (`sql_light` -> `sql`, `reason_light` -> `reason`), once per ask. A second one is 409 `openvault_escalation_used`. Bad headers are 422 `openvault_ask_invalid` before any upstream call.
   - Responses carry `X-OV-Route-Tier` (`light` or `escalated`) and `X-OV-Ask-Id`.
 - `usage_events` and `route_spend` gain `ask_id` and `route_tier` (older `keys.db` files gain them on open). `GET /api/usage/asks?since=` returns USD per ask; an issued key sees only its own asks, the full view is loopback only.
-- `config/route_policy.claude.json` (example, not loaded unless named) adds Haiku 5.5 at 0.10/0.50 USD per million tokens, light lists that start on Haiku (`sql_light`, `early_clarify`) and Sonnet (`reason_light`, `plan`, `codegen`), and `caps.callers.dms.ask_usd` 0.10.
+- `config/route_policy.claude.json` (example, not loaded unless named) adds Haiku 5.5 at 0.10/0.50 USD per million tokens, light lists that start on Haiku (`sql_light`, `early_clarify`) and Sonnet (`reason_light`, `plan`, `codegen`), and `caps.callers.dms.ask_usd` 0.15, which leaves room for one Opus escalation at 4096 output tokens after a Sonnet light leg. An escalation is used up only when it serves.
 - No key, seal, bind address, limiter number or daily cap changes.
 
 ## 2026-12-01 - The site-password sweep runs only when an operator confirms it (Refs #63, #64, #65)

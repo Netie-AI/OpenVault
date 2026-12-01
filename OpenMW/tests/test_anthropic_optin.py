@@ -206,7 +206,7 @@ def test_claude_example_is_not_the_default_and_has_one_daily_knob() -> None:
     assert _CLAUDE_EXAMPLE.resolve() != DEFAULT_POLICY_PATH.resolve()
     raw = json.loads(_CLAUDE_EXAMPLE.read_text(encoding="utf-8"))
     # One daily USD knob, plus the COST-ROUTER-01 per-ask ceiling (OV_ASK_BUDGET).
-    assert raw["caps"] == {"callers": {"dms": {"daily_usd": 20, "ask_usd": 0.1}}}
+    assert raw["caps"] == {"callers": {"dms": {"daily_usd": 20, "ask_usd": 0.15}}}
     assert raw["models"]["anthropic/claude-sonnet-5-5"] == {
         "free": False,
         "usd_per_1m_in": 2,
