@@ -8,6 +8,14 @@ Append-only. Never edited, only added to. Newest first.
 - Nothing sweeps as a side effect any more: not a Vault page view, not unseal, not `openvault secret get` or `secret list`. The Vault page shows a banner with a Move to Secrets button (with a confirm); the CLI gains `openvault secret migrate [--yes]`.
 - The password label rule is anchored like `is_password_env_key`: `SITE_*` or `*_PASSWORD` / `*_PASSWD`, with spaces, dashes and dots read as `_`. A label that only contains the word (`passwordless-gateway hop`) stays an LLM hop.
 - The audit row carries the conflict count and the moved, already, conflict, skipped and failed refs. The CLI refuses a non-loopback `--base-url` before it reads the admin token.
+## 2026-11-30 - Claude opt-in tier: escalate role, output floor, no free Anthropic (F110, Refs #173)
+
+- `role: "escalate"` is accepted and listed in the 422 `allowed` list and the OpenAPI enum. The shipped policy lists no hops for it, so it serves nothing and returns 502 naming "opt-in tier is off". No shipped role list, price or cap names Anthropic.
+- An operator `OPENVAULT_ROUTE_POLICY` file can name an `anthropic` hop in `escalate` (`claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`) or in any other role, as `config/route_policy.claude.json` does. It serves only with a price, a USD cap, and a healthy pooled vault key for provider `anthropic`. A listed anthropic hop with no such key is named in `details`. A pool walk, a strict pin and `local_only` never reach it. A policy that marks an Anthropic model free does not load.
+- A non-streaming request with tools or `n > 1` that reaches an anthropic hop is a typed 400 `openvault_anthropic_unsupported` before any hold or upstream call. `stream: true` keeps the 2026-11-26 rule: the anthropic hop is skipped and a later hop may stream.
+- An Anthropic hop gets an output floor of 4096 tokens, also when the caller named none, so adaptive thinking cannot truncate the reply at the 1024 capped-hop default. The hold reserves that floor. `max_tokens_per_request` below it skips the hop with a named reason. Adding an anthropic key does not send a Bearer probe to `/chat/completions`. Contract: `docs/reference/freeroute-role-budget.md`.
+- Deploy order: a policy that marks an `anthropic` model free no longer loads, and while the policy is invalid every `/v1/chat/completions` request is 503 `openvault_route_policy_invalid`, not only Claude ones. Price the anthropic entries and set a caller cap (copy `config/route_policy.claude.json`) before a running vault picks up this code.
+
 
 ## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
 

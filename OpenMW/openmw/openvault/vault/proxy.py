@@ -77,6 +77,8 @@ def _sealed_refusal() -> tuple[int, dict[str, Any]]:
     }
 
 
+ANTHROPIC = "anthropic"
+ANTHROPIC_UNSUPPORTED = "openvault_anthropic_unsupported"
 _ANTHROPIC_STREAM_UNSUPPORTED = "stream is not supported by the Anthropic adapter yet"
 
 
@@ -95,9 +97,12 @@ def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) 
 
     ``anthropic_enabled`` is set only for an explicit policy hop. The adapter
     then serves ``/v1/chat/completions``. Every other anthropic candidate keeps
-    the historical skip so a vault key alone does not change the walk.
+    the historical skip so a vault key alone does not change the walk. The
+    shipped policy names no anthropic hop, and a pool walk (no ``role``), a
+    strict pin or a local-only request never carries a role step, so none of
+    them can reach it (BANK-03).
     """
-    if provider == "anthropic":
+    if provider == ANTHROPIC:
         if anthropic_enabled:
             return None
         return f"{label}: anthropic chat not via /v1 proxy yet"
@@ -126,7 +131,11 @@ async def _anthropic_hop_response(
     hop_body: dict[str, Any],
     model: str,
 ) -> _HopResponse:
-    """One Messages call. The key is revealed only inside the adapter header."""
+    """One Messages call. The key is revealed only inside the adapter header.
+
+    The URL is the adapter's fixed ``api.anthropic.com``: the key is never sent
+    to a base_url stored on a record.
+    """
 
     def _key(bound: str = secret) -> str:
         return bound
@@ -948,6 +957,27 @@ def _models_to_send(
 _PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None]
 
 
+def _role_walk_notes(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[str]:
+    """Name why a role's listed hops cannot run at all, so the 502 says so.
+
+    An empty list is the shipped state of the opt-in ``escalate`` role. An
+    Anthropic hop with no healthy pooled key would otherwise vanish from the walk
+    without a trace, because the plan only visits hops that have a key.
+    """
+    if spend is None or spend.route_role is None:
+        return []
+    role = spend.route_role
+    hops = spend.policy.hops_for(role)
+    if not hops:
+        return [f"role {role}: the route policy lists no hops for it (opt-in tier is off)"]
+    keyed = {cand.provider for cand in candidates}
+    return [
+        f"{hop.provider}/{hop.model}: no healthy vault key for provider {hop.provider}"
+        for hop in hops
+        if hop.provider == ANTHROPIC and hop.provider not in keyed
+    ]
+
+
 def _walk_plan(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[_PlanStep]:
     """Role order when the caller sent ``role``; otherwise today's pool order.
 
@@ -1245,6 +1275,7 @@ async def chat_completions(
     context_blocked = 0
     considered = 0
     local_fail_reason = REASON_UNREACHABLE
+    errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
@@ -1299,6 +1330,14 @@ async def chat_completions(
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
+            if cand.provider == ANTHROPIC:
+                # Tools and n > 1 do not map. Say so with a typed 400 before any
+                # hold, key use or upstream call. Images were skipped above (no
+                # vision model) and stream takes prepare_chat_stream, which skips.
+                refused = anthropic_messages.refusal_for(work)
+                if refused is not None:
+                    trace.error_type = ANTHROPIC_UNSUPPORTED
+                    return refused
 
             limited = 0
             already_parked = 0
@@ -1351,7 +1390,7 @@ async def chat_completions(
                 _remember_key_use(cand)
                 started = time.perf_counter()
                 try:
-                    if cand.provider == "anthropic":
+                    if cand.provider == ANTHROPIC:
                         resp = await _anthropic_hop_response(client, secret, hop_body, model)
                     else:
                         resp = await client.post(url, headers=headers, json=hop_body)
@@ -1555,6 +1594,7 @@ async def prepare_chat_stream(
     async def _close_client() -> None:
         await client.aclose()
 
+    errors.extend(_role_walk_notes(candidates, spend))
     try:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
@@ -1615,10 +1655,10 @@ async def prepare_chat_stream(
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
-
-            if cand.provider == "anthropic":
+            if cand.provider == ANTHROPIC:
                 # The Messages adapter has no SSE translation. Say so and keep
-                # walking. A walk that can only offer this hop returns 400.
+                # walking, before any hold or key use. A walk that can only offer
+                # this hop returns 400.
                 errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
                 anthropic_stream_skips += 1
                 continue
