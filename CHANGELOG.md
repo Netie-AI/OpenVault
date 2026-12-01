@@ -2,6 +2,15 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
+
+- Auth change, founder GO 2026-11-28 17:01 SGT; 1-hour objection window, earliest merge 18:01 SGT. Full tier.
+- Every `GET` and `HEAD` under `/api/` and `/keys/` now needs `X-OpenVault-Admin` or an issued `ov_` key, loopback included. Before, a loopback peer read `/api/usage`, `/api/accounts`, `/api/cloud/devices` and 60 more with no credential. An `ov_` holder keeps its scoped view of `/api/usage`.
+- The only unauthenticated GETs are the exact paths in `PUBLIC_READ_ALLOWLIST` (`http_guard.py`): `/api/healthz`, both JWKS paths, and the five FreeRoute catalog and budget reads DMS and Cortex call with no credential today. A new GET route is closed until it is added there on purpose. `tests/test_http_guard_read_gate.py` walks every GET route and fails on a leak; CI runs it as its own step.
+- `GET /api/system/bind` and `/api/system/catalog` no longer return `internal_writers_url` or `jwks_url` (a public address). They return `internal_writers_configured`.
+- Console: every other `/ov-api` GET the console page makes (usage, providers, system, ship status and the ship log stream) is a console read under the 2026-12-01 sign-in rule: Host 127.0.0.1, `Sec-Fetch-Site: same-origin` and a valid `X-OpenVault-Console` session. An anonymous loopback GET gets no admin header. The public paths, `/api/apikeys`, `/api/accounts/*`, `/api/cloud/*` and `/keys/*` never get it. The bootstrap list (vault status and the three unseal POSTs) is unchanged.
+- Not deployed. The live :5000 process is unchanged until a founder-approved redeploy. Callers that read `/api/usage` with no credential (DMS `scripts/verify/grade52.py`, `scripts/bench_matrix.py`) must send `X-OpenVault-Admin` or an `ov_` key before that redeploy. DMS `apps/api/dms_api/gov_ov.py` reads `/api/usage` and `/api/keys/quota` with no credential; it must send a credential before `DMS_GOV_CONSOLE=1` (default off). An `ov_` key opens only that key's own `/api/usage` rows; `/api/keys/quota` is an admin route and already needs `X-OpenVault-Admin` on main.
+
 ## 2026-12-01 - Per-ask budget, light-first role tiers, plan and codegen roles (Refs #195, COST-ROUTER-01)
 
 - New roles: `plan`, `codegen`, `early_clarify`, and the light tiers `sql_light` and `reason_light`. The shipped policy gives each a free list. Every other role name is still a named 422. Models stay in the policy file only.
@@ -27,7 +36,6 @@ Append-only. Never edited, only added to. Newest first.
 - A non-streaming request with tools or `n > 1` that reaches an anthropic hop is a typed 400 `openvault_anthropic_unsupported` before any hold or upstream call. `stream: true` keeps the 2026-11-26 rule: the anthropic hop is skipped and a later hop may stream.
 - An Anthropic hop gets an output floor of 4096 tokens, also when the caller named none, so adaptive thinking cannot truncate the reply at the 1024 capped-hop default. The hold reserves that floor. `max_tokens_per_request` below it skips the hop with a named reason. Adding an anthropic key does not send a Bearer probe to `/chat/completions`. Contract: `docs/reference/freeroute-role-budget.md`.
 - Deploy order: a policy that marks an `anthropic` model free no longer loads, and while the policy is invalid every `/v1/chat/completions` request is 503 `openvault_route_policy_invalid`, not only Claude ones. Price the anthropic entries and set a caller cap (copy `config/route_policy.claude.json`) before a running vault picks up this code.
-
 
 ## 2026-11-28 - Tenant seats, manager scope, allowance (Refs OV-SEAT-PLANE-01)
 

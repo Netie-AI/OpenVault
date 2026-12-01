@@ -3,6 +3,7 @@
 import { useCallback, useMemo, useRef } from "react";
 import type { RefObject } from "react";
 import type { Terminal } from "@xterm/xterm";
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
 import { flushFrames, parseFrames, type RawSSEFrame } from "./frames";
 import type { SSEMessage, SSEMessageProcessor } from "./types";
 
@@ -213,6 +214,8 @@ export const useSSEStream = <T extends SSEMessage = SSEMessage>(
           headers: {
             "Content-Type": "application/json",
             Accept: "text/event-stream",
+            // A backend stream GET needs the console session (READY-02).
+            ...consoleSessionHeaders(url),
             ...connectOptions.headers,
           },
           body: connectOptions.body ? JSON.stringify(connectOptions.body) : undefined,

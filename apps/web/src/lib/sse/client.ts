@@ -9,8 +9,11 @@
  *
  * In the browser every stream goes through the same-origin `/ov-api` rewrite
  * (next.config.mjs), so there is no CORS and no `credentials: "include"`.
+ * The stream is a backend GET, which needs the console session (READY-02), so
+ * a same-origin stream URL carries the X-OpenVault-Console header.
  */
 
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
 import { OPENVAULT_API } from "@/lib/config";
 import { classifyFrame, flushFrames, parseFrames, type RawSSEFrame } from "./frames";
 
@@ -69,6 +72,7 @@ export const connectToSSE = async (url: string, options: SSEClientOptions) => {
     method: "GET",
     headers: {
       Accept: "text/event-stream",
+      ...consoleSessionHeaders(url),
       ...options.headers,
     },
   });

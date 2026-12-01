@@ -40,10 +40,16 @@
  *     part such a client cannot produce. It lives in the console origin's
  *     localStorage, which no other port can read.
  *
- * `/api/apikeys`, `/api/accounts/*` and the `/keys/*` signing routes are not
- * console routes and never attach. The file is not read for any other method
- * or path, and never when the Host header is missing, empty, repeated, or not
- * loopback. A trusted X-Forwarded-For does not count.
+ * READY-02 (#196): FastAPI needs a credential on every GET under /api/ outside
+ * its public allowlist, loopback included. Every other /ov-api GET the console
+ * page makes (usage, providers, system, ship status) is therefore a console
+ * read under the same three conditions above. An anonymous loopback GET gets
+ * no admin header; the public paths never do.
+ *
+ * `/api/apikeys`, `/api/accounts/*`, `/api/cloud/*` and the `/keys/*` signing
+ * routes are not console routes and never attach. The file is not read for any
+ * other method or path, and never when the Host header is missing, empty,
+ * repeated, or not loopback. A trusted X-Forwarded-For does not count.
  */
 
 import { readFileSync } from "node:fs";
@@ -72,6 +78,27 @@ const CONSOLE_ROOTS: readonly string[] = [
 
 /** Console admin paths matched exactly. */
 const CONSOLE_EXACT: readonly string[] = ["/api/ship/github/pat"];
+
+/**
+ * Backend GETs that answer with no credential (READY-02). Mirrors
+ * PUBLIC_READ_ALLOWLIST in OpenMW/openmw/openvault/vault/http_guard.py, exact
+ * paths only. The admin file is never attached to them.
+ */
+const PUBLIC_READ_PATHS: ReadonlySet<string> = new Set([
+  "/api/healthz",
+  "/api/freeroute/status",
+  "/api/freeroute/onboard",
+  "/api/freeroute/ratelimit",
+  "/api/openfree/ratelimit",
+  "/api/tool/register",
+]);
+
+/**
+ * Backend roots the console page never reads and never attaches for, signed in
+ * or not: issued `ov_` keys, accounts and cloud devices. The CLI and scripts
+ * send the admin token themselves.
+ */
+const NEVER_ATTACH_ROOTS: readonly string[] = ["/api/apikeys", "/api/accounts", "/api/cloud"];
 
 /**
  * The console's own Next route that adds a key from a provider card. It is
@@ -201,7 +228,24 @@ export function isConsoleAdminPath(pathname: string): boolean {
 
 /** A console admin read: GET on a console admin path. */
 export function isLoopbackConsoleRead(method: string, pathname: string): boolean {
-  return CONSOLE_READ_METHODS.has(method.toUpperCase()) && isConsoleAdminPath(pathname);
+  if (!CONSOLE_READ_METHODS.has(method.toUpperCase())) return false;
+  return isConsoleAdminPath(pathname) || isGatedBackendRead(pathname);
+}
+
+/**
+ * READY-02: a GET on the /ov-api rewrite to a backend /api/ path that is not
+ * public. Such a read is a console read: it attaches only under the console
+ * read rule (Host 127.0.0.1, Sec-Fetch-Site same-origin, a valid session).
+ * Only the /ov-api prefix counts (a bare /api/* path here is a Next route);
+ * public paths and {@link NEVER_ATTACH_ROOTS} are never gated reads.
+ */
+export function isGatedBackendRead(pathname: string): boolean {
+  const raw = (pathname.split("?")[0] ?? pathname).trim();
+  if (raw !== "/ov-api" && !raw.startsWith("/ov-api/")) return false;
+  const bare = vaultBackendPath(pathname);
+  if (!bare.startsWith("/api/")) return false;
+  if (PUBLIC_READ_PATHS.has(bare)) return false;
+  return !NEVER_ATTACH_ROOTS.some((root) => bare === root || bare.startsWith(`${root}/`));
 }
 
 /**

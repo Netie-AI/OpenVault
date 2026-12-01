@@ -1077,7 +1077,7 @@ test("the session header never reaches the backend", async () => {
       ["POST", "/ov-api/api/keys"],
       ["GET", "/ov-api/api/keys/abc/secret"],
       ["GET", "/ov-api/api/vault/status"],
-      // Not a console admin path: nothing attaches, the header is still dropped.
+      // A READY-02 console read: it attaches, and the header is still dropped.
       ["GET", "/ov-api/api/providers"],
     ];
     for (const [method, route] of routes) {
@@ -1247,6 +1247,115 @@ test("CORS is echoed only for the console origin, never for another local port",
     });
     assert.equal(preflight.headers.get("access-control-allow-origin"), null);
     const own = await call(url, "GET", { origin: BOUND_URL, "sec-fetch-site": "same-origin" });
+    assert.equal(own.headers.get("access-control-allow-origin"), BOUND_URL);
+  });
+});
+
+/**
+ * READY-02 (#196): FastAPI needs a credential on every GET under /api/ outside
+ * its public allowlist, loopback included. The console's other reads go
+ * through the session path, never the file token on an anonymous loopback GET.
+ */
+const READY02_GATED_READS: readonly string[] = [
+  "/ov-api/api/usage",
+  "/ov-api/api/usage/asks",
+  "/ov-api/api/system/bind",
+  "/ov-api/api/providers/cards?x=1",
+  "/ov-api/api/ship/engine/abc/stream",
+  "/ov-api/api/local/grants",
+  "/ov-api/api/secrets/totp",
+];
+
+const READY02_PUBLIC_READS: readonly string[] = [
+  "/ov-api/api/healthz",
+  "/ov-api/api/freeroute/status",
+  "/ov-api/api/freeroute/onboard",
+  "/ov-api/api/freeroute/ratelimit",
+  "/ov-api/api/openfree/ratelimit",
+  "/ov-api/api/tool/register",
+];
+
+const READY02_NEVER_ATTACH: readonly string[] = [
+  "/ov-api/api/apikeys",
+  "/ov-api/api/apikeys/abc",
+  "/ov-api/api/accounts",
+  "/ov-api/api/accounts/acct/keys",
+  "/ov-api/api/cloud/devices",
+  "/ov-api/keys/jwks",
+  "/ov-api/keys/services",
+];
+
+test("READY-02: closed backend GETs are console reads, on the /ov-api prefix only", () => {
+  for (const route of READY02_GATED_READS) {
+    assert.equal(isLoopbackConsoleRead("GET", route), true, route);
+    assert.equal(isLoopbackVaultBootstrap("GET", route), false, route);
+    for (const method of ["POST", "HEAD", "OPTIONS"]) {
+      assert.equal(isLoopbackConsoleRead(method, route), false, `${method} ${route}`);
+    }
+  }
+  for (const route of [...READY02_PUBLIC_READS, ...READY02_NEVER_ATTACH]) {
+    assert.equal(isLoopbackConsoleRead("GET", route), false, route);
+  }
+  // A bare /api/* path is a Next route, not the rewrite; traversal is refused.
+  assert.equal(isLoopbackConsoleRead("GET", "/api/usage"), false);
+  assert.equal(isLoopbackConsoleRead("GET", "/ov-api/api/../api/usage"), false);
+  assert.equal(isLoopbackConsoleRead("GET", "/ov-api/api/usage/..%2f..%2fapikeys"), false);
+  assert.equal(isLoopbackConsoleRead("GET", "/ov-api/api/apikeysx"), true);
+});
+
+for (const route of READY02_GATED_READS) {
+  test(`READY-02: GET ${route} gets the admin header only with a console session`, async () => {
+    await withTokenFile("token", async () => {
+      const url = `${BOUND_URL}${route}`;
+      // Anonymous loopback GET: curl, the CLI, another local process.
+      const bare = await call(url, "GET");
+      assert.equal(upstreamAdmin(bare), null);
+      assertTokenNowhere(bare, TOKEN);
+      // The console page's own browser headers, but not signed in.
+      const page = await call(url, "GET", pageHeaders("GET"));
+      assert.equal(upstreamAdmin(page), null);
+      assertTokenNowhere(page, TOKEN);
+      // Another local port with a stolen session value: no same-origin proof.
+      const other = await call(
+        url,
+        "GET",
+        signedIn({ "sec-fetch-site": "same-site", origin: "http://127.0.0.1:8080" }),
+      );
+      assert.equal(upstreamAdmin(other), null);
+      // localhost is loopback but not the sign-in host.
+      const localhost = await call(
+        url,
+        "GET",
+        signedIn({ host: "localhost:3010", ...pageHeaders("GET") }),
+      );
+      assert.equal(upstreamAdmin(localhost), null);
+      // The signed-in console page gets it, and no other origin can read it.
+      const signed = await call(url, "GET", signedIn(pageHeaders("GET")));
+      assert.equal(upstreamAdmin(signed), TOKEN);
+      assertTokenOnlyOnRewrite(signed, TOKEN);
+      assert.equal(signed.headers.get("access-control-allow-origin"), null);
+      await assertTokenNotInBody(signed, TOKEN);
+      // The session value never reaches the backend.
+      assert.equal(signed.headers.get(`x-middleware-request-${SESSION_HEADER}`), null);
+    });
+  });
+}
+
+test("READY-02: public reads and never-attach roots get no admin header, signed in or not", async () => {
+  await withTokenFile("token", async () => {
+    for (const route of [...READY02_PUBLIC_READS, ...READY02_NEVER_ATTACH]) {
+      const url = `${BOUND_URL}${route}`;
+      for (const headers of [{}, pageHeaders("GET"), signedIn(pageHeaders("GET"))]) {
+        const res = await call(url, "GET", headers);
+        assert.equal(upstreamAdmin(res), null, `${route} ${JSON.stringify(Object.keys(headers))}`);
+        assertTokenNowhere(res, TOKEN);
+      }
+    }
+    // A public read from the console page keeps its CORS answer.
+    const own = await call(`${BOUND_URL}/ov-api/api/healthz`, "GET", {
+      origin: BOUND_URL,
+      ...signedIn(pageHeaders("GET")),
+    });
     assert.equal(own.headers.get("access-control-allow-origin"), BOUND_URL);
   });
 });
