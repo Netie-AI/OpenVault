@@ -2,6 +2,17 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-01 - Per-ask budget, light-first role tiers, plan and codegen roles (Refs #195, COST-ROUTER-01)
+
+- New roles: `plan`, `codegen`, `early_clarify`, and the light tiers `sql_light` and `reason_light`. The shipped policy gives each a free list. Every other role name is still a named 422. Models stay in the policy file only.
+- Behind `OV_ASK_BUDGET=1` (exactly the digit; default off, and any other value leaves routing unchanged):
+  - `X-OV-Ask-Id` ties several requests to one question. `X-OV-Ask-Budget-Usd`, `caps.ask_usd` and `caps.callers.<id>.ask_usd` bound what the question may spend; the smallest wins, so a caller can lower its budget but never raise it. A paid hop whose worst-case cost would cross the budget is refused as 402 `openvault_ask_budget_exceeded` (`cap: ask.ask_usd`), and the walk goes on to a free hop if one is listed. An ask budget is never the USD cap a paid hop needs: `paid_default` still refuses without a daily or monthly cap.
+  - `X-OV-Escalate: retry_heavier` on a light role walks its heavy role (`sql_light` -> `sql`, `reason_light` -> `reason`), once per ask. A second one is 409 `openvault_escalation_used`. Bad headers are 422 `openvault_ask_invalid` before any upstream call.
+  - Responses carry `X-OV-Route-Tier` (`light` or `escalated`) and `X-OV-Ask-Id`.
+- `usage_events` and `route_spend` gain `ask_id` and `route_tier` (older `keys.db` files gain them on open). `GET /api/usage/asks?since=` returns USD per ask; an issued key sees only its own asks, the full view is loopback only.
+- `config/route_policy.claude.json` (example, not loaded unless named) adds Haiku 5.5 at 0.10/0.50 USD per million tokens, light lists that start on Haiku (`sql_light`, `early_clarify`) and Sonnet (`reason_light`, `plan`, `codegen`), and `caps.callers.dms.ask_usd` 0.10.
+- No key, seal, bind address, limiter number or daily cap changes.
+
 ## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
 
 - A paid hop with no `daily_usd` or `monthly_usd` on the vault key or the caller is 402 `paid_default` (`reason: budget_exceeded`), including when the request omits `role`. Before, that request took the pool walk and the hop served with no ceiling. Cap numbers are unchanged. A key that has a cap still serves while it is under that cap.

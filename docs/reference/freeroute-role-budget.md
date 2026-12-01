@@ -203,6 +203,24 @@ mapped to 503) walks to the next hop in that role.
 If anthropic was the only hop, the response is 400
 `openvault_anthropic_unsupported`.
 
+## Per-ask budget and light-first tiers (COST-ROUTER-01, Refs #195)
+
+Off unless the gateway runs with `OV_ASK_BUDGET=1`. With the flag off these headers are ignored.
+
+| Header | Meaning |
+|---|---|
+| `X-OV-Ask-Id` | One analyst question, 1-64 of `A-Z a-z 0-9 _ . : -`. Every request that names it shares one budget and one ledger key. Scoped by caller, so two callers cannot collide. |
+| `X-OV-Ask-Budget-Usd` | Optional. Above 0, at most 100. Needs `X-OV-Ask-Id`. |
+| `X-OV-Escalate: retry_heavier` | Only on `sql_light` or `reason_light`, with an ask id. Walks the heavy role's list instead, once per ask. |
+
+The budget that applies is the smallest of the header, `caps.callers.<caller>.ask_usd` and `caps.ask_usd`. The check uses the same worst-case hold as the daily caps (prompt estimate plus the output bound), so an ask never spends past its budget, and concurrent requests of one ask count each other's holds. A hop that would cross it is skipped like any other budget refusal: a later free hop may serve (stamped `served_downgraded`), otherwise the answer is 402 with `type: openvault_ask_budget_exceeded`, `cap: ask.ask_usd` and `cap_detail.id` set to the ask id. Free hops are never refused by an ask budget.
+
+An ask budget does not count as the USD cap a paid hop needs. Ask ids are minted by the caller, so a per-ask number alone would let a caller spend without limit across ids.
+
+Light tiers: `sql_light -> sql`, `reason_light -> reason`. The caller asks for the light role first. When its own checker rejects the answer, it repeats the request once with `X-OV-Escalate: retry_heavier`. A second escalation in the same ask is 409 `openvault_escalation_used`. The policy file names every model; the caller never does.
+
+Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`.
+
 ## Cap rules
 
 - A model is paid unless the policy marks it `"free": true`.

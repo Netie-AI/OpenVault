@@ -175,6 +175,8 @@ from openmw.openvault.vault.route_policy import (
     ROUTE_ROLES,
     RoutePolicyError,
     SpendGuard,
+    ask_budget_enabled,
+    bind_ask,
     empty_stamps,
     load_route_policy,
     parse_route_role,
@@ -3517,6 +3519,23 @@ def create_app(
         _audit_custody("api_key_revoked", request, key_id=key_id, reason=reason)
         return {"ok": True, "key_id": key_id, "lifecycle": "revoked"}
 
+    @app.get("/api/usage/asks")
+    def usage_asks(
+        request: Request, since: float | None = None, limit: int = 500
+    ) -> dict[str, Any]:
+        """USD per ask (COST-ROUTER-01). A key holder sees only its own asks."""
+        caller = None
+        with suppress(AuthRefusedError):
+            caller = resolve_caller(request, api_keys=state_api_keys)
+        scoped: str | None
+        if caller is not None and caller.api_key_id:
+            scoped = caller.api_key_id
+        else:
+            _require_loopback(request, "read the ask ledger")
+            scoped = None
+        start = since if since is not None else time.time() - 86_400.0
+        return {"ok": True, **state_usage.ask_summary(since=start, service_id=scoped, limit=limit)}
+
     @app.get("/api/usage")
     def usage_events(
         request: Request,
@@ -3662,6 +3681,8 @@ def create_app(
                         served_downgraded=trace.served_downgraded,
                         downgraded_from=trace.downgraded_from,
                         downgraded_to=trace.downgraded_to,
+                        ask_id=spend.ask.ask_id if spend.ask is not None else "",
+                        route_tier=spend.route_tier,
                     )
                 )
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
@@ -3712,6 +3733,18 @@ def create_app(
             _record_usage(status=422, total_tokens=0, estimated=False, stream=bool(body.stream))
             flag = "strict" if strict_requested else "local_only"
             return JSONResponse(status_code=422, content=role_conflict_body(flag))
+        if ask_budget_enabled():
+            # COST-ROUTER-01: per-ask budget and one retry_heavier per ask.
+            ask_refusal = bind_ask(request.headers, spend, state_usage)
+            if ask_refusal is not None:
+                ask_status, ask_body = ask_refusal
+                trace.error_type = str(ask_body["error"]["type"])
+                _record_usage(
+                    status=ask_status, total_tokens=0, estimated=False, stream=bool(body.stream)
+                )
+                return JSONResponse(status_code=ask_status, content=ask_body)
+            trace.route_tier = spend.route_tier
+            trace.ask_id = spend.ask.ask_id if spend.ask is not None else ""
 
         payload = body.model_dump(exclude_none=True)
         payload.pop("role", None)
@@ -3956,6 +3989,10 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
     }
     if trace.retry_after_s is not None:
         headers["Retry-After"] = str(trace.retry_after_s)
+    if trace.route_tier:
+        headers["X-OV-Route-Tier"] = trace.route_tier
+    if trace.ask_id:
+        headers["X-OV-Ask-Id"] = trace.ask_id
     return headers
 
 

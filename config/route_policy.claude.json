@@ -1,5 +1,5 @@
 {
-  "_doc": "DMS Claude serving example. Not loaded unless OPENVAULT_ROUTE_POLICY points at this file. See docs/reference/freeroute-role-budget.md. Prices are Claude API base rates (USD per million tokens): Sonnet 5.5 input 2, output 10; Opus 5.5 input 4, output 20. Source: https://platform.claude.com/docs/en/about-claude/pricing . The only spend knob is caps.callers.dms.daily_usd. Both models draw from that one daily ceiling.",
+  "_doc": "DMS Claude serving example. Not loaded unless OPENVAULT_ROUTE_POLICY points at this file. See docs/reference/freeroute-role-budget.md. Prices are Claude API base rates (USD per million tokens): Haiku 5.5 input 0.10, output 0.50 (prompts up to 100K tokens); Sonnet 5.5 input 2, output 10; Opus 5.5 input 4, output 20. Source: https://platform.claude.com/docs/en/about-claude/pricing . Spend knobs: caps.callers.dms.daily_usd (one daily ceiling for every Claude model) and caps.callers.dms.ask_usd (most one question may spend; needs OV_ASK_BUDGET=1 and an X-OV-Ask-Id from the caller). COST-ROUTER-01: callers ask for sql_light / reason_light first and send X-OV-Escalate: retry_heavier once when their checker fails; the light lists start on Haiku and Sonnet, the heavy lists on Sonnet and Opus.",
   "roles": {
     "sql": [
       {"provider": "anthropic", "model": "claude-sonnet-5-5"},
@@ -30,6 +30,31 @@
       {"provider": "google", "model": "gemini-3.1-flash-lite"},
       {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"}
     ],
+    "sql_light": [
+      {"provider": "anthropic", "model": "claude-haiku-5-5"},
+      {"provider": "groq", "model": "qwen/qwen3.8-27b"},
+      {"provider": "openrouter", "model": "qwen/qwen3.8-27b:free"}
+    ],
+    "reason_light": [
+      {"provider": "anthropic", "model": "claude-sonnet-5-5"},
+      {"provider": "groq", "model": "openai/gpt-oss-120b"},
+      {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free"}
+    ],
+    "plan": [
+      {"provider": "anthropic", "model": "claude-sonnet-5-5"},
+      {"provider": "groq", "model": "openai/gpt-oss-120b"},
+      {"provider": "google", "model": "gemini-3.5-flash"}
+    ],
+    "codegen": [
+      {"provider": "anthropic", "model": "claude-sonnet-5-5"},
+      {"provider": "groq", "model": "qwen/qwen3.8-27b"},
+      {"provider": "openrouter", "model": "qwen/qwen3.8-27b:free"}
+    ],
+    "early_clarify": [
+      {"provider": "anthropic", "model": "claude-haiku-5-5"},
+      {"provider": "google", "model": "gemini-3.1-flash-lite"},
+      {"provider": "groq", "model": "openai/gpt-oss-20b"}
+    ],
     "ontology": [
       {"provider": "anthropic", "model": "claude-opus-5-5"},
       {"provider": "groq", "model": "openai/gpt-oss-120b"},
@@ -38,12 +63,13 @@
     ]
   },
   "models": {
+    "anthropic/claude-haiku-5-5": {"free": false, "usd_per_1m_in": 0.1, "usd_per_1m_out": 0.5},
     "anthropic/claude-sonnet-5-5": {"free": false, "usd_per_1m_in": 2, "usd_per_1m_out": 10},
     "anthropic/claude-opus-5-5": {"free": false, "usd_per_1m_in": 4, "usd_per_1m_out": 20}
   },
   "caps": {
     "callers": {
-      "dms": {"daily_usd": 20}
+      "dms": {"daily_usd": 20, "ask_usd": 0.1}
     }
   }
 }

@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -39,7 +40,40 @@ import structlog
 
 log = structlog.get_logger()
 
-ROUTE_ROLES: tuple[str, ...] = ("sql", "tool", "reason", "summarize", "grain", "ontology")
+ROUTE_ROLES: tuple[str, ...] = (
+    "sql",
+    "tool",
+    "reason",
+    "summarize",
+    "grain",
+    "ontology",
+    # COST-ROUTER-01 (#195): roles the analyst loop needs, plus light tiers.
+    "plan",
+    "codegen",
+    "early_clarify",
+    "sql_light",
+    "reason_light",
+)
+#: Light tier -> the role a ``retry_heavier`` escalation walks. The policy file
+#: names the models for both; the caller never does.
+LIGHT_TIERS: dict[str, str] = {"sql_light": "sql", "reason_light": "reason"}
+#: ``OV_ASK_BUDGET=1`` turns on the per-ask budget and ``retry_heavier``. Any
+#: other value (unset, ``true``, ``01``) leaves routing byte-identical.
+ASK_BUDGET_ENV = "OV_ASK_BUDGET"
+ASK_ID_HEADER = "X-OV-Ask-Id"
+ASK_BUDGET_HEADER = "X-OV-Ask-Budget-Usd"
+ESCALATE_HEADER = "X-OV-Escalate"
+RETRY_HEAVIER = "retry_heavier"
+ASK_SCOPE = "ask"
+ASK_BUDGET_ERROR_TYPE = "openvault_ask_budget_exceeded"
+ASK_INVALID_TYPE = "openvault_ask_invalid"
+ESCALATION_USED_TYPE = "openvault_escalation_used"
+TIER_LIGHT = "light"
+TIER_ESCALATED = "escalated"
+#: Largest per-ask budget a caller may name. A budget can only lower spend; a
+#: number this large is a typo, not a plan.
+MAX_ASK_BUDGET_USD = 100.0
+_ASK_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 POLICY_ENV = "OPENVAULT_ROUTE_POLICY"
 DEFAULT_POLICY_PATH = Path(__file__).with_name("route_policy.json")
 
@@ -96,6 +130,9 @@ class SpendCap:
     daily_usd: float | None = None
     monthly_usd: float | None = None
     max_tokens_per_request: int | None = None
+    #: COST-ROUTER-01: most one ask (``X-OV-Ask-Id``) may spend. Never counts
+    #: as the USD cap a paid hop needs: ask ids are the caller's to mint.
+    ask_usd: float | None = None
 
     @property
     def has_usd_cap(self) -> bool:
@@ -111,6 +148,8 @@ class RoutePolicy:
     caller_caps: dict[str, SpendCap]
     max_tokens_per_request: int | None
     sources: tuple[str, ...] = ()
+    #: ``caps.ask_usd``: per-ask ceiling for every caller (COST-ROUTER-01).
+    ask_usd: float | None = None
 
     def price_for(self, provider: str, model: str) -> ModelPrice:
         name = f"{provider}/{model}"
@@ -207,6 +246,7 @@ def _parse_cap(raw: Any, where: str) -> SpendCap:
         max_tokens_per_request=_positive_int(
             raw.get("max_tokens_per_request"), f"{where}.max_tokens_per_request"
         ),
+        ask_usd=_non_negative(raw.get("ask_usd"), f"{where}.ask_usd"),
     )
 
 
@@ -242,6 +282,7 @@ def load_route_policy() -> RoutePolicy:
     key_caps: dict[str, SpendCap] = {}
     caller_caps: dict[str, SpendCap] = {}
     max_tokens: int | None = None
+    ask_usd: float | None = None
     for path in paths:
         layer = _read_layer(path)
         where = path.name
@@ -258,6 +299,8 @@ def load_route_policy() -> RoutePolicy:
             max_tokens = _positive_int(
                 caps.get("max_tokens_per_request"), f"{where}.caps.max_tokens_per_request"
             )
+        if "ask_usd" in caps:
+            ask_usd = _non_negative(caps.get("ask_usd"), f"{where}.caps.ask_usd")
     return RoutePolicy(
         roles=roles,
         models=tuple(models),
@@ -265,7 +308,155 @@ def load_route_policy() -> RoutePolicy:
         caller_caps=caller_caps,
         max_tokens_per_request=max_tokens,
         sources=tuple(str(p) for p in paths),
+        ask_usd=ask_usd,
     )
+
+
+def ask_budget_enabled() -> bool:
+    """True only when ``OV_ASK_BUDGET`` is exactly ``1``."""
+    return os.environ.get(ASK_BUDGET_ENV, "") == "1"
+
+
+def parse_ask_id(value: str | None) -> str | None:
+    """``None`` when absent. A present id must match ``[A-Za-z0-9_.:-]{1,64}``."""
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if not _ASK_ID_RE.match(text):
+        raise ValueError("ask id")
+    return text
+
+
+def parse_ask_budget(value: str | None) -> float | None:
+    """A finite USD amount above 0 and at most ``MAX_ASK_BUDGET_USD``."""
+    if value is None or not value.strip():
+        return None
+    try:
+        number = float(value.strip())
+    except ValueError as exc:
+        raise ValueError("ask budget") from exc
+    if not math.isfinite(number) or number <= 0 or number > MAX_ASK_BUDGET_USD:
+        raise ValueError("ask budget")
+    return number
+
+
+@dataclass(frozen=True)
+class AskScope:
+    """One analyst question. Every hop that names it shares ``limit_usd``."""
+
+    ask_id: str
+    #: None when no budget applies; the ask is still written to the ledger.
+    limit_usd: float | None = None
+
+
+def ask_limit(policy: RoutePolicy, caller_id: str, requested: float | None) -> float | None:
+    """The smallest of the caller's request, its policy cap, and the global cap.
+
+    A caller can lower its ask budget, never raise it past the policy.
+    """
+    caller = policy.caller_caps.get(caller_id)
+    found = [
+        v for v in (requested, caller.ask_usd if caller else None, policy.ask_usd) if v is not None
+    ]
+    return min(found) if found else None
+
+
+def ask_invalid_body(what: str) -> dict[str, Any]:
+    messages = {
+        "ask_id": f"{ASK_ID_HEADER} must be 1-64 characters from A-Z a-z 0-9 _ . : -",
+        "ask_budget": (
+            f"{ASK_BUDGET_HEADER} must be a USD amount above 0 and at most {MAX_ASK_BUDGET_USD:g}"
+        ),
+        "escalate_value": f"{ESCALATE_HEADER} must be {RETRY_HEAVIER}",
+        "ask_budget_needs_id": f"{ASK_BUDGET_HEADER} needs an {ASK_ID_HEADER}",
+        "escalate_role": (
+            f"{RETRY_HEAVIER} needs a light role ({', '.join(LIGHT_TIERS)}) and an {ASK_ID_HEADER}"
+        ),
+    }
+    return {
+        "error": {"message": messages[what], "type": ASK_INVALID_TYPE, "field": what},
+        **empty_stamps(),
+    }
+
+
+class EscalationLedger(Protocol):
+    def ask_escalations(self, *, service_id: str, ask_id: str, role: str) -> int: ...
+
+
+_ESCALATING_LOCK = threading.Lock()
+#: ``(caller, ask_id, heavy_role)`` escalations admitted in this process. The
+#: ledger is the record; this only stops two concurrent requests both passing
+#: the ledger check before either row is written. Bounded, oldest dropped.
+_ESCALATING: dict[tuple[str, str, str], None] = {}
+_ESCALATING_MAX = 10_000
+
+
+def reset_escalations() -> None:
+    with _ESCALATING_LOCK:
+        _ESCALATING.clear()
+
+
+def bind_ask(
+    headers: Mapping[str, str], spend: SpendGuard, ledger: EscalationLedger
+) -> tuple[int, dict[str, Any]] | None:
+    """Read the COST-ROUTER-01 headers onto ``spend``. Call only with the flag on.
+
+    Returns a refusal ``(status, body)``, or None when the request may go on.
+    ``retry_heavier`` swaps a light role for its heavy role once per ask.
+    """
+    try:
+        ask_id = parse_ask_id(headers.get(ASK_ID_HEADER))
+    except ValueError:
+        return 422, ask_invalid_body("ask_id")
+    try:
+        budget = parse_ask_budget(headers.get(ASK_BUDGET_HEADER))
+    except ValueError:
+        return 422, ask_invalid_body("ask_budget")
+    if budget is not None and ask_id is None:
+        return 422, ask_invalid_body("ask_budget_needs_id")
+    escalate = (headers.get(ESCALATE_HEADER) or "").strip()
+    role = spend.route_role
+    if escalate:
+        if escalate != RETRY_HEAVIER:
+            return 422, ask_invalid_body("escalate_value")
+        if role not in LIGHT_TIERS or ask_id is None:
+            return 422, ask_invalid_body("escalate_role")
+        heavy = LIGHT_TIERS[role]
+        key = (spend.caller_id, ask_id, heavy)
+        with _ESCALATING_LOCK:
+            used = key in _ESCALATING or (
+                ledger.ask_escalations(service_id=spend.caller_id, ask_id=ask_id, role=heavy) > 0
+            )
+            if used:
+                return 409, escalation_used_body(ask_id, heavy)
+            _ESCALATING[key] = None
+            while len(_ESCALATING) > _ESCALATING_MAX:
+                _ESCALATING.pop(next(iter(_ESCALATING)))
+        spend.route_role = heavy
+        spend.route_tier = TIER_ESCALATED
+    elif role in LIGHT_TIERS:
+        spend.route_tier = TIER_LIGHT
+    if ask_id is not None:
+        spend.ask = AskScope(
+            ask_id=ask_id, limit_usd=ask_limit(spend.policy, spend.caller_id, budget)
+        )
+    return None
+
+
+def escalation_used_body(ask_id: str, role: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "message": (
+                f"ask {ask_id} already escalated {role} once; send the light role or "
+                "start a new ask"
+            ),
+            "type": ESCALATION_USED_TYPE,
+            "role": role,
+        },
+        **empty_stamps(),
+    }
 
 
 def parse_route_role(value: object) -> str | None:
@@ -322,10 +513,11 @@ def empty_stamps() -> dict[str, Any]:
 class BudgetBlock:
     """Which cap refused the request, and by how much."""
 
-    #: ``key`` | ``caller`` | ``request`` (tokens or completions) | ``paid_default``
+    #: ``key`` | ``caller`` | ``ask`` | ``request`` (tokens or completions) |
+    #: ``paid_default``
     scope: str
-    #: ``daily_usd`` | ``monthly_usd`` | ``max_tokens_per_request`` | ``completions`` |
-    #: ``paid_requires_cap``
+    #: ``daily_usd`` | ``monthly_usd`` | ``ask_usd`` | ``max_tokens_per_request`` |
+    #: ``completions`` | ``paid_requires_cap``
     limit_name: str
     limit: float | int
     spent: float | int | None
@@ -354,6 +546,11 @@ class BudgetBlock:
             )
         if self.scope == "request":
             return f"request asks for {self.requested} output tokens; the cap is {self.limit}"
+        if self.scope == ASK_SCOPE and self.requested is not None:
+            return (
+                f"ask {self.cap_id} has a {self.limit} USD budget; {self.spent} spent, "
+                f"{self.provider}/{self.model} needs up to ~{self.requested}"
+            )
         if self.requested is None:
             return (
                 f"{self.provider}/{self.model} has no price in the route policy, so "
@@ -364,11 +561,15 @@ class BudgetBlock:
             f"this request needs ~{self.requested}"
         )
 
+    @property
+    def error_type(self) -> str:
+        return ASK_BUDGET_ERROR_TYPE if self.scope == ASK_SCOPE else BUDGET_ERROR_TYPE
+
     def to_body(self) -> dict[str, Any]:
         return {
             "error": {
                 "message": self.message(),
-                "type": BUDGET_ERROR_TYPE,
+                "type": self.error_type,
                 "reason": BUDGET_EXCEEDED,
                 "cap": self.cap,
                 "cap_detail": {
@@ -430,6 +631,8 @@ class SpendLedger(Protocol):
         self, *, vault_key_id: str | None = None, service_id: str | None = None, since: float
     ) -> float: ...
 
+    def ask_spend_usd(self, *, service_id: str, ask_id: str) -> float: ...
+
 
 def day_start(now: float) -> float:
     current = datetime.fromtimestamp(now, timezone.utc)
@@ -482,6 +685,10 @@ class SpendGuard:
     caller_id: str
     route_role: str | None = None
     clock: Callable[[], float] = time.time
+    #: COST-ROUTER-01. Set only when ``OV_ASK_BUDGET=1`` and the caller named an ask.
+    ask: AskScope | None = None
+    #: ``light`` | ``escalated`` | "". Set by ``bind_ask``; written to the ledger.
+    route_tier: str = ""
     blocks: list[BudgetBlock] = field(default_factory=list)
     _held_scopes: tuple[str, ...] = ()
     _held_usd: float = 0.0
@@ -612,13 +819,53 @@ class SpendGuard:
                         )
                         self.blocks.append(block)
                         return block
+            ask_block = self._ask_block(estimate, provider=provider, model=model)
+            if ask_block is not None:
+                self.blocks.append(ask_block)
+                return ask_block
             held = tuple(f"{scope}:{ident}" for scope, ident, _shown, _cap in caps)
+            if self._ask_key is not None:
+                held = (*held, self._ask_key)
             for name in held:
                 _PENDING[name] = _PENDING.get(name, 0.0) + float(estimate)
         self._held_scopes = held
         self._held_usd = float(estimate)
         self._held = True
         return None
+
+    @property
+    def _ask_key(self) -> str | None:
+        """Pending-hold key for this ask, scoped by caller so ids cannot collide."""
+        if self.ask is None or self.ask.limit_usd is None:
+            return None
+        return f"{ASK_SCOPE}:{self.caller_id}:{self.ask.ask_id}"
+
+    def ask_spent_usd(self) -> float:
+        """USD this ask has spent so far: ledger rows plus in-flight holds."""
+        if self.ask is None:
+            return 0.0
+        spent = self.ledger.ask_spend_usd(service_id=self.caller_id, ask_id=self.ask.ask_id)
+        key = f"{ASK_SCOPE}:{self.caller_id}:{self.ask.ask_id}"
+        return round(spent + _PENDING.get(key, 0.0), 8)
+
+    def _ask_block(self, estimate: float, *, provider: str, model: str) -> BudgetBlock | None:
+        """Refuse a hop that would push this ask past its budget. Lock held."""
+        key = self._ask_key
+        if key is None or self.ask is None or self.ask.limit_usd is None:
+            return None
+        spent = self.ask_spent_usd()
+        if spent + estimate <= self.ask.limit_usd:
+            return None
+        return BudgetBlock(
+            scope=ASK_SCOPE,
+            limit_name="ask_usd",
+            limit=self.ask.limit_usd,
+            spent=spent,
+            requested=estimate,
+            cap_id=self.ask.ask_id,
+            provider=provider,
+            model=model,
+        )
 
     def _unpriced_block(
         self,
@@ -741,17 +988,31 @@ def usage_pair(usage: object) -> tuple[int | None, int | None]:
 
 
 __all__ = [
+    "ASK_BUDGET_ENV",
+    "ASK_BUDGET_ERROR_TYPE",
+    "ASK_BUDGET_HEADER",
+    "ASK_ID_HEADER",
+    "ASK_INVALID_TYPE",
     "BUDGET_ERROR_TYPE",
     "BUDGET_EXCEEDED",
     "COST_UNKNOWN",
     "DEFAULT_POLICY_PATH",
+    "ESCALATE_HEADER",
+    "ESCALATION_USED_TYPE",
+    "LIGHT_TIERS",
+    "MAX_ASK_BUDGET_USD",
     "MAX_COMPLETIONS",
     "POLICY_ENV",
     "POLICY_INVALID_TYPE",
+    "RETRY_HEAVIER",
     "ROLE_CONFLICT_TYPE",
     "ROUTE_ROLES",
+    "TIER_ESCALATED",
+    "TIER_LIGHT",
     "UNKNOWN_ROLE_TYPE",
+    "AskScope",
     "BudgetBlock",
+    "EscalationLedger",
     "ModelPrice",
     "RoleHop",
     "RoutePolicy",
@@ -759,14 +1020,22 @@ __all__ = [
     "SpendCap",
     "SpendGuard",
     "SpendLedger",
+    "ask_budget_enabled",
+    "ask_invalid_body",
+    "ask_limit",
+    "bind_ask",
     "block_is_unpriced",
     "downgrade_of",
     "empty_stamps",
+    "escalation_used_body",
     "hop_label",
     "load_route_policy",
+    "parse_ask_budget",
+    "parse_ask_id",
     "parse_route_role",
     "policy_invalid_body",
     "requested_completions",
+    "reset_escalations",
     "reset_pending",
     "role_conflict_body",
     "unknown_role_body",
