@@ -52,7 +52,6 @@ from openmw.openvault.vault.providers import (
 from openmw.openvault.vault.quota import iso_utc, quota_blocks, quota_retry_after_s
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
 from openmw.openvault.vault.route_policy import (
-    BUDGET_ERROR_TYPE,
     BudgetBlock,
     SpendGuard,
     downgrade_of,
@@ -1091,7 +1090,7 @@ def _budget_refusal(
     A single refusal does not end the walk. Callers reach this only after
     every hop has been considered.
     """
-    trace.error_type = BUDGET_ERROR_TYPE
+    trace.error_type = spend.blocks[0].error_type
     body = spend.blocks[0].to_body()
     body["error"]["details"] = errors
     return 402, body
