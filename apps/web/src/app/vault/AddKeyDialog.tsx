@@ -23,7 +23,12 @@ import {
   type KeyRow,
   type ProviderSpec,
 } from "@/lib/api/keys";
-import { inferProvider, suggestLabel, withArticle } from "@/lib/vault/inferProvider";
+import {
+  inferProvider,
+  looksLikeSitePasswordKey,
+  suggestLabel,
+  withArticle,
+} from "@/lib/vault/inferProvider";
 import {
   clearRegisterIntent,
   formatRegisterAgo,
@@ -155,6 +160,10 @@ export function AddKeyDialog({
 
   async function store() {
     if (!canSubmit || !providerId) return;
+    if (looksLikeSitePasswordKey(label.trim(), providerId, spec?.base_url || "")) {
+      setError("This looks like a website password. Save it under Passwords on this page instead.");
+      return;
+    }
     setBusy(true);
     setError("");
     let created: KeyRow;

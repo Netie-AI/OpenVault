@@ -298,7 +298,11 @@ export default function FreeRoutePage() {
   const sealed = vaultSealed ?? status?.sealed ?? false;
   const kids = status?.kids ?? [];
   const hops = status?.hops ?? [];
-  const spendable = status?.spendable ?? [];
+  // A LiteLLM proxy only counts as spendable once one of its hops passed a check.
+  const spendable = (status?.spendable ?? []).filter((p) => {
+    if (p.id !== "litellm") return true;
+    return hops.some((h) => h.provider === "litellm" && h.precheck_status === "ok");
+  });
   const spendIds = new Set(spendable.map((p) => p.id));
   const views = hops.map((h) => hopView(h, spendIds));
   const readyCount = views.filter((v) => v.ready).length;

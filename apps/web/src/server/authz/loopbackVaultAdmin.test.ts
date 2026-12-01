@@ -146,6 +146,20 @@ test("bootstrap paths are exact", () => {
     isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/webauthn/register/begin"),
     false,
   );
+  // Masked reads the Keys and Vault pages make on open.
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/packs"), true);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/keys/packs/simulate"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/health?window=24h"), true);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/a/b/health"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/reveal"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets"), true);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets/abc123/reveal"), false);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/secrets/passwords"), false);
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/vault/env-scan"), true);
+  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/ingest-env"), false);
+  // Kept off both lists so a page can still prove a pasted token with it.
+  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/quota"), false);
+  assert.equal(isLoopbackConsoleWrite("GET", "/ov-api/api/keys/quota"), false);
   assert.equal(isLoopbackVaultBootstrap("HEAD", "/ov-api/api/vault/status"), false);
   assert.equal(sanitizeAdminToken(`  ${TOKEN}\n`), TOKEN);
   assert.equal(sanitizeAdminToken(`${TOKEN}\nnope`), "");
@@ -1184,5 +1198,59 @@ test("an answer made with the local admin token is never readable by another ori
     });
     assert.equal(upstreamAdmin(plain), null);
     assert.equal(plain.headers.get("access-control-allow-origin"), "http://127.0.0.1:3010");
+  });
+});
+
+/**
+ * #204 opened these reads and writes to the localhost console without the
+ * admin token. Under the console sign-in they sit behind the session like
+ * every other console admin route: perfect browser headers alone get nothing.
+ */
+const MAIN_204_PATHS: Array<[string, string]> = [
+  ["GET", "/ov-api/api/keys"],
+  ["GET", "/ov-api/api/keys/packs"],
+  ["GET", "/ov-api/api/keys/abc/health?window=24h"],
+  ["GET", "/ov-api/api/secrets"],
+  ["GET", "/ov-api/api/vault/env-scan"],
+  ["POST", "/ov-api/api/keys/abc/precheck"],
+  ["POST", "/ov-api/api/vault/seed-essentials"],
+  ["POST", "/ov-api/api/vault/lock"],
+];
+
+for (const [method, route] of MAIN_204_PATHS) {
+  test(`${method} ${route} gets no admin header without a console session`, async () => {
+    await withTokenFile("token", async () => {
+      const url = `${BOUND_URL}${route}`;
+      const page = pageHeaders(method);
+      const noSession = await call(url, method, page);
+      assert.equal(upstreamAdmin(noSession), null);
+      assertTokenNowhere(noSession, TOKEN);
+      await assertTokenNotInBody(noSession, TOKEN);
+      // No browser headers at all (curl, the CLI): still nothing.
+      const bare = await call(url, method);
+      assert.equal(upstreamAdmin(bare), null);
+      assertTokenNowhere(bare, TOKEN);
+      // The signed-in console page gets it.
+      const signed = await call(url, method, signedIn(page));
+      assert.equal(upstreamAdmin(signed), TOKEN);
+      assertTokenOnlyOnRewrite(signed, TOKEN);
+    });
+  });
+}
+
+test("CORS is echoed only for the console origin, never for another local port", async () => {
+  await withTokenFile("token", async () => {
+    const url = `${BOUND_URL}/ov-api/api/providers`;
+    for (const origin of ["http://127.0.0.1:8080", "http://localhost:5173", "http://[::1]:3010"]) {
+      const res = await call(url, "GET", { origin });
+      assert.equal(res.headers.get("access-control-allow-origin"), null, origin);
+    }
+    const preflight = await call(`${BOUND_URL}/ov-api/api/secrets`, "OPTIONS", {
+      origin: "http://localhost:5173",
+      "access-control-request-method": "GET",
+    });
+    assert.equal(preflight.headers.get("access-control-allow-origin"), null);
+    const own = await call(url, "GET", { origin: BOUND_URL, "sec-fetch-site": "same-origin" });
+    assert.equal(own.headers.get("access-control-allow-origin"), BOUND_URL);
   });
 });

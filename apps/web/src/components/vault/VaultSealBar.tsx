@@ -399,7 +399,7 @@ export function VaultSealBar({
   ) : null;
 
   return (
-    <div className="mb-6 space-y-3">
+    <div className={cn("mb-6 space-y-3", sealed && "sticky top-topbar z-20")}>
       {!status && !loadError ? (
         <div className={cn(ROW, "border-border bg-card")}>
           <p

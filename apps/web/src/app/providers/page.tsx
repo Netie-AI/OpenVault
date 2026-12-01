@@ -126,7 +126,11 @@ function describeResult(
     return {
       tone: "danger",
       badge: "Not saved",
-      text: outcome || "The admin token was not accepted. Copy it again, then retry.",
+      // The route's machine word for a rejected token; show the sentence instead.
+      text:
+        outcome && outcome !== "unauthorized"
+          ? outcome
+          : "The admin token was not accepted. Copy it again, then retry.",
       link: SAVE_ON_KEYS,
     };
   }

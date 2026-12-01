@@ -71,6 +71,8 @@ function verify(
   if (!m) return false;
   const ts = Number(m[1]);
   if (!Number.isSafeInteger(ts)) return false;
+  // One spelling per timestamp: a leading zero would mint a second valid value.
+  if (String(ts) !== m[1]) return false;
   if (ts > nowS + FUTURE_SKEW_S) return false;
   if (nowS - ts > ttlS) return false;
   const expected = Buffer.from(mac(token, purpose, ts), "hex");

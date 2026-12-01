@@ -105,6 +105,11 @@ export async function POST(request: NextRequest) {
       body: JSON.stringify({ provider, secret }),
       signal: AbortSignal.timeout(30_000),
     });
+    // A rejected admin header comes back as an `error` envelope with no
+    // outcome; without this the card would report "probe failed".
+    if (upstream.status === 401) {
+      return refuse("unauthorized", 401);
+    }
     const data = (await upstream.json().catch(() => null)) as AddBody | null;
     const status = upstream.status >= 200 && upstream.status < 600 ? upstream.status : 502;
     return NextResponse.json(publicBody(data, secret, presented, fallbackFor(status)), {

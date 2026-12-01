@@ -52,7 +52,7 @@ def _body(**over: Any) -> dict[str, Any]:
     return base
 
 
-# -- off by default: the module is not reachable ----------------------------------
+# -- off by default: the wiring is in test_anthropic_optin*.py ---------------------
 
 
 def test_only_the_catalog_and_proxy_import_the_adapter() -> None:
@@ -70,7 +70,7 @@ def test_only_the_catalog_and_proxy_import_the_adapter() -> None:
             elif isinstance(node, ast.Import):
                 names = [a.name for a in node.names]
             if any("anthropic_messages" in n for n in names):
-                offenders.append(str(path.relative_to(root)))
+                offenders.append(path.relative_to(root).as_posix())
                 break
     assert sorted(set(offenders)) == [
         "openvault/vault/providers.py",
@@ -79,7 +79,7 @@ def test_only_the_catalog_and_proxy_import_the_adapter() -> None:
 
 
 def test_catalog_lists_models_but_the_default_walk_still_skips() -> None:
-    from openmw.openvault.vault.providers import get_provider
+    from openmw.openvault.vault.providers import get_provider, spendable_for_freeroute
     from openmw.openvault.vault.proxy import _compat_skip
 
     spec = get_provider("anthropic")
@@ -87,6 +87,8 @@ def test_catalog_lists_models_but_the_default_walk_still_skips() -> None:
     assert spec.openai_compatible is False
     assert spec.chat_models == am.CHAT_MODELS
     assert spec.to_dict()["spendable"] is False
+    assert "anthropic" not in {row["id"] for row in spendable_for_freeroute()}
+    # Without a policy role step the pool walk still skips it.
     assert _compat_skip("A", "anthropic") == "A: anthropic chat not via /v1 proxy yet"
     assert _compat_skip("A", "anthropic", anthropic_enabled=True) is None
 
