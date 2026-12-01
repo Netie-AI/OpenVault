@@ -1,9 +1,9 @@
 "use client";
 
 /**
- * Vault lock row for the top of a page: one line with the lock state and one
- * main button. Passphrase and passkey setup sit in a closed "Security options"
- * block.
+ * Vault lock row for the top of a page: one line with the lock state, an
+ * optional page summary, and at most two buttons. Passphrase and passkey setup
+ * open under the row from its Security button.
  *
  * Passkeys here are Windows Hello, Touch ID, or an iPhone, used only to unlock
  * the vault. They are not autofill.
@@ -14,6 +14,7 @@ import Link from "next/link";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
+import DropdownMenu, { type MenuAction } from "@/components/ui/DropdownMenu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
@@ -90,38 +91,38 @@ function reopenFromSession(st: VaultStatus): Promise<VaultStatus> {
   return reopenSealedVault(st, (phrase) => unsealVault(phrase), passkey);
 }
 
-/** The one status row: "Vault" with a badge, an optional line, and its buttons. */
+/** The one status row: "Vault", a badge, the page summary, an optional line, and its buttons. */
 function StatusRow({
   tone,
   badge,
+  summary,
   line,
   actions,
   className,
 }: {
   tone: StatusTone;
   badge: string;
+  summary?: ReactNode;
   line?: ReactNode;
   actions?: ReactNode;
   className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        "flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between",
-        className,
-      )}
-    >
-      <div className="min-w-0">
-        <p
-          className="flex items-center gap-2 text-sm font-medium text-foreground"
+    <div className={cn("flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5", className)}>
+      <div className="min-w-0 flex-[1_1_12rem]">
+        <div
+          className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium text-foreground"
           data-testid="vault-seal-state"
         >
           Vault
           <StatusBadge tone={tone}>{badge}</StatusBadge>
-        </p>
-        {line ? <p className="mt-1 text-sm text-muted-foreground">{line}</p> : null}
+          {summary}
+        </div>
+        {line ? <p className="mt-0.5 text-xs text-muted-foreground">{line}</p> : null}
       </div>
-      {actions ? <div className="flex shrink-0 flex-wrap gap-2">{actions}</div> : null}
+      {actions ? (
+        <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>
+      ) : null}
     </div>
   );
 }
@@ -130,12 +131,18 @@ export function VaultSealBar({
   onStatus,
   onState,
   pageShowsSignIn = false,
+  summary,
+  onlyWhenLocked = false,
 }: {
   onStatus?: (status: VaultStatus) => void;
   /** Called with "sealed" / "open" on every status, and "unknown" when the check fails. */
   onState?: (state: VaultState) => void;
   /** The page already shows a sign-in box, so this bar does not add a second one. */
   pageShowsSignIn?: boolean;
+  /** Short page facts shown in the row after the lock badge, such as key counts. */
+  summary?: ReactNode;
+  /** Pages that only need the vault open show this card only while something needs doing. */
+  onlyWhenLocked?: boolean;
 }) {
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [loadError, setLoadError] = useState<LoadError>(null);
@@ -150,6 +157,7 @@ export function VaultSealBar({
   const [unlockName, setUnlockName] = useState("Windows Hello");
   const [gateDismissed, setGateDismissed] = useState(() => sessionUnsealed());
   const [usePassphrase, setUsePassphrase] = useState(false);
+  const [securityOpen, setSecurityOpen] = useState(false);
   // Two-step confirm for the actions that cannot be taken back in one click.
   const [confirmPasskeyOff, setConfirmPasskeyOff] = useState(false);
   const [confirmRetire, setConfirmRetire] = useState(false);
@@ -446,6 +454,23 @@ export function VaultSealBar({
     setGateDismissed(false);
   }
 
+  // Passkey vaults: the second way in and the status check share one menu.
+  const sealedMenu: MenuAction[] = [
+    {
+      id: "unlock-other",
+      label:
+        busy === "unseal" ? "Unlocking…" : needsPhrase ? "Use passphrase" : "Unlock without passkey",
+      disabled: unlocking,
+      onClick: startUnlock,
+    },
+    {
+      id: "check",
+      label: busy === "status" ? "Checking…" : "Refresh",
+      disabled: busy === "status",
+      onClick: () => void onCheck(),
+    },
+  ];
+
   const noticeEl = notice ? (
     <p role="status" aria-live="polite" className={cn("text-sm", NOTICE_TONE[notice.tone])}>
       {notice.text}
@@ -458,17 +483,22 @@ export function VaultSealBar({
     </Button>
   );
 
+  if (onlyWhenLocked && status && !sealed && !loadError && !notice && !busy && !needsSignIn) {
+    return null;
+  }
+
   return (
-    <div className="mb-6 space-y-3">
+    <div className="mb-4 space-y-3">
       <div data-glass className="rounded-2xl border border-border bg-card">
         {!status && !loadError ? (
-          <StatusRow tone="neutral" badge="Checking" />
+          <StatusRow tone="neutral" badge="Checking" summary={summary} />
         ) : null}
 
         {!status && loadError ? (
           <StatusRow
             tone={unauthorized ? "warning" : "danger"}
             badge={unauthorized ? "Not signed in" : "Not responding"}
+            summary={summary}
             line={unauthorized ? CANT_REACH_TEXT : VAULT_DOWN}
             actions={
               <>
@@ -487,32 +517,24 @@ export function VaultSealBar({
           <StatusRow
             tone="warning"
             badge="Locked"
+            summary={summary}
             line={sealedHint}
             actions={
-              <>
-                {passkeyUnlock ? (
-                  <Button
-                    size="sm"
-                    disabled={unlocking}
-                    onClick={() => void onPasskeyUnseal()}
-                  >
+              passkeyUnlock ? (
+                <>
+                  <Button size="sm" disabled={unlocking} onClick={() => void onPasskeyUnseal()}>
                     {busy === "passkey-unseal" ? "Waiting for device…" : helloLabel}
                   </Button>
-                ) : null}
-                <Button
-                  variant={passkeyUnlock ? "outline" : "default"}
-                  size="sm"
-                  disabled={unlocking}
-                  onClick={startUnlock}
-                >
-                  {busy === "unseal"
-                    ? "Unlocking…"
-                    : passkeyUnlock && needsPhrase
-                      ? "Use passphrase"
-                      : "Unlock"}
-                </Button>
-                {checkButton("Refresh", "ghost")}
-              </>
+                  <DropdownMenu actions={sealedMenu} triggerAriaLabel="More unlock options" />
+                </>
+              ) : (
+                <>
+                  <Button size="sm" disabled={unlocking} onClick={startUnlock}>
+                    {busy === "unseal" ? "Unlocking…" : "Unlock"}
+                  </Button>
+                  {checkButton("Refresh", "ghost")}
+                </>
+              )
             }
           />
         ) : null}
@@ -522,157 +544,169 @@ export function VaultSealBar({
             <StatusRow
               tone="success"
               badge="Unlocked"
+              summary={summary}
               actions={
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={busy === "lock"}
-                  onClick={() => void onLock()}
-                >
-                  {busy === "lock" ? "Locking…" : "Lock vault"}
-                </Button>
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy === "lock"}
+                    onClick={() => void onLock()}
+                  >
+                    {busy === "lock" ? "Locking…" : "Lock vault"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={securityOpen}
+                    aria-controls="vault-security-options"
+                    onClick={() => setSecurityOpen((v) => !v)}
+                  >
+                    Security
+                  </Button>
+                </>
               }
             />
 
-            <details className="border-t border-border px-4 py-2 text-sm">
-              <summary className="w-fit cursor-pointer select-none rounded py-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
-                Security options
-              </summary>
-              <div className="space-y-6 pb-2 pt-3">
-                {protection ? <p className="text-muted-foreground">{protection}</p> : null}
+            {securityOpen ? (
+              <div id="vault-security-options" className="border-t border-border px-4 py-2 text-sm">
+                <p className="pt-1 font-medium text-foreground">Security options</p>
+                <div className="space-y-6 pb-2 pt-3">
+                  {protection ? <p className="text-muted-foreground">{protection}</p> : null}
 
-                {!status.passphrase_configured ? (
-                  <form className="space-y-3" onSubmit={(e) => void onSetPassphrase(e)}>
-                    <div>
-                      <p className="font-medium text-foreground">Add a passphrase</p>
-                      <p className="mt-0.5 text-muted-foreground">
-                        You will type it after each restart. Keep it somewhere safe.
-                      </p>
-                    </div>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      <div className="space-y-1.5">
-                        <Label htmlFor="vault-set-passphrase">New passphrase</Label>
-                        <Input
-                          id="vault-set-passphrase"
-                          type="password"
-                          autoComplete="new-password"
-                          value={newPhrase}
-                          onChange={(e) => setNewPhrase(e.target.value)}
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label htmlFor="vault-confirm-passphrase">Type it again</Label>
-                        <Input
-                          id="vault-confirm-passphrase"
-                          type="password"
-                          autoComplete="new-password"
-                          value={confirmPhrase}
-                          aria-invalid={phraseMismatch || undefined}
-                          aria-describedby={phraseMismatch ? "vault-passphrase-mismatch" : undefined}
-                          onChange={(e) => setConfirmPhrase(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                    {phraseMismatch ? (
-                      <p id="vault-passphrase-mismatch" className="text-destructive">
-                        The two passphrases do not match.
-                      </p>
-                    ) : null}
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={
-                        busy === "set-passphrase" || !newPhrase || newPhrase !== confirmPhrase
-                      }
-                    >
-                      {busy === "set-passphrase" ? "Saving…" : "Save passphrase"}
-                    </Button>
-                  </form>
-                ) : null}
-
-                {passkeyOk ? (
-                  <div className="space-y-2">
-                    <p className="font-medium text-foreground">Unlock without typing</p>
-                    {status.webauthn_registered ? (
-                      confirmPasskeyOff ? (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <p className="text-foreground">Turn off {deviceName} unlock?</p>
-                          <Button
-                            variant="destructive"
-                            size="sm"
-                            disabled={busy === "passkey-clear"}
-                            onClick={() => void onClearPasskey()}
-                          >
-                            {busy === "passkey-clear" ? "Turning off…" : "Turn off"}
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            disabled={busy === "passkey-clear"}
-                            onClick={() => setConfirmPasskeyOff(false)}
-                          >
-                            Cancel
-                          </Button>
-                        </div>
-                      ) : (
-                        <div className="flex flex-wrap items-center gap-2">
-                          <StatusBadge tone="success">{deviceName} on</StatusBadge>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setConfirmPasskeyOff(true)}
-                          >
-                            Turn off
-                          </Button>
-                        </div>
-                      )
-                    ) : (
-                      <>
-                        <p className="text-muted-foreground">
-                          Use your fingerprint, face or PIN to unlock.
+                  {!status.passphrase_configured ? (
+                    <form className="space-y-3" onSubmit={(e) => void onSetPassphrase(e)}>
+                      <div>
+                        <p className="font-medium text-foreground">Add a passphrase</p>
+                        <p className="mt-0.5 text-muted-foreground">
+                          You will type it after each restart. Keep it somewhere safe.
                         </p>
-                        <div className="flex flex-wrap gap-2">
-                          {platformOk ? (
+                      </div>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="vault-set-passphrase">New passphrase</Label>
+                          <Input
+                            id="vault-set-passphrase"
+                            type="password"
+                            autoComplete="new-password"
+                            value={newPhrase}
+                            onChange={(e) => setNewPhrase(e.target.value)}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="vault-confirm-passphrase">Type it again</Label>
+                          <Input
+                            id="vault-confirm-passphrase"
+                            type="password"
+                            autoComplete="new-password"
+                            value={confirmPhrase}
+                            aria-invalid={phraseMismatch || undefined}
+                            aria-describedby={phraseMismatch ? "vault-passphrase-mismatch" : undefined}
+                            onChange={(e) => setConfirmPhrase(e.target.value)}
+                          />
+                        </div>
+                      </div>
+                      {phraseMismatch ? (
+                        <p id="vault-passphrase-mismatch" className="text-destructive">
+                          The two passphrases do not match.
+                        </p>
+                      ) : null}
+                      <Button
+                        type="submit"
+                        size="sm"
+                        disabled={
+                          busy === "set-passphrase" || !newPhrase || newPhrase !== confirmPhrase
+                        }
+                      >
+                        {busy === "set-passphrase" ? "Saving…" : "Save passphrase"}
+                      </Button>
+                    </form>
+                  ) : null}
+
+                  {passkeyOk ? (
+                    <div className="space-y-2">
+                      <p className="font-medium text-foreground">Unlock without typing</p>
+                      {status.webauthn_registered ? (
+                        confirmPasskeyOff ? (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="text-foreground">Turn off {deviceName} unlock?</p>
+                            <Button
+                              variant="destructive"
+                              size="sm"
+                              disabled={busy === "passkey-clear"}
+                              onClick={() => void onClearPasskey()}
+                            >
+                              {busy === "passkey-clear" ? "Turning off…" : "Turn off"}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={busy === "passkey-clear"}
+                              onClick={() => setConfirmPasskeyOff(false)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <StatusBadge tone="success">{deviceName} on</StatusBadge>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setConfirmPasskeyOff(true)}
+                            >
+                              Turn off
+                            </Button>
+                          </div>
+                        )
+                      ) : (
+                        <>
+                          <p className="text-muted-foreground">
+                            Use your fingerprint, face or PIN to unlock.
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            {platformOk ? (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={registering}
+                                onClick={() => void onRegisterPasskey(false)}
+                              >
+                                {busy === "passkey-platform" ? "Waiting for device…" : `Set up ${unlockName}`}
+                              </Button>
+                            ) : null}
                             <Button
                               variant="outline"
                               size="sm"
                               disabled={registering}
-                              onClick={() => void onRegisterPasskey(false)}
+                              onClick={() => void onRegisterPasskey(true)}
                             >
-                              {busy === "passkey-platform" ? "Waiting for device…" : `Set up ${unlockName}`}
+                              {busy === "passkey-iphone" ? "Waiting for iPhone…" : "Set up iPhone"}
                             </Button>
-                          ) : null}
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={registering}
-                            onClick={() => void onRegisterPasskey(true)}
-                          >
-                            {busy === "passkey-iphone" ? "Waiting for iPhone…" : "Set up iPhone"}
-                          </Button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                ) : null}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ) : null}
 
-                <TechnicalDetails
-                  rows={[
-                    ["Protection", status.wrap_method ?? "none"],
-                    ["Passphrase", status.passphrase_configured ? "set" : "not set"],
-                    [
-                      "Passkey",
-                      status.webauthn_registered
-                        ? status.webauthn_hybrid
-                          ? "hybrid"
-                          : "platform"
-                        : "none",
-                    ],
-                    ["Passkey site", status.rp_id],
-                  ]}
-                />
+                  <TechnicalDetails
+                    rows={[
+                      ["Protection", status.wrap_method ?? "none"],
+                      ["Passphrase", status.passphrase_configured ? "set" : "not set"],
+                      [
+                        "Passkey",
+                        status.webauthn_registered
+                          ? status.webauthn_hybrid
+                            ? "hybrid"
+                            : "platform"
+                          : "none",
+                      ],
+                      ["Passkey site", status.rp_id],
+                    ]}
+                  />
+                </div>
               </div>
-            </details>
+            ) : null}
           </>
         ) : null}
       </div>
@@ -682,15 +716,10 @@ export function VaultSealBar({
           data-glass
           className="space-y-3 rounded-2xl border border-warning-border bg-warning-bg px-4 py-3 text-sm text-foreground"
         >
-          <div>
-            <p className="flex flex-wrap items-center gap-2 font-medium">
-              <StatusBadge tone="warning">Needs attention</StatusBadge>
-              An unprotected copy of your vault key is on this computer.
-            </p>
-            <p className="mt-1 text-muted-foreground">
-              Remove it once your passphrase unlocks the vault.
-            </p>
-          </div>
+          <p className="flex flex-wrap items-center gap-2 font-medium">
+            <StatusBadge tone="warning">Needs attention</StatusBadge>
+            An unprotected copy of your vault key is on this computer.
+          </p>
           <form
             className="flex flex-col gap-2 sm:flex-row sm:items-end"
             onSubmit={(e) => void onRetireBackup(e)}
@@ -733,6 +762,7 @@ export function VaultSealBar({
             ) : (
               <Button
                 type="submit"
+                variant="outline"
                 size="sm"
                 disabled={sealed || (retireNeedsPhrase && !retirePhrase)}
               >

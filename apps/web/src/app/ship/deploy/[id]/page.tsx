@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, ExternalLink, Loader2, SearchX } from "lucide-react";
+import { ExternalLink, Loader2, SearchX } from "lucide-react";
 import BuildLogPane from "@/components/terminal/BuildLogPane";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { PageContainer } from "@/components/ui/PageContainer";
@@ -62,7 +62,7 @@ function outcome(dep: Deployment): { tone: StatusTone; label: string; text: stri
     case "blocked":
       return { tone: "warning", label: "Not finished", text: "Something needs setting up first. See the steps below." };
     case "live":
-      return { tone: "success", label: "Live", text: "Your site is online." };
+      return { tone: "success", label: "Live", text: "" };
     case "simulated":
       return { tone: "info", label: "Practice done", text: "Nothing was put online." };
     case "planned":
@@ -217,20 +217,9 @@ export default function ShipDeployPage() {
     [load.state, id],
   );
 
-  const back = (
-    <Link
-      href="/ship"
-      className="mb-4 inline-flex items-center gap-1.5 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-    >
-      <ArrowLeft className="size-3.5" aria-hidden />
-      Back to Ship
-    </Link>
-  );
-
   if (load.state === "loading") {
     return (
       <PageContainer>
-        {back}
         <PageHeader title="Deploy" />
         <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
           <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -243,16 +232,17 @@ export default function ShipDeployPage() {
   if (load.state === "notFound") {
     return (
       <PageContainer>
-        <div className="mx-auto max-w-lg py-10 text-center">
+        <PageHeader title="Deploy" />
+        <div className="mx-auto max-w-lg py-6 text-center">
           <div className="mx-auto mb-3 flex size-10 items-center justify-center rounded-xl bg-muted">
             <SearchX className="size-5 text-muted-foreground" aria-hidden />
           </div>
-          <h1 className="text-lg font-semibold text-foreground">Deploy not found</h1>
+          <h2 className="text-lg font-semibold text-foreground">Deploy not found</h2>
           <p className="mt-1.5 text-sm text-muted-foreground">
             The link may be wrong, or the deploy was removed.
           </p>
           <Button asChild className="mt-5">
-            <Link href="/ship">Back to Ship</Link>
+            <Link href="/ship">Back to Deploy</Link>
           </Button>
         </div>
       </PageContainer>
@@ -262,7 +252,6 @@ export default function ShipDeployPage() {
   if (load.state === "error") {
     return (
       <PageContainer>
-        {back}
         <PageHeader title="Deploy" />
         <div role="alert">
           <WarningCallout
@@ -296,7 +285,6 @@ export default function ShipDeployPage() {
 
   return (
     <PageContainer>
-      {back}
       <PageHeader title="Deploy" description={description} />
 
       <div className="space-y-6">
@@ -308,15 +296,15 @@ export default function ShipDeployPage() {
           <h2 id="deploy-result" className="sr-only">
             Result
           </h2>
-          <div className="flex flex-wrap items-center gap-2" aria-live="polite">
+          {/* The header line already says when this was a practice run. */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1" aria-live="polite">
             <StatusBadge tone={result.tone}>{result.label}</StatusBadge>
-            {practice && dep.status !== "simulated" ? <StatusBadge tone="muted">Practice run</StatusBadge> : null}
+            {result.text ? <span className="min-w-0 text-sm text-foreground">{result.text}</span> : null}
           </div>
-          {result.text ? <p className="mt-2 text-sm text-foreground">{result.text}</p> : null}
 
           {dep.public_url ? (
             <a
-              className={`mt-2 inline-flex items-center gap-1 break-all text-sm ${linkClass}`}
+              className={`mt-2 inline-flex max-w-full items-center gap-1 break-all text-sm ${linkClass}`}
               href={dep.public_url}
               target="_blank"
               rel="noreferrer"

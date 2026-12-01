@@ -250,7 +250,7 @@ export default function EnginePage() {
   return (
     <PageContainer>
       <PageHeader
-        title="Engine"
+        title="Models"
         description="Pick the AI model your apps use."
         actions={
           <Button size="sm" variant="outline" disabled={busy || saving !== null} onClick={refresh}>
@@ -334,7 +334,6 @@ export default function EnginePage() {
           <h2 id="choose-title" className="text-sm font-semibold text-foreground">
             Choose a model
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">Bigger models answer better but need a stronger computer.</p>
 
           <div aria-live="polite">
             {saveNote ? (
@@ -381,9 +380,7 @@ export default function EnginePage() {
                       return (
                         <li key={m.id} className="flex items-center justify-between gap-3 py-2">
                           <div className="min-w-0">
-                            <p className="truncate text-sm text-foreground" title={label}>
-                              {label}
-                            </p>
+                            <p className="break-words text-sm text-foreground">{label}</p>
                             {typeof m.params_B === "number" ? (
                               <p className="text-xs text-muted-foreground">Size {m.params_B}B</p>
                             ) : null}

@@ -245,6 +245,8 @@ export default function GrantDecidePage() {
   const info = statusInfo(row?.status);
   const expiry = pending ? expiresIn(row?.expires_at, now) : null;
   const showLabel = row?.label && row.label !== row.client_name;
+  // One line under the name: the app's own label, then the time left.
+  const subline = [showLabel ? row?.label : null, expiry].filter(Boolean).join(" · ");
   // Five wrong codes flip the request to denied. Say so instead of a bare "Denied".
   const burned = wrongCode && row?.status === "denied";
   const needsSignIn = Boolean(loadError?.signIn) || decideSignIn;
@@ -264,7 +266,7 @@ export default function GrantDecidePage() {
   return (
     <PageContainer>
       <BackLink />
-      <PageHeader title="Approve app" description="Type the code the app shows, then approve or deny." />
+      <PageHeader title="Approve app" />
 
       <div className="max-w-lg space-y-4">
         {needsSignIn && (
@@ -305,31 +307,26 @@ export default function GrantDecidePage() {
         {!row && !loadError && <p className="text-sm text-muted-foreground">Loading…</p>}
 
         {row && (
-          <section data-glass className="rounded-2xl border border-border bg-card p-6">
-            <div className="flex flex-wrap items-start justify-between gap-3">
+          <section data-glass className="rounded-2xl border border-border bg-card p-4 sm:p-6">
+            <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <h2 className="break-words text-lg font-semibold text-foreground">
                   {row.client_name || "Unnamed app"}
                 </h2>
-                {showLabel && (
-                  <p className="break-words text-sm text-muted-foreground">{row.label}</p>
-                )}
+                {subline && <p className="break-words text-sm text-muted-foreground">{subline}</p>}
               </div>
-              <div className="flex flex-col items-start gap-1 sm:items-end">
-                <span aria-live="polite">
-                  <StatusBadge tone={info.tone}>{burned ? "Cancelled" : info.label}</StatusBadge>
-                </span>
-                {expiry && <span className="text-xs text-muted-foreground">{expiry}</span>}
-              </div>
+              <span aria-live="polite" className="shrink-0">
+                <StatusBadge tone={info.tone}>{burned ? "Cancelled" : info.label}</StatusBadge>
+              </span>
             </div>
 
             {pending && (
-              <div className="mt-5 space-y-2">
-                <Label htmlFor="grant-code">Code from the app</Label>
+              <div className="mt-6 space-y-2">
+                <Label htmlFor="grant-code">Code shown in the app</Label>
                 <Input
                   ref={codeInput}
                   id="grant-code"
-                  className="max-w-[10rem] font-mono text-lg uppercase tracking-widest"
+                  className="h-14 w-full text-center font-mono text-2xl uppercase tracking-[0.3em] sm:max-w-[12rem]"
                   value={code}
                   onChange={(event) =>
                     setCode(
@@ -359,11 +356,23 @@ export default function GrantDecidePage() {
                     {codeComplete ? null : `Enter all ${CODE_LENGTH} characters to answer.`}
                   </p>
                 )}
-                <div className="flex flex-wrap gap-2 pt-1">
-                  <Button onClick={() => void decide(true)} disabled={!armed}>
+                {/* Two big buttons side by side, in thumb reach on a phone. */}
+                <div className="grid grid-cols-2 gap-3 pt-2 sm:max-w-sm">
+                  <Button
+                    size="lg"
+                    className="w-full px-4"
+                    onClick={() => void decide(true)}
+                    disabled={!armed}
+                  >
                     {busy === "approve" ? "Approving…" : "Approve"}
                   </Button>
-                  <Button variant="outline" onClick={() => void decide(false)} disabled={!armed}>
+                  <Button
+                    size="lg"
+                    variant="outline"
+                    className="w-full px-4"
+                    onClick={() => void decide(false)}
+                    disabled={!armed}
+                  >
                     {busy === "deny" ? "Denying…" : "Deny"}
                   </Button>
                 </div>

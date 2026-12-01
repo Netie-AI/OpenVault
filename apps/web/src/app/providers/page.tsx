@@ -15,7 +15,6 @@ import { adminRequiredMessage } from "@/keys/errors";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
@@ -61,9 +60,9 @@ type Result = {
 };
 
 /** Section ids come from the backend; the headings shown here are ours. */
-const SECTION_COPY: Record<string, { title: string; lead: string }> = {
-  free: { title: "Free to start", lead: "Free tier or free credits on sign-up." },
-  premium: { title: "Paid", lead: "Needs a paid account." },
+const SECTION_COPY: Record<string, { title: string }> = {
+  free: { title: "Free to start" },
+  premium: { title: "Paid" },
 };
 
 const SAVE_ON_KEYS = { href: "/keys#byok", label: "Save on Keys" };
@@ -191,10 +190,13 @@ function describeResult(
   };
 }
 
-function ProviderCardForm({
+function ProviderRow({
   card,
   admin,
   blockedReason,
+  open,
+  onToggle,
+  onSaved,
   onSignInNeeded,
   onSealed,
 }: {
@@ -202,16 +204,26 @@ function ProviderCardForm({
   admin: string;
   /** Why the test cannot run right now, or "" when it can. */
   blockedReason: string;
+  /** Only one row shows its key field at a time. */
+  open: boolean;
+  onToggle: () => void;
+  onSaved: () => void;
   onSignInNeeded: () => void;
   onSealed: () => void;
 }) {
   const inputId = useId();
   const reasonId = useId();
+  const panelId = useId();
+  const inputRef = useRef<HTMLInputElement>(null);
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
   // Blocks a second submit fired before the busy state re-renders.
   const inFlight = useRef(false);
+
+  useEffect(() => {
+    if (open) inputRef.current?.focus();
+  }, [open]);
 
   async function onSubmit(ev: FormEvent) {
     ev.preventDefault();
@@ -245,7 +257,10 @@ function ProviderCardForm({
       };
       const next = describeResult(res.status, data, card.name, Boolean(presented));
       setResult(next);
-      if (next.saved) setSecret("");
+      if (next.saved) {
+        setSecret("");
+        onSaved();
+      }
       if ((res.status === 401 || res.status === 403) && !presented) onSignInNeeded();
       if (data.outcome === "vault is sealed") onSealed();
     } catch {
@@ -267,7 +282,7 @@ function ProviderCardForm({
   const showReason = Boolean(blockedReason) && secret.trim() !== "";
 
   return (
-    <Card data-provider={card.id} className="flex flex-col p-5">
+    <li data-provider={card.id} className="px-3 py-2.5 sm:px-4">
       <div className="flex items-center gap-3">
         <img
           src={`${BROWSER_API_PREFIX}${card.icon}`}
@@ -276,7 +291,10 @@ function ProviderCardForm({
           height={32}
           className="size-8 shrink-0 rounded-lg"
         />
-        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{card.name}</h3>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+          <h3 className="min-w-0 break-words text-sm font-semibold text-foreground">{card.name}</h3>
+          {result ? <StatusBadge tone={result.tone}>{result.badge}</StatusBadge> : null}
+        </div>
         <a
           className={buttonVariants({ variant: "ghost", size: "sm" })}
           href={card.register_url}
@@ -284,55 +302,72 @@ function ProviderCardForm({
           rel="noopener noreferrer"
           aria-label={`Get key from ${card.name} (opens in a new tab)`}
         >
-          Get key
+          <span className="max-sm:sr-only">Get key</span>
           <ExternalLink aria-hidden />
         </a>
-      </div>
-      <form className="mt-4 space-y-2" onSubmit={(ev) => void onSubmit(ev)}>
-        <Label htmlFor={inputId} className="sr-only">
-          {card.name} key
-        </Label>
-        <Input
-          id={inputId}
-          type="password"
-          name="secret"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="Paste key"
-          value={secret}
-          onChange={(ev) => setSecret(ev.target.value)}
-          disabled={busy}
-          aria-describedby={showReason ? reasonId : undefined}
-        />
-        <Button type="submit" className="w-full" disabled={disabled}>
-          {busy ? "Testing..." : "Test and add"}
+        <Button
+          variant="outline"
+          size="sm"
+          aria-expanded={open}
+          aria-controls={panelId}
+          aria-label={
+            busy ? undefined : open ? `Close ${card.name} key field` : `Add key for ${card.name}`
+          }
+          onClick={onToggle}
+        >
+          {busy ? "Testing..." : open ? "Close" : "Add key"}
         </Button>
+      </div>
+      <div aria-live="polite">
+        {result ? (
+          <p className="mt-1 pl-11 text-xs text-muted-foreground">
+            {result.text}{" "}
+            {result.link ? (
+              <Link
+                href={result.link.href}
+                className="whitespace-nowrap font-medium text-primary underline underline-offset-4"
+              >
+                {result.link.label}
+              </Link>
+            ) : null}
+          </p>
+        ) : null}
+      </div>
+      <div id={panelId} hidden={!open} className="mt-2 space-y-2 sm:pl-11">
+        <form className="flex flex-col gap-2 sm:flex-row" onSubmit={(ev) => void onSubmit(ev)}>
+          <Label htmlFor={inputId} className="sr-only">
+            {card.name} key
+          </Label>
+          <Input
+            ref={inputRef}
+            id={inputId}
+            type="password"
+            name="secret"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Paste key"
+            value={secret}
+            onChange={(ev) => setSecret(ev.target.value)}
+            disabled={busy}
+            aria-describedby={showReason ? reasonId : undefined}
+          />
+          <Button
+            type="submit"
+            variant={blockedReason ? "outline" : "default"}
+            className="shrink-0"
+            disabled={disabled}
+          >
+            {busy ? "Testing..." : "Test and add"}
+          </Button>
+        </form>
         {showReason ? (
           <p id={reasonId} className="text-xs text-muted-foreground">
             {blockedReason}
           </p>
         ) : null}
-      </form>
-      <div aria-live="polite" className="mt-3 empty:mt-0">
-        {result ? (
-          <div className="space-y-1.5">
-            <StatusBadge tone={result.tone}>{result.badge}</StatusBadge>
-            <p className="text-xs text-muted-foreground">
-              {result.text}{" "}
-              {result.link ? (
-                <Link
-                  href={result.link.href}
-                  className="whitespace-nowrap font-medium text-primary underline underline-offset-4"
-                >
-                  {result.link.label}
-                </Link>
-              ) : null}
-            </p>
-            <TechnicalDetails rows={[["Reply", result.detail]]} />
-          </div>
-        ) : null}
+        <TechnicalDetails rows={[["Reply", result?.detail]]} />
       </div>
-    </Card>
+    </li>
   );
 }
 
@@ -344,6 +379,7 @@ export default function ProvidersPage() {
   const [sealed, setSealed] = useState(false);
   const [admin, setAdmin] = useState("");
   const [tokenOpen, setTokenOpen] = useState(false);
+  const [openId, setOpenId] = useState<string | null>(null);
   const session = useConsoleSession();
 
   useEffect(() => {
@@ -419,7 +455,7 @@ export default function ProvidersPage() {
     <PageContainer>
       <PageHeader
         title="Providers"
-        description="Paste a key from an AI service to test and save it."
+        description="Paste a key to test and save it."
       />
 
       <div className="space-y-4">
@@ -454,8 +490,8 @@ export default function ProvidersPage() {
           </summary>
           <div className="mt-3 space-y-2">
             <p className="text-xs text-muted-foreground">
-              Only needed if this browser cannot sign in. Find it in the admin token file in your
-              OpenVault folder. It stays in this tab only.
+              Only if this browser cannot sign in. Copy it from the admin token file in your
+              OpenVault folder; it stays in this tab.
             </p>
             <div className="flex gap-2">
               <Label htmlFor="admin-token" className="sr-only">
@@ -517,19 +553,21 @@ export default function ProvidersPage() {
             <h2 className="text-base font-semibold tracking-tight text-foreground">
               {copy?.title ?? section.title}
             </h2>
-            {copy?.lead ? <p className="mt-1 text-sm text-muted-foreground">{copy.lead}</p> : null}
-            <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+            <ul className="mt-3 divide-y divide-border rounded-xl border border-border">
               {section.cards.map((card) => (
-                <ProviderCardForm
+                <ProviderRow
                   key={card.id}
                   card={card}
                   admin={admin}
                   blockedReason={blockedReason}
+                  open={openId === card.id}
+                  onToggle={() => setOpenId((cur) => (cur === card.id ? null : card.id))}
+                  onSaved={() => setOpenId((cur) => (cur === card.id ? null : cur))}
                   onSignInNeeded={session.refresh}
                   onSealed={() => setSealed(true)}
                 />
               ))}
-            </div>
+            </ul>
           </section>
         );
       })}

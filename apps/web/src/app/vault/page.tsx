@@ -16,8 +16,9 @@
  * page. The key list and every other action answer 401, so the page shows the
  * sign-in box once, up front, instead of failing row by row.
  *
- * Each key row has one visible action picked from its state (Test, Turn on, or
- * Replace for a rejected key); everything else lives in its More menu.
+ * Each key row is two lines: name, badge, one action picked from its state
+ * (Test, Turn on, or Replace for a rejected key) and More; then provider and
+ * masked key. Health history and wire values open from More > Details.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -747,6 +748,27 @@ export default function VaultPage() {
         ? "Unlock the vault to add or change keys."
         : undefined;
 
+  // Key counts ride in the vault status row instead of a row of their own.
+  const sealSummary =
+    activeKeys.length > 0 ? (
+      <>
+        <span className="text-xs font-normal text-muted-foreground">
+          {working.toLocaleString()} of {plural(activeKeys.length, "key", "keys")} working
+        </span>
+        {failing.length > 0 ? (
+          <button
+            type="button"
+            onClick={() => scrollToKey(failing[0])}
+            className="inline-flex items-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          >
+            <StatusBadge tone="danger" className="hover:opacity-80">
+              {failing.length.toLocaleString()} need attention
+            </StatusBadge>
+          </button>
+        ) : null}
+      </>
+    ) : null;
+
   function busyKindFor(id: string): RowKind | null {
     const prefix = `row:${id}:`;
     for (const tag of busyTags) {
@@ -761,7 +783,7 @@ export default function VaultPage() {
     <PageContainer>
       <PageHeader
         title="Vault"
-        description="Save your API keys and check that they work."
+        className="mb-5"
         actions={
           keys !== null ? (
             <>
@@ -774,7 +796,11 @@ export default function VaultPage() {
                   {isBusy("all") ? "Testing…" : "Test all"}
                 </Button>
               ) : null}
-              <Button onClick={() => openAdd()} disabled={vaultSealed || providers.length === 0}>
+              <Button
+                variant={vaultSealed ? "outline" : "default"}
+                onClick={() => openAdd()}
+                disabled={vaultSealed || providers.length === 0}
+              >
                 <Plus aria-hidden />
                 Add key
               </Button>
@@ -789,6 +815,7 @@ export default function VaultPage() {
           setSealState(st.sealed);
         }}
         pageShowsSignIn={showSignIn}
+        summary={sealSummary}
       />
 
       {showSignIn ? (
@@ -837,52 +864,23 @@ export default function VaultPage() {
             </p>
           ) : null}
         </div>
-      ) : (
-        <div className="mb-5 space-y-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <StatusBadge tone="neutral" dot={false}>
-              {plural(activeKeys.length, "key", "keys")}
-            </StatusBadge>
-            {working > 0 ? (
-              <StatusBadge tone="success">{working.toLocaleString()} working</StatusBadge>
-            ) : null}
-            {failing.length > 0 ? (
-              <button
-                type="button"
-                onClick={() => scrollToKey(failing[0])}
-                className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-              >
-                <StatusBadge tone="danger" className="hover:opacity-80">
-                  {failing.length.toLocaleString()} need attention
-                </StatusBadge>
-              </button>
-            ) : null}
-          </div>
-          <ClipDropZone
-            onSecret={openAdd}
-            ignoreSecret={clipSecret}
-            knownProviderIds={savableIds}
-            providerNames={providerNames}
-            disabled={vaultSealed}
-            disabledHint={lockedReason}
-          />
-        </div>
-      )}
+      ) : null}
 
       <div aria-live="polite">
         {pageNotice ? <NoticeLine notice={pageNotice} className="mb-4" /> : null}
       </div>
 
       {envCandidates.length > 0 ? (
-        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-info-border bg-info-bg p-4">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-foreground">
-              Found {plural(envCandidates.length, "key", "keys")} on this computer
-            </p>
-            <p className="mt-0.5 text-sm text-muted-foreground">{envNames.join(", ")}</p>
-          </div>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border border-info-border bg-info-bg px-4 py-2.5">
+          <p className="min-w-0 flex-1 text-sm text-foreground">
+            <span className="font-medium">
+              Found {plural(envCandidates.length, "key", "keys")} on this computer:
+            </span>{" "}
+            <span className="text-muted-foreground">{envNames.join(", ")}</span>
+          </p>
           <Button
             variant="outline"
+            size="sm"
             onClick={() => void importEnv()}
             disabled={isBusy("env") || vaultSealed}
           >
@@ -915,7 +913,9 @@ export default function VaultPage() {
                     ›
                   </span>
                   <span className="text-sm font-semibold text-foreground">{info.name}</span>
-                  <span className="text-xs font-normal text-muted-foreground">{info.blurb}</span>
+                  <span className="hidden text-xs font-normal text-muted-foreground sm:inline">
+                    {info.blurb}
+                  </span>
                   <span className="ml-auto text-xs font-normal text-muted-foreground">
                     {group === "old"
                       ? plural(rows.length, "key", "keys")
@@ -977,14 +977,27 @@ export default function VaultPage() {
         })}
       </div>
 
+      {keys !== null && keys.length > 0 ? (
+        <div className="mt-3">
+          <ClipDropZone
+            onSecret={openAdd}
+            ignoreSecret={clipSecret}
+            knownProviderIds={savableIds}
+            providerNames={providerNames}
+            disabled={vaultSealed}
+            disabledHint={lockedReason}
+          />
+        </div>
+      ) : null}
+
       {keys !== null && !hasFreeFallback && freeSuggest ? (
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning-bg p-4">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-foreground">No free backup key</p>
-            <p className="mt-0.5 text-sm text-muted-foreground">
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 rounded-2xl border border-warning-border bg-warning-bg px-4 py-2.5">
+          <p className="min-w-0 flex-1 text-sm text-foreground">
+            <span className="font-medium">No free backup key.</span>{" "}
+            <span className="text-muted-foreground">
               Add a free {freeSuggest.name} key so chat works if paid keys fail.
-            </p>
-          </div>
+            </span>
+          </p>
           {freeSuggest.register_url ? (
             <Button
               variant="outline"
@@ -999,7 +1012,7 @@ export default function VaultPage() {
         </div>
       ) : null}
 
-      <details data-glass className="group mt-6 rounded-2xl border border-border bg-card">
+      <details data-glass className="group mt-4 rounded-2xl border border-border bg-card">
         <summary className="flex cursor-pointer list-none items-center gap-3 rounded-2xl px-4 py-3 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 [&::-webkit-details-marker]:hidden">
           <span aria-hidden className="text-muted-foreground transition-transform group-open:rotate-90">
             ›
@@ -1174,6 +1187,7 @@ function KeyRowItem({
   onRetire: () => void;
   onDelete: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const active = isActive(row);
   const rowBusy = busyKind !== null;
   const off = sealed || rowBusy;
@@ -1191,7 +1205,14 @@ function KeyRowItem({
           ? { kind: "replace", label: "Replace", onClick: onReplace }
           : { kind: "test", label: "Test", onClick: onTest };
 
-  const menu: MenuAction[] = [];
+  const menu: MenuAction[] = [
+    {
+      id: "details",
+      label: expanded ? "Hide details" : "Details",
+      onClick: () => setExpanded((v) => !v),
+      divider: true,
+    },
+  ];
   if (!revealedValue) {
     menu.push({ id: "reveal", label: "Show key", disabled: off, onClick: onReveal });
   }
@@ -1232,39 +1253,78 @@ function KeyRowItem({
   const busyLine = busyKind && busyKind !== primary?.kind ? busyText : null;
 
   return (
-    <li id={`vault-key-${row.id}`} className="border-t border-border px-4 py-3">
-      <div className="flex flex-wrap items-start gap-x-3 gap-y-2">
-        <div className="min-w-0 flex-1 basis-56">
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="break-words text-sm font-medium text-foreground">{row.label}</p>
-            <StatusBadge tone={badgeFor(row).tone}>{badgeFor(row).label}</StatusBadge>
-          </div>
-          <p className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-muted-foreground">
-            <span>{providerName}</span>
-            {revealedValue ? null : (
-              <span className="break-all font-mono">{row.masked_secret || "••••••••"}</span>
-            )}
+    <li id={`vault-key-${row.id}`} className="border-t border-border px-4 py-2.5">
+      {/* Line 1: name, one badge, one action, More. */}
+      <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+          <p className="min-w-0 break-words text-sm font-medium text-foreground">{row.label}</p>
+          <StatusBadge tone={badgeFor(row).tone}>{badgeFor(row).label}</StatusBadge>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          {primary ? (
+            <Button variant="outline" size="sm" disabled={off} onClick={primary.onClick}>
+              {busyKind === primary.kind ? busyText : primary.label}
+            </Button>
+          ) : null}
+          <DropdownMenu actions={menu} triggerAriaLabel={`More actions for ${row.label}`} />
+        </div>
+      </div>
+
+      {/* Line 2: who the key is for and its masked value. */}
+      <p className="mt-0.5 truncate text-xs text-muted-foreground">
+        {providerName}
+        {revealedValue ? null : (
+          <span className="font-mono"> · {row.masked_secret || "••••••••"}</span>
+        )}
+      </p>
+
+      {/* Only when something is happening or wrong. */}
+      <div aria-live="polite">
+        {busyLine || notice || problem ? (
+          <p className="mt-0.5 text-xs">
+            {busyLine ? (
+              <span className="text-muted-foreground">{busyLine} </span>
+            ) : notice ? (
+              <span role="status" className={TONE_CLASS[notice.tone]}>
+                {notice.text}
+                {notice.link ? (
+                  <>
+                    {" "}
+                    <Link
+                      href={notice.link.href}
+                      className="font-medium text-foreground underline underline-offset-2"
+                    >
+                      {notice.link.label}
+                    </Link>
+                  </>
+                ) : null}{" "}
+              </span>
+            ) : null}
+            {problem && problem.text !== notice?.text ? (
+              <span className={TONE_CLASS[problem.tone]}>{problem.text}</span>
+            ) : null}
           </p>
+        ) : null}
+      </div>
 
-          {revealedValue ? (
-            <div className="mt-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
-              <p className="break-all font-mono text-xs text-foreground">{revealedValue}</p>
-              <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
-                <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onCopy}>
-                  Copy
-                </Button>
-                <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onReveal}>
-                  Hide
-                </Button>
-                <span>Hides in 15 seconds.</span>
-              </div>
-            </div>
-          ) : null}
+      {revealedValue ? (
+        <div className="mt-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
+          <p className="break-all font-mono text-xs text-foreground">{revealedValue}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onCopy}>
+              Copy
+            </Button>
+            <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onReveal}>
+              Hide
+            </Button>
+            <span>Hides in 15 seconds.</span>
+          </div>
+        </div>
+      ) : null}
 
-          {problem ? (
-            <p className={`mt-1 text-xs ${TONE_CLASS[problem.tone]}`}>{problem.text}</p>
-          ) : null}
-
+      {/* Opened from More > Details: health history, dates, and wire values. */}
+      {expanded ? (
+        <div className="mt-2 space-y-1.5 rounded-lg border border-border bg-background/60 px-3 py-2 text-xs text-muted-foreground">
           {health && health.samples.length > 0 ? (
             <KeyHealthSpark
               samples={health.samples}
@@ -1272,24 +1332,19 @@ function KeyRowItem({
               p95Ms={health.p95_latency_ms}
             />
           ) : null}
-
-          <div aria-live="polite">
-            {busyLine ? (
-              <p className="mt-1.5 text-xs text-muted-foreground">{busyLine}</p>
-            ) : notice ? (
-              <NoticeLine notice={notice} className="mt-1.5" small />
-            ) : null}
-          </div>
-
+          {added || tested ? (
+            <p>
+              {[added ? `Added ${added}` : null, tested ? `Last test ${tested}` : null]
+                .filter(Boolean)
+                .join(" · ")}
+            </p>
+          ) : null}
           <TechnicalDetails
-            className="mt-1.5"
             rows={[
               ["Provider id", row.provider],
               ["Key id", row.id],
               ["Role", row.role],
               ["Address", row.base_url],
-              ["Added", added],
-              ["Last test", tested],
               [
                 "Answer time",
                 row.last_latency_ms != null ? `${Math.round(row.last_latency_ms)} ms` : null,
@@ -1298,24 +1353,7 @@ function KeyRowItem({
             ]}
           />
         </div>
-
-        <div className="flex flex-wrap items-center gap-1.5">
-          {primary ? (
-            <Button variant="outline" size="sm" disabled={off} onClick={primary.onClick}>
-              {busyKind === primary.kind ? busyText : primary.label}
-            </Button>
-          ) : null}
-          <DropdownMenu
-            actions={menu}
-            trigger={
-              <span className="inline-flex h-8 items-center rounded-lg px-3 text-xs font-medium text-foreground/60 hover:bg-accent hover:text-accent-foreground">
-                More
-                <span className="sr-only"> actions for {row.label}</span>
-              </span>
-            }
-          />
-        </div>
-      </div>
+      ) : null}
     </li>
   );
 }

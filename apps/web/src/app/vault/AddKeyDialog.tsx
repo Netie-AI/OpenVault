@@ -233,8 +233,9 @@ export function AddKeyDialog({
             </div>
             <div className="flex justify-between gap-4">
               <dt className="text-muted-foreground">Role</dt>
-              <dd className="text-right text-foreground" title={KEY_ROLE_INFO[role].blurb}>
+              <dd className="text-right text-foreground">
                 {KEY_ROLE_INFO[role].name}
+                <span className="text-muted-foreground"> · {KEY_ROLE_INFO[role].blurb}</span>
               </dd>
             </div>
           </dl>

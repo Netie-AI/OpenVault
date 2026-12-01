@@ -120,7 +120,7 @@ export default function GrantListPage() {
 
   return (
     <PageContainer>
-      <PageHeader title="App requests" description="Apps on this computer that want their own key." />
+      <PageHeader title="App requests" description="Apps on this computer asking for their own key." />
 
       <div className="max-w-2xl space-y-4">
         {error?.signIn && (
@@ -146,11 +146,7 @@ export default function GrantListPage() {
             </WarningCallout>
           )}
           {loading && <p className="text-sm text-muted-foreground">Loading…</p>}
-          {empty && (
-            <p className="text-sm text-muted-foreground">
-              No apps are waiting. New requests show up here on their own.
-            </p>
-          )}
+          {empty && <p className="text-sm text-muted-foreground">No apps are waiting.</p>}
         </div>
 
         {empty && (
@@ -170,23 +166,18 @@ export default function GrantListPage() {
               const expiry = expiresIn(row.expires_at, now);
               const name = row.client_name || "Unnamed app";
               const showLabel = row.label && row.label !== row.client_name;
+              // One detail line: the app's own label, then the time left.
+              const detail = [showLabel ? row.label : null, expiry].filter(Boolean).join(" · ");
               return (
                 <li key={row.grant_id}>
                   <Link
                     href={`/grant/${encodeURIComponent(row.grant_id)}`}
-                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
+                    className="flex min-h-14 items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
                   >
                     <div className="min-w-0 flex-1">
                       <p className="truncate text-sm font-semibold text-foreground">{name}</p>
-                      {showLabel && (
-                        <p className="truncate text-xs text-muted-foreground">{row.label}</p>
-                      )}
+                      {detail && <p className="truncate text-xs text-muted-foreground">{detail}</p>}
                     </div>
-                    {expiry && (
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {expiry}
-                      </span>
-                    )}
                     <StatusBadge tone="warning">Waiting</StatusBadge>
                     <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   </Link>

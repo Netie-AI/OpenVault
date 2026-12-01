@@ -42,6 +42,8 @@ export function ClipDropZone({
   const [dragOver, setDragOver] = useState(false);
   const [pulsing, setPulsing] = useState(false);
   const [shortcut, setShortcut] = useState("Ctrl+V");
+  // Touch screens have no paste shortcut, so fallbacks point at Add key instead.
+  const [touch, setTouch] = useState(false);
   const lastOffered = useRef<string | null>(null);
   const pulseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -49,7 +51,12 @@ export function ClipDropZone({
     if (typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.userAgent)) {
       setShortcut("Cmd+V");
     }
+    if (typeof window !== "undefined" && window.matchMedia) {
+      setTouch(window.matchMedia("(pointer: coarse)").matches);
+    }
   }, []);
+
+  const fallback = touch ? "Use Add key and paste it there." : `Press ${shortcut} instead.`;
 
   const pulseOnce = useCallback(() => {
     setPulsing(true);
@@ -109,7 +116,7 @@ export function ClipDropZone({
     if (disabled) return;
     try {
       if (!navigator.clipboard?.readText) {
-        setHint(`This browser cannot read the clipboard. Press ${shortcut} instead.`);
+        setHint(`This browser cannot read the clipboard. ${fallback}`);
         return;
       }
       const text = await navigator.clipboard.readText();
@@ -123,7 +130,7 @@ export function ClipDropZone({
       }
     } catch {
       setChip(null);
-      setHint(`The browser blocked the clipboard. Press ${shortcut} instead.`);
+      setHint(`The browser blocked the clipboard. ${fallback}`);
     }
   }
 
@@ -138,15 +145,25 @@ export function ClipDropZone({
     setChip(null);
   }
 
-  const lead = disabled
-    ? disabledHint
-    : hero
-      ? `Copy a key, then press ${shortcut} or drop it here.`
-      : `Copied a key? Press ${shortcut} or drop it here.`;
+  // The shortcut and drop wording is hidden on touch screens, which have neither.
+  const lead = disabled ? (
+    disabledHint
+  ) : hero ? (
+    <>
+      Copy a key, then{" "}
+      <span className="pointer-coarse:hidden">press {shortcut} or drop it here.</span>
+      <span className="hidden pointer-coarse:inline">tap Paste key.</span>
+    </>
+  ) : (
+    <>
+      Copied a key?
+      <span className="pointer-coarse:hidden"> Press {shortcut} or drop it here.</span>
+    </>
+  );
 
   const pasteButton = (
     <Button
-      variant="outline"
+      variant={hero ? "outline" : "ghost"}
       size="sm"
       onClick={() => void pasteFromClipboard()}
       disabled={disabled}
@@ -171,7 +188,7 @@ export function ClipDropZone({
       className={
         (hero
           ? "ov-clipdrop rounded-2xl border-2 border-dashed px-5 py-10 text-center sm:px-6 "
-          : "ov-clipdrop flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-2.5 text-sm ") +
+          : "ov-clipdrop flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-xl border border-dashed px-4 py-1.5 text-sm ") +
         (dragOver ? "border-foreground bg-accent/40 " : "border-border ") +
         "outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       }
@@ -198,8 +215,8 @@ export function ClipDropZone({
           <div className="min-w-0 flex-1">
             <p className="text-sm text-muted-foreground">{lead}</p>
             <div role="status" aria-live="polite">
-              {chip ? <p className="mt-1 text-xs text-foreground">{chip}</p> : null}
-              {hint ? <p className="mt-1 text-xs text-warning">{hint}</p> : null}
+              {chip ? <p className="text-xs text-foreground">{chip}</p> : null}
+              {hint ? <p className="text-xs text-warning">{hint}</p> : null}
             </div>
           </div>
           {pasteButton}

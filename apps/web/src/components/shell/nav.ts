@@ -81,7 +81,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     icon: Settings,
     pages: [
       { href: "/settings", label: "Settings", hint: "App defaults" },
-      { href: "/system", label: "System", hint: "Hardware, connections, plans" },
+      { href: "/system", label: "System", hint: "Network access and plans" },
       { href: "/detect", label: "Device health", hint: "Disk and hardware" },
     ],
   },

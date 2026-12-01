@@ -237,7 +237,15 @@ button {
   main input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"]) {
     min-height: 44px;
   }
-  main button:not([role="switch"]) {
+  main button:not([role="switch"]),
+  main a[href]:has(> svg:only-child) {
     min-width: 44px;
+  }
+  /* Icon-only links (open the provider's site) get the same target. */
+  main a[href]:has(> svg:only-child) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
   }
 }

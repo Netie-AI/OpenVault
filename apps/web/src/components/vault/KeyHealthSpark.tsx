@@ -55,9 +55,9 @@ export function KeyHealthSpark({
     : "Not enough checks yet.";
 
   return (
-    <div className="mt-2 flex flex-col gap-1">
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       {dots.length > 0 ? (
-        <div className="flex h-3 items-end justify-start gap-0.5" aria-hidden>
+        <div className="flex h-3 shrink-0 items-end justify-start gap-0.5" aria-hidden>
           {dots.map((s, i) => (
             <span
               key={`${s.t}-${i}`}

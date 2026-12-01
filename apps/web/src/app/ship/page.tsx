@@ -3,10 +3,9 @@
 import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { Check, Copy, ExternalLink, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
+import { ExternalLink, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
 import {
   LONG_TIMEOUT_MS,
-  apiFetch,
   apiGet,
   apiPost,
   isApiError,
@@ -20,7 +19,6 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { WarningCallout } from "@/components/ui/WarningCallout";
 import { frameworks } from "@/lib/frameworks";
 import { cn } from "@/lib/utils";
 
@@ -62,20 +60,10 @@ type TargetCard = {
   needs?: string[];
 };
 
-type GitHubStatus = {
-  connected?: boolean;
-  mode?: string;
-  login?: string | null;
-  scopes?: string[];
-  detail?: string;
-};
-
 type Notice = { tone: "info" | "success" | "danger"; text: string } | null;
 
 /** What the page is busy with, so the right button can say so. */
 type Task = "folder" | "zip" | "detect" | "host" | "deploy";
-
-type GhTask = "connect" | "save" | "remove";
 
 const TARGET_LABEL: Record<string, string> = {
   spaceship_ftp: "Spaceship",
@@ -102,7 +90,7 @@ type NextStep = {
   links?: Array<{ href: string; label: string; external?: boolean }>;
 };
 
-const KEYS_LINK = { href: "/keys", label: "Open Keys" };
+const KEYS_LINK = { href: "/keys", label: "Add keys" };
 const CLOUDFLARE_TOKEN_LINK = {
   href: "https://dash.cloudflare.com/profile/api-tokens",
   label: "Create Cloudflare token",
@@ -270,20 +258,7 @@ export default function ShipPage() {
   const [dragOver, setDragOver] = useState(false);
   const busy = phase !== null;
 
-  const [gh, setGh] = useState<GitHubStatus | null>(null);
-  const [ghLoading, setGhLoading] = useState(true);
-  const [ghTask, setGhTask] = useState<GhTask | null>(null);
-  const [ghNotice, setGhNotice] = useState<Notice>(null);
-  const [ghNeedsAdmin, setGhNeedsAdmin] = useState(false);
-  const [ghCommand, setGhCommand] = useState("");
-  const [copied, setCopied] = useState(false);
-  const [pat, setPat] = useState("");
-  const [confirmRemove, setConfirmRemove] = useState(false);
-  const ghBusy = ghTask !== null;
-
   const zipInputRef = useRef<HTMLInputElement>(null);
-  /** The token action a sign-in should retry. */
-  const ghRetryRef = useRef<GhTask | null>(null);
   /** The path we last ran detection for; pressing Check folder again on it must not redo it. */
   const detectedPathRef = useRef("");
   /** Once the user picks a host we stop replacing it with our suggestion. */
@@ -302,142 +277,9 @@ export default function ShipPage() {
     }
   }, []);
 
-  const loadGitHub = useCallback(async () => {
-    setGhLoading(true);
-    setGhNotice(null);
-    setGhNeedsAdmin(false);
-    setConfirmRemove(false);
-    try {
-      const data = await apiGet<GitHubStatus>("/api/ship/github/status", { timeoutMs: 30_000 });
-      setGh(data);
-    } catch (e) {
-      setGh(null);
-      setGhNotice({ tone: "danger", text: `Couldn't check GitHub. ${describeError(e)}` });
-    } finally {
-      setGhLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
     void loadTargets();
-    void loadGitHub();
-  }, [loadTargets, loadGitHub]);
-
-  async function connectGhCli() {
-    setGhTask("connect");
-    setGhNotice(null);
-    setGhNeedsAdmin(false);
-    try {
-      const out = await apiPost<{ ok?: boolean; command?: string; error?: string }>(
-        "/api/ship/github/connect",
-        {},
-        { timeoutMs: 60_000 },
-      );
-      if (out.ok && out.command) {
-        setGhCommand(out.command);
-        setGhNotice({
-          tone: "info",
-          text: "Run this in a terminal, sign in to GitHub in the browser, then press Check again.",
-        });
-      } else {
-        setGhCommand("");
-        const missing = (out.error || "").toLowerCase().includes("not found");
-        setGhNotice({
-          tone: "danger",
-          text: missing
-            ? "The GitHub CLI is not installed. Install it from cli.github.com, or paste a token below."
-            : `Couldn't start GitHub sign-in. ${out.error || "Try again."}`,
-        });
-      }
-    } catch (e) {
-      setGhNotice({ tone: "danger", text: describeError(e) });
-    } finally {
-      setGhTask(null);
-    }
-  }
-
-  async function copyCommand() {
-    try {
-      await navigator.clipboard.writeText(ghCommand);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setCopied(false);
-      setGhNotice({ tone: "danger", text: "Couldn't copy. Select the command and copy it by hand." });
-    }
-  }
-
-  function ghActionError(e: unknown, task: GhTask, action: string) {
-    if (isApiError(e) && e.status === 401) {
-      ghRetryRef.current = task;
-      setGhNeedsAdmin(true);
-      return;
-    }
-    if (isApiError(e) && e.status === 403) {
-      setGhNotice({
-        tone: "danger",
-        text: `Couldn't ${action}: the vault is locked. Unlock it in Keys, then try again.`,
-      });
-      return;
-    }
-    if (isApiError(e) && e.status === 400) {
-      setGhNotice({ tone: "danger", text: `GitHub rejected that token: ${e.message}` });
-      return;
-    }
-    setGhNotice({ tone: "danger", text: `Couldn't ${action}. ${describeError(e)}` });
-  }
-
-  async function saveGhPat() {
-    if (!pat.trim()) {
-      setGhNotice({ tone: "danger", text: "Paste a GitHub token first." });
-      return;
-    }
-    setGhTask("save");
-    setGhNotice(null);
-    setGhNeedsAdmin(false);
-    try {
-      const out = await apiPost<GitHubStatus>("/api/ship/github/pat", {
-        token: pat.trim(),
-        note: "openvault-ui",
-      });
-      setPat("");
-      setGh(out);
-      setGhCommand("");
-      setGhNotice(
-        out.connected
-          ? { tone: "success", text: `Saved. Connected as ${out.login || "your account"}.` }
-          : { tone: "danger", text: "Saved, but GitHub rejected the token. Check it and try again." },
-      );
-    } catch (e) {
-      ghActionError(e, "save", "save the token");
-    } finally {
-      setGhTask(null);
-    }
-  }
-
-  async function clearGhPat() {
-    setConfirmRemove(false);
-    setGhTask("remove");
-    setGhNotice(null);
-    setGhNeedsAdmin(false);
-    try {
-      const out = await apiFetch<GitHubStatus>("/api/ship/github/pat", { method: "DELETE" });
-      setGh(out);
-      setGhNotice({ tone: "success", text: "Token removed." });
-    } catch (e) {
-      ghActionError(e, "remove", "remove the token");
-    } finally {
-      setGhTask(null);
-    }
-  }
-
-  function afterGhSignIn() {
-    setGhNeedsAdmin(false);
-    const retry = ghRetryRef.current;
-    ghRetryRef.current = null;
-    if (retry === "save") void saveGhPat();
-    else if (retry === "remove") void clearGhPat();
-  }
+  }, [loadTargets]);
 
   async function runPreflight(nextTarget: string): Promise<void> {
     setHostErr("");
@@ -694,8 +536,12 @@ export default function ShipPage() {
   const targetLabel = TARGET_LABEL[target] || chips.find((c) => c.id === target)?.title || target;
   const practice = preflight ? preflight.real_publish === false : target === "local_demo";
   const next = nextStep(target, preflight?.blocker);
-  const ghSealed = !gh?.connected && /sealed/i.test(gh?.detail || "");
   const task = phase?.task;
+  // One filled button at a time: Choose folder until a project is found, then Deploy.
+  const deployLeads = Boolean(stack);
+  const stackLine = stack
+    ? [appTypeName(stack), CATEGORY_TEXT[stack.category || ""]].filter(Boolean).join(" · ")
+    : "";
 
   let deployHint = "";
   if (!stack) deployHint = path.trim() ? "Press Check folder first." : "Choose a project first.";
@@ -706,15 +552,15 @@ export default function ShipPage() {
 
   return (
     <PageContainer>
-      <PageHeader title="Ship" description="Put a project from this computer online." />
+      <PageHeader title="Deploy" />
 
-      <div className="space-y-6">
+      <div className="space-y-4">
         <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card">
           {/* 1. Project */}
           <Step
             n={1}
             title="Project"
-            hint="Choose a folder, or upload or drop a .zip."
+            hint="Choose a folder or upload a .zip."
             className={cn("rounded-t-2xl", dragOver && "ring-2 ring-inset ring-ring/40")}
             onDragOver={(e) => {
               if (busy) return;
@@ -731,7 +577,7 @@ export default function ShipPage() {
             }}
           >
             <div className="flex flex-wrap gap-2">
-              <Button onClick={() => void pickFolder()} disabled={busy}>
+              <Button variant={deployLeads ? "outline" : "default"} onClick={() => void pickFolder()} disabled={busy}>
                 {task === "folder" ? <Spin /> : <FolderOpen />}
                 {task === "folder" ? "Choosing..." : "Choose folder"}
               </Button>
@@ -793,30 +639,16 @@ export default function ShipPage() {
             <NoticeLine notice={projectNotice} />
 
             {stack ? (
-              <div className="mt-4">
-                <div className="flex flex-wrap items-center gap-2">
+              <div className="mt-4 space-y-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <StatusBadge tone="success">Found</StatusBadge>
-                  {zipName ? <span className="text-xs text-muted-foreground">From {zipName}</span> : null}
+                  <span className="min-w-0 truncate text-sm text-foreground">{stackLine}</span>
                 </div>
-                <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
-                  <div>
-                    <dt className="text-xs text-muted-foreground">App</dt>
-                    <dd className="font-medium text-foreground">{appTypeName(stack)}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs text-muted-foreground">Kind</dt>
-                    <dd className="font-medium text-foreground">
-                      {CATEGORY_TEXT[stack.category || ""] || "Not sure"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-xs text-muted-foreground">Build</dt>
-                    <dd className="break-all font-mono text-xs text-foreground">
-                      {stack.build_command || <span className="font-sans text-sm">None needed</span>}
-                    </dd>
-                  </div>
-                </dl>
-                <TechnicalDetails className="mt-3" value={stack} />
+                {zipName ? <p className="truncate text-xs text-muted-foreground">From {zipName}</p> : null}
+                <TechnicalDetails
+                  rows={[["Build command", stack.build_command || "None needed"]]}
+                  value={stack}
+                />
               </div>
             ) : null}
           </Step>
@@ -955,22 +787,21 @@ export default function ShipPage() {
 
           {/* 3. Deploy */}
           <Step n={3} title="Deploy" hint={deployHint} className="rounded-b-2xl">
-            <div className="space-y-2">
-              <Label htmlFor="ship-host">Web address (optional)</Label>
+            <Label htmlFor="ship-host">Web address (optional)</Label>
+            <div className="mt-2 flex flex-wrap gap-2 sm:flex-nowrap">
               <Input
                 id="ship-host"
                 value={hostname}
                 onChange={(e) => setHostname(e.target.value)}
                 placeholder="app.yourdomain.com"
                 disabled={busy}
-                aria-describedby="ship-host-hint"
+                className="min-w-0"
               />
-              <p id="ship-host-hint" className="text-xs text-muted-foreground">
-                Leave empty to use the host&apos;s address.
-              </p>
-            </div>
-            <div className="mt-4">
-              <Button disabled={busy || !stack || !ready} onClick={() => void deploy()}>
+              <Button
+                variant={deployLeads ? "default" : "outline"}
+                disabled={busy || !stack || !ready}
+                onClick={() => void deploy()}
+              >
                 {task === "deploy" ? <Spin /> : <Rocket />}
                 {task === "deploy" ? "Deploying..." : "Deploy"}
               </Button>
@@ -996,166 +827,16 @@ export default function ShipPage() {
           </Step>
         </div>
 
-        {/* GitHub (optional) */}
-        <section
-          data-glass
-          aria-labelledby="ship-github"
-          className="rounded-2xl border border-border bg-card p-5 sm:p-6"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <h2 id="ship-github" className="text-sm font-semibold text-foreground">
-                GitHub
-              </h2>
-              <p className="mt-0.5 text-sm text-muted-foreground">
-                Optional. Lets Ship add a deploy workflow to your repos.
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2" aria-live="polite">
-              {ghLoading ? (
-                <StatusBadge tone="muted">Checking...</StatusBadge>
-              ) : gh?.connected ? (
-                <StatusBadge tone="success">Connected as {gh.login || "your account"}</StatusBadge>
-              ) : ghSealed ? (
-                <StatusBadge tone="warning">Locked</StatusBadge>
-              ) : (
-                <StatusBadge tone="muted">Not connected</StatusBadge>
-              )}
-              <Button variant="ghost" size="sm" disabled={ghBusy || ghLoading} onClick={() => void loadGitHub()}>
-                {ghLoading ? "Checking..." : "Check again"}
-              </Button>
-            </div>
-          </div>
-
-          {!ghLoading && gh?.connected ? (
-            gh.mode === "pat" ? (
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <p className="text-sm text-muted-foreground">Uses a saved token.</p>
-                {confirmRemove ? (
-                  <>
-                    <span className="text-sm text-foreground">Remove the saved token?</span>
-                    <Button variant="destructive" size="sm" disabled={ghBusy} onClick={() => void clearGhPat()}>
-                      Remove
-                    </Button>
-                    <Button variant="ghost" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(false)}>
-                      Cancel
-                    </Button>
-                  </>
-                ) : (
-                  <Button variant="outline" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(true)}>
-                    {ghTask === "remove" ? <Spin /> : null}
-                    {ghTask === "remove" ? "Removing..." : "Remove token"}
-                  </Button>
-                )}
-              </div>
-            ) : gh.mode === "env" ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                Uses a token from this computer&apos;s settings. Remove it there and restart OpenVault
-                to disconnect.
-              </p>
-            ) : gh.mode === "gh_cli" ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                Signed in with the GitHub CLI. To sign out, run{" "}
-                <code className="rounded bg-muted px-1 text-foreground">gh auth logout</code>.
-              </p>
-            ) : null
-          ) : null}
-
-          {!ghLoading && ghSealed ? (
-            <WarningCallout
-              className="mt-4"
-              title="Unlock to use your saved token"
-              description="The vault is locked. GitHub CLI sign-in still works."
-              actions={
-                <Button asChild variant="outline" size="sm">
-                  <Link href="/keys">Open Keys</Link>
-                </Button>
-              }
-            />
-          ) : null}
-
-          {!ghLoading && !gh?.connected ? (
-            <div className="mt-4 space-y-4">
-              <div>
-                <Button disabled={ghBusy} onClick={() => void connectGhCli()}>
-                  {ghTask === "connect" ? <Spin /> : null}
-                  {ghTask === "connect" ? "Starting..." : "Sign in with GitHub CLI"}
-                </Button>
-                {ghCommand ? (
-                  <div className="mt-3 flex items-start gap-2 rounded-xl bg-muted/50 p-3">
-                    <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
-                      {ghCommand}
-                    </code>
-                    <Button variant="ghost" size="sm" onClick={() => void copyCommand()}>
-                      {copied ? <Check /> : <Copy />}
-                      {copied ? "Copied" : "Copy"}
-                    </Button>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="gh-pat">Or paste a GitHub token</Label>
-                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
-                  <Input
-                    id="gh-pat"
-                    type="password"
-                    autoComplete="off"
-                    value={pat}
-                    onChange={(e) => setPat(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && pat.trim() && !ghBusy) void saveGhPat();
-                    }}
-                    placeholder="github_pat_..."
-                    disabled={ghBusy}
-                    aria-describedby="gh-pat-hint"
-                    className="min-w-0"
-                  />
-                  <Button variant="outline" disabled={ghBusy || !pat.trim()} onClick={() => void saveGhPat()}>
-                    {ghTask === "save" ? <Spin /> : null}
-                    {ghTask === "save" ? "Saving..." : "Save token"}
-                  </Button>
-                </div>
-                <p id="gh-pat-hint" className="text-xs text-muted-foreground">
-                  Create one at{" "}
-                  <a
-                    className="rounded text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-                    href="https://github.com/settings/tokens?type=beta"
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    github.com/settings/tokens
-                  </a>{" "}
-                  with repo and workflow access.
-                </p>
-              </div>
-            </div>
-          ) : null}
-
-          {ghNeedsAdmin ? (
-            <AdminRequiredNotice
-              className="mt-4"
-              title="Sign in to change your GitHub token"
-              message="Saving or removing a token needs a signed-in browser. GitHub CLI sign-in does not."
-              onSignedIn={afterGhSignIn}
-            />
-          ) : null}
-          <NoticeLine notice={ghNotice} />
-
-          {gh ? (
-            <TechnicalDetails
-              className="mt-4"
-              value={{
-                mode: gh.mode,
-                login: gh.login,
-                scopes: gh.scopes,
-                detail: gh.detail,
-                token_from:
-                  gh.mode === "env" ? "GITHUB_TOKEN, GH_TOKEN or OPENVAULT_GITHUB_TOKEN" : undefined,
-              }}
-            />
-          ) : null}
-        </section>
+        <p className="px-1 text-sm text-muted-foreground">
+          GitHub sign-in and auto-deploy are in{" "}
+          <Link
+            href="/ship/cicd"
+            className="rounded text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+          >
+            Deploy plans
+          </Link>
+          .
+        </p>
       </div>
     </PageContainer>
   );

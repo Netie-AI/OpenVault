@@ -4,7 +4,8 @@
  * /tool/register: pick a provider, open its sign-up page, then save the key.
  *
  * Remembers which provider the user clicked (registerIntent), opens the catalog
- * register_url in a new tab, then sends them to Keys to save the key.
+ * register_url in a new tab, then sends them to Add keys to save the key.
+ * Part of the "Add keys" tab, so the page title matches that tab.
  */
 
 import { Suspense, useEffect, useMemo, useState } from "react";
@@ -58,15 +59,29 @@ function describeLoadError(e: unknown): string {
   return "Could not load providers. Try again in a moment.";
 }
 
-function Badges({ row, recommended = false }: { row: RegisterRow; recommended?: boolean }) {
+function Badges({ row }: { row: RegisterRow }) {
   const tier = tierLabel(row.tier);
   return (
     <>
-      {recommended ? <StatusBadge tone="info">Start here</StatusBadge> : null}
       {tier ? <StatusBadge tone="neutral" dot={false}>{tier}</StatusBadge> : null}
       {row.spendable ? null : <StatusBadge tone="neutral">Not used for answers</StatusBadge>}
     </>
   );
+}
+
+/**
+ * The one badge a list row shows. "Free" is left off: this page is for free
+ * keys, so that badge would sit on almost every row and say nothing.
+ */
+function ListBadge({ row, recommended }: { row: RegisterRow; recommended: boolean }) {
+  if (recommended) return <StatusBadge tone="info">Start here</StatusBadge>;
+  if (!row.spendable) return <StatusBadge tone="neutral">Not used for answers</StatusBadge>;
+  const tier = row.tier === "freemium" ? "" : tierLabel(row.tier);
+  return tier ? (
+    <StatusBadge tone="neutral" dot={false}>
+      {tier}
+    </StatusBadge>
+  ) : null;
 }
 
 function RegisterInner() {
@@ -145,10 +160,7 @@ function RegisterInner() {
 
   return (
     <PageContainer>
-      <PageHeader
-        title="Get a free key"
-        description="Make a free account with a provider, then save its key here."
-      />
+      <PageHeader title="Add keys" description="Pick a provider, make a free account, save its key." />
 
       <div aria-live="polite">
         {loading ? <p className="mb-4 text-sm text-muted-foreground">Loading…</p> : null}
@@ -188,27 +200,22 @@ function RegisterInner() {
       ) : null}
 
       {showList && catalog.length > 0 ? (
-        <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        <ul
+          data-glass
+          aria-label="Providers"
+          className="max-w-2xl divide-y divide-border rounded-2xl border border-border bg-card"
+        >
           {catalog.map((p) => {
             const recommended = p.provider === RECOMMENDED;
             const name = displayName(p.name);
             const local = p.tier === "local";
             return (
-              <li
-                key={p.provider}
-                data-glass
-                className="flex h-full flex-col gap-3 rounded-2xl border border-border bg-card p-4"
-              >
-                <p className="text-sm font-semibold text-foreground">{name}</p>
-                <div className="flex flex-1 flex-wrap content-start gap-1.5">
-                  <Badges row={p} recommended={recommended} />
+              <li key={p.provider} className="flex items-center gap-3 px-4 py-2.5">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
+                  <p className="min-w-0 text-sm font-medium text-foreground">{name}</p>
+                  <ListBadge row={p} recommended={recommended} />
                 </div>
-                <Button
-                  asChild
-                  className="self-start"
-                  size="sm"
-                  variant={recommended ? "default" : "outline"}
-                >
+                <Button asChild className="shrink-0" size="sm" variant="outline">
                   <Link
                     href={`/tool/register?provider=${encodeURIComponent(p.provider)}`}
                     aria-label={local ? `Set up ${name}` : `Get key for ${name}`}
@@ -231,17 +238,28 @@ function RegisterInner() {
             <ArrowLeft className="size-4" aria-hidden />
             All providers
           </Link>
-          <section data-glass className="space-y-4 rounded-2xl border border-border bg-card p-6">
-            <div className="space-y-2">
+          <section
+            data-glass
+            className="space-y-4 rounded-2xl border border-border bg-card p-4 sm:p-6"
+          >
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <h2 className="text-lg font-semibold text-foreground">{displayName(row.name)}</h2>
-              <div className="flex flex-wrap gap-1.5">
-                <Badges row={row} />
-              </div>
+              <Badges row={row} />
             </div>
-            <p className="text-sm text-muted-foreground">
-              {isLocal
-                ? "No account needed. Install it, then come back."
-                : "Make an account, copy your key, then save it here."}
+            <p className="text-sm text-muted-foreground" aria-live="polite">
+              {!row.register_url ? (
+                <span id="register-no-link">This provider has no sign-up link.</span>
+              ) : opened ? (
+                isLocal ? (
+                  "Opened in a new tab."
+                ) : (
+                  "Opened in a new tab. Copy your key, then press Save key."
+                )
+              ) : isLocal ? (
+                "No account needed. Install it, then come back."
+              ) : (
+                "Make an account, copy your key, then save it here."
+              )}
             </p>
             <div className="flex flex-wrap gap-2">
               {row.register_url ? (
@@ -265,20 +283,9 @@ function RegisterInner() {
                 </Button>
               )}
               <Button asChild variant="outline">
-                <Link href={installHref}>{isLocal ? "Go to Keys" : "Save key"}</Link>
+                <Link href={installHref}>{isLocal ? "Go to Add keys" : "Save key"}</Link>
               </Button>
             </div>
-            <p className="text-sm text-muted-foreground" aria-live="polite">
-              {!row.register_url ? (
-                <span id="register-no-link">This provider has no sign-up link.</span>
-              ) : opened ? (
-                isLocal ? (
-                  "Opened in a new tab."
-                ) : (
-                  "Opened in a new tab. Copy your key, then press Save key."
-                )
-              ) : null}
-            </p>
             <TechnicalDetails
               rows={[
                 ["Provider id", row.provider],

@@ -353,7 +353,7 @@ export default function PeersPage() {
   return (
     <PageContainer>
       <PageHeader
-        title="Peers"
+        title="Connections"
         description="Apps on this computer that work with OpenVault."
         actions={
           <Button onClick={() => void load()} disabled={checking || busyDeciding}>
@@ -396,7 +396,7 @@ export default function PeersPage() {
             aria-label={pendingHandshakes.length > 0 ? undefined : "Approvals"}
             aria-labelledby={pendingHandshakes.length > 0 ? "approve-title" : undefined}
             className={cn(
-              "rounded-2xl border bg-card p-5",
+              "rounded-2xl border bg-card p-4 sm:p-5",
               pendingHandshakes.length > 0 ? "border-warning-border" : "border-border",
             )}
           >
@@ -431,17 +431,19 @@ export default function PeersPage() {
                   return (
                     <li
                       key={hs.request_id}
-                      className="flex flex-col gap-3 py-3 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 py-3 last:pb-0"
                     >
-                      <div className="min-w-0">
-                        <p className="text-sm font-medium text-foreground">{name}</p>
+                      <div className="min-w-0 flex-[1_1_10rem]">
+                        {/* Not truncated: the full name is what you approve. */}
+                        <p className="break-words text-sm font-medium text-foreground">{name}</p>
                         {hs.name && hs.name !== name && (
                           <p className="break-words text-xs text-muted-foreground">{hs.name}</p>
                         )}
                       </div>
-                      <div className="flex shrink-0 flex-wrap gap-2">
+                      <div className="flex shrink-0 gap-2">
                         <Button
                           size="sm"
+                          variant="outline"
                           disabled={disabled}
                           onClick={() => void decideHandshake(hs, true)}
                         >
@@ -449,7 +451,7 @@ export default function PeersPage() {
                         </Button>
                         <Button
                           size="sm"
-                          variant="outline"
+                          variant="ghost"
                           disabled={disabled}
                           onClick={() => void decideHandshake(hs, false)}
                         >
@@ -468,20 +470,14 @@ export default function PeersPage() {
           <section
             data-glass
             aria-labelledby="apps-title"
-            className="rounded-2xl border border-border bg-card p-5"
+            className="rounded-2xl border border-border bg-card p-4 sm:p-5"
           >
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 id="apps-title" className="text-base font-semibold text-foreground">
-                {summary.total === 0
-                  ? "No other apps found"
-                  : `${summary.connected} of ${summary.total} apps connected`}
-              </h2>
-              {summary.total > 0 && (
-                <StatusBadge tone={allSet ? "success" : "warning"}>
-                  {allSet ? "All set" : "Needs attention"}
-                </StatusBadge>
-              )}
-            </div>
+            {/* The count says it; the next-step line below says what to do. */}
+            <h2 id="apps-title" className="text-base font-semibold text-foreground">
+              {summary.total === 0
+                ? "No other apps found"
+                : `${summary.connected} of ${summary.total} apps connected`}
+            </h2>
             <p aria-live="polite" className="mt-1 text-sm text-muted-foreground">
               {nextStep()}
             </p>
@@ -493,29 +489,14 @@ export default function PeersPage() {
                   const hasPending = pendingHandshakes.some((hs) => hs.peer_kind === peer.kind);
                   const view = describePeer(peer, optional, hasPending);
                   return (
-                    <li key={peer.key} className="py-3 last:pb-0">
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0">
-                          <h3 className="break-words text-sm font-medium text-foreground">
-                            {displayName(peer.kind, peer.name)}
-                          </h3>
-                          <p className="mt-0.5 text-sm text-muted-foreground">{view.line}</p>
-                          {peer.kind !== "openvault" && (
-                            <p className="text-xs text-muted-foreground">
-                              {formatSeen(peer.last_seen)}
-                            </p>
-                          )}
-                        </div>
-                        <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
+                    <li key={peer.key} className="flex items-start justify-between gap-3 py-3 last:pb-0">
+                      <div className="min-w-0">
+                        <h3 className="truncate text-sm font-medium text-foreground">
+                          {displayName(peer.kind, peer.name)}
+                        </h3>
+                        <p className="text-sm text-muted-foreground">{view.line}</p>
                       </div>
-                      <TechnicalDetails
-                        className="mt-2"
-                        rows={[
-                          ["Name", peer.name],
-                          ["Address", peer.base_url],
-                          ["Last check", peer.detail],
-                        ]}
-                      />
+                      <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
                     </li>
                   );
                 })}
@@ -524,11 +505,28 @@ export default function PeersPage() {
           </section>
         )}
 
-        {data && Object.keys(env).length > 0 && (
-          <TechnicalDetails
-            summary="Settings other apps use"
-            rows={Object.entries(env).map(([key, value]) => [key, value] as const)}
-          />
+        {/* One collapsed block for every app's address, last check and the shared settings. */}
+        {data && (peers.length > 0 || Object.keys(env).length > 0) && (
+          <TechnicalDetails>
+            {peers.map((peer) => (
+              <TechnicalDetails
+                key={peer.key}
+                defaultOpen
+                summary={displayName(peer.kind, peer.name)}
+                rows={[
+                  ["Name", peer.name],
+                  ["Address", peer.base_url],
+                  ["Last seen", peer.kind === "openvault" ? null : formatSeen(peer.last_seen)],
+                  ["Last check", peer.detail],
+                ]}
+              />
+            ))}
+            <TechnicalDetails
+              defaultOpen
+              summary="Settings other apps use"
+              rows={Object.entries(env).map(([key, value]) => [key, value] as const)}
+            />
+          </TechnicalDetails>
         )}
       </div>
     </PageContainer>
