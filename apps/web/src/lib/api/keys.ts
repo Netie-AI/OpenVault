@@ -9,15 +9,30 @@
  * mapping of the backend routes rather than hiding that inference.
  */
 
+import { looksLikeSitePasswordKey } from "@/lib/vault/inferProvider";
 import {
   apiDelete,
   apiFetch,
   apiGet,
   apiPatch,
   apiPost,
+  ApiError,
   isApiError,
   LONG_TIMEOUT_MS,
 } from "./client";
+
+const SITE_HOP_REFUSE =
+  "site passwords go to POST /api/secrets/passwords, not /api/keys";
+
+function refuseSiteHop(method: string, url: string): never {
+  throw new ApiError({
+    kind: "http",
+    status: 400,
+    method,
+    url,
+    message: SITE_HOP_REFUSE,
+  });
+}
 
 export type KeyRole = "primary" | "backup" | "cheap" | "free";
 export const KEY_ROLES: readonly KeyRole[] = ["primary", "backup", "cheap", "free"];
@@ -241,7 +256,9 @@ export interface EnvCandidate {
 
 export async function listKeys(signal?: AbortSignal): Promise<KeyRow[]> {
   const data = await apiGet<{ keys?: KeyRow[] }>("/api/keys", { signal });
-  return data.keys ?? [];
+  return (data.keys ?? []).filter(
+    (key) => !looksLikeSitePasswordKey(key.label, key.provider, key.base_url || ""),
+  );
 }
 
 export interface KeyHealthSample {
@@ -284,10 +301,23 @@ export interface CreateKeyInput {
 }
 
 export function createKey(input: CreateKeyInput): Promise<KeyRow> {
+  if (looksLikeSitePasswordKey(input.label, input.provider, input.base_url || "")) {
+    refuseSiteHop("POST", "/api/keys");
+  }
   return apiPost<KeyRow>("/api/keys", input);
 }
 
 export function updateKey(id: string, patch: Partial<CreateKeyInput> & { enabled?: boolean }) {
+  if (
+    typeof patch.label === "string" &&
+    looksLikeSitePasswordKey(
+      patch.label,
+      patch.provider ?? "custom",
+      patch.base_url ?? "",
+    )
+  ) {
+    refuseSiteHop("PATCH", `/api/keys/${encodeURIComponent(id)}`);
+  }
   return apiPatch<KeyRow>(`/api/keys/${encodeURIComponent(id)}`, patch);
 }
 
@@ -324,6 +354,39 @@ export function precheckKey(id: string): Promise<{
 
 export function precheckAll(): Promise<unknown> {
   return apiPost("/api/keys/precheck-all", undefined, { timeoutMs: LONG_TIMEOUT_MS });
+}
+
+export interface SitePasswordCandidates {
+  dry_run: true;
+  candidates: { key_ref: string; label: string }[];
+  inactive: { key_ref: string; label: string }[];
+  count: number;
+}
+
+export interface SitePasswordMigrateResult {
+  ok?: boolean;
+  migrated?: number;
+  remaining_site_keys?: number;
+  /** Revoked / rotated / compromised hops left in place, not migrated. */
+  skipped_inactive?: number;
+  conflicts?: number;
+}
+
+/** What a site-password move would touch. Reads labels only; never decrypts. */
+export function listSitePasswordHops(signal?: AbortSignal): Promise<SitePasswordCandidates> {
+  return apiPost("/api/vault/migrate-site-passwords", { dry_run: true }, { signal });
+}
+
+/**
+ * Move SITE_/password hops into secrets. Only from an explicit click with a
+ * confirm: the backend refuses without the confirm header. Never on page load.
+ */
+export function migrateSitePasswords(): Promise<SitePasswordMigrateResult> {
+  return apiPost(
+    "/api/vault/migrate-site-passwords",
+    { dry_run: false },
+    { headers: { "X-OpenVault-Confirm": "migrate" } },
+  );
 }
 
 /**
