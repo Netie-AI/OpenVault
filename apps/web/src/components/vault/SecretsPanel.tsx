@@ -1,9 +1,11 @@
 "use client";
 
 /**
- * Passwords and payment cards over `/api/secrets*`.
+ * Passwords, sign-in codes (TOTP) and payment cards over `/api/secrets*`.
  *
  * Masks in the list; reveal only on click (cleared after a short window).
+ * A TOTP row never calls `/reveal` (the backend refuses the seed): it asks
+ * `/current-code` for the six digits instead.
  * No CVV field: the backend refuses CVV with 400 and that refusal must stay visible.
  * Sealed vault: parent shows VaultSealBar; this panel only disables mutate.
  * Every `/api/secrets*` route needs a signed-in browser (or the admin token
@@ -23,7 +25,9 @@ import { needsAdminToken, vaultErrorText, wasAborted } from "@/lib/api/keys";
 import {
   createCard,
   createPassword,
+  createTotp,
   deleteSecret,
+  fetchCurrentTotpCode,
   listSecrets,
   revealSecretValue,
   revokeSecret,
@@ -34,7 +38,7 @@ import {
 
 const REVEAL_TTL_MS = 15_000;
 
-type CreateMode = "password" | "card" | null;
+type CreateMode = "password" | "totp" | "card" | null;
 type Tone = "ok" | "error" | "info";
 type Notice = { tone: Tone; text: string };
 type ConfirmTarget = { kind: "delete" | "retire"; row: SecretRow } | null;
@@ -123,6 +127,13 @@ export function SecretsPanel({
   const [pwUser, setPwUser] = useState("");
   const [pwUrl, setPwUrl] = useState("");
   const [pwSecret, setPwSecret] = useState("");
+
+  // Sign-in code form: the seed is never listed after save
+  const [totpLabel, setTotpLabel] = useState("");
+  const [totpUser, setTotpUser] = useState("");
+  const [totpUrl, setTotpUrl] = useState("");
+  const [totpSeed, setTotpSeed] = useState("");
+  const [filter, setFilter] = useState("");
 
   // Card form: no CVV
   const [cardLabel, setCardLabel] = useState("");
@@ -242,8 +253,13 @@ export function SecretsPanel({
     setBusy(`reveal-${row.id}`);
     noteFor(row.id, null);
     try {
-      const { secret } = await revealSecretValue(row.id);
-      showValue(row.id, secret);
+      if (row.kind === "totp") {
+        const { code } = await fetchCurrentTotpCode(row.id);
+        showValue(row.id, code);
+      } else {
+        const { secret } = await revealSecretValue(row.id);
+        showValue(row.id, secret);
+      }
     } catch (err) {
       noteFor(row.id, { tone: "error", text: failed(err, "Could not show this item. Try again.") });
     } finally {
@@ -270,6 +286,10 @@ export function SecretsPanel({
     setPwUser("");
     setPwUrl("");
     setPwSecret("");
+    setTotpLabel("");
+    setTotpUser("");
+    setTotpUrl("");
+    setTotpSeed("");
     setCardLabel("");
     setCardPan("");
     setCardHolder("");
@@ -298,6 +318,26 @@ export function SecretsPanel({
       await refresh().catch(() => setReloadTick((n) => n + 1));
     } catch (err) {
       setFormError(failed(err, "Could not save the password. Try again."));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function submitTotp() {
+    setBusy("create-totp");
+    setFormError("");
+    try {
+      await createTotp({
+        label: totpLabel.trim(),
+        seed: totpSeed.trim(),
+        username: totpUser.trim() || undefined,
+        url: totpUrl.trim() || undefined,
+      });
+      closeCreate();
+      setNotice({ tone: "ok", text: "Sign-in code saved." });
+      await refresh().catch(() => setReloadTick((n) => n + 1));
+    } catch (err) {
+      setFormError(failed(err, "Could not save the sign-in code."));
     } finally {
       setBusy(null);
     }
@@ -341,12 +381,14 @@ export function SecretsPanel({
     try {
       if (row.kind === "password") {
         await rotateSecret(row.id, { new_password: rotateValue });
-      } else {
+      } else if (row.kind === "payment_card") {
         await rotateSecret(row.id, {
           new_pan: digitsOnly(rotateValue),
           exp_month: rotateMonth ? Number(rotateMonth) : undefined,
           exp_year: rotateYear ? Number(rotateYear) : undefined,
         });
+      } else {
+        throw new Error("A sign-in code is replaced by saving a new one.");
       }
       setRotateTarget(null);
       setRotateValue("");
@@ -379,11 +421,16 @@ export function SecretsPanel({
     setCreateMode(mode);
   }
 
-  const passwords = (secrets ?? []).filter((s) => s.kind === "password");
-  const cards = (secrets ?? []).filter((s) => s.kind === "payment_card");
+  const q = filter.trim().toLowerCase();
+  const matches = (s: SecretRow) =>
+    !q || [s.label, s.username, s.url].some((v) => (v || "").toLowerCase().includes(q));
+  const passwords = (secrets ?? []).filter((s) => s.kind === "password" && matches(s));
+  const totps = (secrets ?? []).filter((s) => s.kind === "totp" && matches(s));
+  const cards = (secrets ?? []).filter((s) => s.kind === "payment_card" && matches(s));
   const addDisabled = sealed || adminNeeded || secrets === null;
 
   const pwValid = Boolean(pwLabel.trim() && pwSecret);
+  const totpValid = Boolean(totpLabel.trim() && totpSeed.trim());
   const cardErrors = {
     pan: cardNumberError(cardPan),
     month: monthError(cardMonth),
@@ -417,7 +464,7 @@ export function SecretsPanel({
   const confirmBusy = confirm != null && busy === confirm.row.id;
   const rotateBusy = rotateTarget != null && busy === `rotate-${rotateTarget.id}`;
   // A dialog stays open while it saves, so a failure is shown in it, not lost.
-  const createBusy = busy === "create-pw" || busy === "create-card";
+  const createBusy = busy === "create-pw" || busy === "create-card" || busy === "create-totp";
   const closeCreateIfIdle = () => {
     if (!createBusy) closeCreate();
   };
@@ -436,6 +483,16 @@ export function SecretsPanel({
 
       {sealState === true ? (
         <p className="text-sm text-muted-foreground">Unlock the vault to add or show items.</p>
+      ) : null}
+
+      {(secrets?.length ?? 0) > 8 ? (
+        <Input
+          aria-label="Filter passwords, sign-in codes and cards"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          placeholder="Filter by name, username or website"
+          autoComplete="off"
+        />
       ) : null}
 
       {notice ? (
@@ -483,6 +540,14 @@ export function SecretsPanel({
             {...groupProps}
           />
           <SecretGroup
+            title="Sign-in codes"
+            addLabel="Add sign-in code"
+            empty="No sign-in codes yet."
+            rows={totps}
+            onAdd={() => openCreate("totp")}
+            {...groupProps}
+          />
+          <SecretGroup
             title="Payment cards"
             addLabel="Add card"
             empty="No cards yet."
@@ -513,6 +578,37 @@ export function SecretsPanel({
             </Button>
             <Button type="submit" disabled={busy === "create-pw" || !pwValid}>
               {busy === "create-pw" ? "Saving…" : "Save password"}
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      <Modal isOpen={createMode === "totp"} onClose={closeCreateIfIdle} maxWidth="28rem" minWidth="min(20rem, 92vw)">
+        <form
+          className="space-y-4 p-1"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (totpValid && busy !== "create-totp") void submitTotp();
+          }}
+        >
+          <div>
+            <h3 className="text-base font-semibold text-foreground">Add sign-in code</h3>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Paste the setup key or otpauth:// link from the site&apos;s two-step sign-in page.
+              Show gives the current code; the setup key is never shown again.
+            </p>
+          </div>
+          <Field id="totp-label" label="Name" value={totpLabel} onChange={setTotpLabel} required placeholder="GitHub" />
+          <Field id="totp-user" label="Username or email" value={totpUser} onChange={setTotpUser} />
+          <Field id="totp-url" label="Website" value={totpUrl} onChange={setTotpUrl} inputMode="url" placeholder="https://example.com" />
+          <Field id="totp-seed" label="Setup key" value={totpSeed} onChange={setTotpSeed} type="password" required />
+          {formError ? <p role="alert" className="text-sm text-destructive">{formError}</p> : null}
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="ghost" disabled={createBusy} onClick={closeCreate}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={busy === "create-totp" || !totpValid}>
+              {busy === "create-totp" ? "Saving…" : "Save sign-in code"}
             </Button>
           </div>
         </form>
@@ -753,7 +849,7 @@ function Field({
 
 /** Short facts under a row's name, shown side by side instead of joined with dots. */
 function rowFacts(row: SecretRow): string[] {
-  if (row.kind === "password") {
+  if (row.kind !== "payment_card") {
     return [row.username || "No username", row.url].filter(Boolean);
   }
   const brand =
@@ -818,13 +914,19 @@ function SecretGroup({
             const shown = revealed[row.id];
             const note = rowNotice[row.id];
             const rowBusy = busy === row.id;
+            const isTotp = row.kind === "totp";
             const menu: MenuAction[] = [
-              {
-                id: "replace",
-                label: "Replace…",
-                disabled: !active || rowBusy,
-                onClick: () => onRotate(row),
-              },
+              // A sign-in code has no Replace: save a new one instead.
+              ...(isTotp
+                ? []
+                : [
+                    {
+                      id: "replace",
+                      label: "Replace…",
+                      disabled: !active || rowBusy,
+                      onClick: () => onRotate(row),
+                    },
+                  ]),
               {
                 id: "retire",
                 label: "Retire…",
@@ -864,7 +966,9 @@ function SecretGroup({
                       <Button variant="ghost" size="sm" onClick={() => onCopy(row)}>
                         Copy
                       </Button>
-                      <span className="text-[11px] text-muted-foreground">Hides in {REVEAL_TTL_MS / 1000} s</span>
+                      <span className="text-[11px] text-muted-foreground">
+                        {isTotp ? "Current code. " : ""}Hides in {REVEAL_TTL_MS / 1000} s
+                      </span>
                     </div>
                   ) : (
                     <p className="mt-0.5 font-mono text-xs text-muted-foreground">{row.masked || "••••••••"}</p>
@@ -882,7 +986,13 @@ function SecretGroup({
                     disabled={sealed || busy === `reveal-${row.id}`}
                     onClick={() => onReveal(row)}
                   >
-                    {busy === `reveal-${row.id}` ? "Showing…" : shown ? "Hide" : "Show"}
+                    {busy === `reveal-${row.id}`
+                      ? "Showing…"
+                      : shown
+                        ? "Hide"
+                        : isTotp
+                          ? "Show code"
+                          : "Show"}
                   </Button>
                   <DropdownMenu
                     actions={menu}

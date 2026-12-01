@@ -149,6 +149,21 @@ test("a session lasts thirty days and dies when the admin token changes", () => 
   assert.equal(value.includes(TOKEN), false);
 });
 
+test("a code or session with a non-canonical timestamp is refused", () => {
+  const now = 1_800_000_000;
+  for (const [mint, check] of [
+    [mintLoginCode, verifyLoginCode],
+    [mintSessionValue, verifySessionValue],
+  ] as const) {
+    const good = mint(TOKEN, now);
+    const [ts, mac] = good.split(".");
+    assert.equal(check(good, TOKEN, now), true);
+    // Same number, same MAC, different spelling.
+    assert.equal(check(`0${ts}.${mac}`, TOKEN, now), false);
+    assert.equal(check(`00${ts}.${mac}`, TOKEN, now), false);
+  }
+});
+
 test("a pasted token must match exactly", () => {
   assert.equal(pastedTokenMatches(TOKEN, TOKEN), true);
   for (const pasted of ["", `${TOKEN}x`, TOKEN.slice(1), TOKEN.toUpperCase(), ` ${TOKEN}`]) {

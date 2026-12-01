@@ -459,7 +459,7 @@ export function VaultSealBar({
   );
 
   return (
-    <div className="mb-6 space-y-3">
+    <div className={cn("mb-6 space-y-3", sealed && "sticky top-topbar z-20")}>
       <div data-glass className="rounded-2xl border border-border bg-card">
         {!status && !loadError ? (
           <StatusRow tone="neutral" badge="Checking" />

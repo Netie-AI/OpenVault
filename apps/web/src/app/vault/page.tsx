@@ -12,6 +12,10 @@
  *    real provider probe returned: "unknown" is displayed as not tested rather
  *    than optimistically as fine. Empty vaults show a paste zone, not role dots.
  *
+ * Old installs kept website passwords in the key list (SITE_* labels). The key
+ * list no longer shows them; the page counts them and moves them into Passwords
+ * only after a click and a confirm, never on load.
+ *
  * Before this browser signs in, only the seal status and unlock work from this
  * page. The key list and every other action answer 401, so the page shows the
  * sign-in box once, up front, instead of failing row by row.
@@ -39,6 +43,8 @@ import {
   ingestEnv,
   listKeys,
   listProviders,
+  listSitePasswordHops,
+  migrateSitePasswords,
   needsAdminToken,
   precheckAll,
   precheckKey,
@@ -153,8 +159,21 @@ function providerInSentence(provider: string, name: string): string {
   return provider === "custom" ? "this provider" : name;
 }
 
+/** A LiteLLM key points at a proxy on this computer; the usual failure is that it is not running. */
+function litellmDown(key: KeyRow): boolean {
+  if (key.provider !== "litellm") return false;
+  const err = key.last_error || "";
+  return !key.enabled || /not running on :4000|all connection attempts failed/i.test(err);
+}
+
 /** What the last test means for a person, in place of "HTTP 401". */
 function problemText(key: KeyRow, name: string): { tone: Tone; text: string } | null {
+  if (isActive(key) && litellmDown(key)) {
+    return {
+      tone: "info",
+      text: "The LiteLLM proxy on this computer is not running (port 4000). Start it, then test again.",
+    };
+  }
   if (!isActive(key) || !key.enabled) return null;
   const who = providerInSentence(key.provider, name);
   const Who = who.charAt(0).toUpperCase() + who.slice(1);
@@ -259,6 +278,7 @@ export default function VaultPage() {
   const [rotateValue, setRotateValue] = useState("");
   const [rotateError, setRotateError] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
+  const [sitePasswordHops, setSitePasswordHops] = useState(0);
   const sealReported = useRef(false);
   const revealTimers = useRef<Map<string, number>>(new Map());
   const toastTimer = useRef<number | null>(null);
@@ -353,6 +373,15 @@ export default function VaultPage() {
         if (!ac.signal.aborted && !sealReported.current) setSealState(st.sealed);
       } catch {
         /* VaultSealBar shows its own message */
+      }
+    })();
+    void (async () => {
+      // Count only. Moving changes custody, so it waits for a click and a confirm.
+      try {
+        const found = await listSitePasswordHops(ac.signal);
+        if (!ac.signal.aborted) setSitePasswordHops(found.count);
+      } catch {
+        /* older API: the key list still hides SITE_* rows in the browser */
       }
     })();
     void (async () => {
@@ -693,6 +722,38 @@ export default function VaultPage() {
     }
   }
 
+  async function moveSitePasswords() {
+    // Moving changes where the passwords live, so it always asks first.
+    const ok = window.confirm(
+      `Move ${plural(sitePasswordHops, "password", "passwords")} to Passwords? ` +
+        "If a different password already has the same name, that one stays where it is.",
+    );
+    if (!ok) return;
+    startBusy("site-passwords");
+    setPageNotice(null);
+    try {
+      const result = await migrateSitePasswords();
+      const moved = result.migrated ?? 0;
+      const kept = result.conflicts ?? 0;
+      try {
+        setSitePasswordHops((await listSitePasswordHops()).count);
+      } catch {
+        setSitePasswordHops(0);
+      }
+      await refreshList().catch(() => undefined);
+      setPageNotice({
+        tone: "ok",
+        text: kept
+          ? `Moved ${plural(moved, "password", "passwords")} to Passwords. ${plural(kept, "was", "were")} kept where ${kept === 1 ? "it was" : "they were"}: a different password already has that name.`
+          : `Moved ${plural(moved, "password", "passwords")} to Passwords.`,
+      });
+    } catch (err) {
+      setPageNotice({ tone: "error", text: failed(err, "Could not move the passwords.") });
+    } finally {
+      endBusy("site-passwords");
+    }
+  }
+
   function scrollToKey(key: KeyRow) {
     setCollapsed((c) => ({ ...c, [groupOf(key)]: false }));
     window.setTimeout(() => {
@@ -887,6 +948,33 @@ export default function VaultPage() {
             disabled={isBusy("env") || vaultSealed}
           >
             {isBusy("env") ? "Saving…" : "Save keys"}
+          </Button>
+        </div>
+      ) : null}
+
+      {sitePasswordHops > 0 ? (
+        <div
+          data-glass
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-info-border bg-info-bg p-4"
+        >
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-foreground">
+              {plural(
+                sitePasswordHops,
+                "website password is saved as a key",
+                "website passwords are saved as keys",
+              )}
+            </p>
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              They belong under Passwords below. Moving them keeps them encrypted.
+            </p>
+          </div>
+          <Button
+            onClick={() => void moveSitePasswords()}
+            disabled={isBusy("site-passwords") || vaultSealed}
+            title={vaultSealed ? "Unlock the vault first" : undefined}
+          >
+            {isBusy("site-passwords") ? "Moving…" : "Move to Passwords"}
           </Button>
         </div>
       ) : null}

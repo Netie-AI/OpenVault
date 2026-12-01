@@ -28,7 +28,7 @@ CF_MODELS_405_WARN = (
 _ACCOUNT_ID_RE = re.compile(r"^[A-Fa-f0-9]{32}$")
 _PASSWORD_ENV_RE = re.compile(r"(?:^|_)(PASSWORD|PASSWD)$")
 _SITE_ENV_RE = re.compile(r"^SITE_")
-_PASSWORD_LABEL_RE = re.compile(r"(PASSWORD|PASSWD)|^SITE_", re.I)
+_LABEL_SEPARATORS_RE = re.compile(r"[\s\-.]+")
 
 
 def _catalog_base(provider_id: str, fallback: str) -> str:
@@ -206,7 +206,13 @@ def looks_like_site_password_key(*, label: str, provider: str, base_url: str) ->
         return False
     if provider != "custom":
         return False
-    return bool(_PASSWORD_LABEL_RE.search((label or "").strip()))
+    # Anchored like ``is_password_env_key``: SITE_* or *_PASSWORD / *_PASSWD.
+    # A label that merely contains "password" (``passwordless-gateway hop``) is
+    # an LLM hop and stays one. Spaces, dashes and dots count as ``_``.
+    key = _LABEL_SEPARATORS_RE.sub("_", (label or "").strip()).upper()
+    if not key:
+        return False
+    return bool(_SITE_ENV_RE.match(key) or _PASSWORD_ENV_RE.search(key))
 
 
 def key_matches_onboard(record: KeyRecord, item: FreeKeyOnboard) -> bool:
