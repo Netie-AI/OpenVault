@@ -302,7 +302,7 @@ def main() -> int:
             )
             if mock.post.await_count != before_bad:
                 _fail("bad-policy-upstream", 503, "stub was called")
-            reported = _need("policy", client.get("/api/system/tenant/policy"), 200)
+            reported = _need("policy", client.get("/api/system/tenant/policy", headers=admin), 200)
             if not reported.get("policy_error"):
                 _fail("policy-error", 200, "bad file was not reported")
             os.environ.pop("OV_SEAT_POLICY", None)
