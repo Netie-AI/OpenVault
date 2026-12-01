@@ -12,12 +12,11 @@ import {
 } from "./headers";
 import {
   applyLoopbackAdminHeader,
-  hostHeaderIsLoopback,
-  isLoopbackVaultBootstrap,
+  loopbackAdminAllowed,
   readLocalAdminToken,
 } from "./loopbackVaultAdmin";
 import { classifyRequestPeerLocality } from "./peerStamp";
-import { isLocalOnlyPath, isLoopbackHost } from "./routeGuard";
+import { isLocalOnlyPath } from "./routeGuard";
 import type { AuthOutcome, RouteClassification } from "./types";
 
 export interface AuthzPipelineOptions {
@@ -160,20 +159,17 @@ export async function runAuthzPipeline(
   // The URL host alone is not a gate: `next start -H 127.0.0.1` builds it from
   // the bind address, so it is loopback for a DNS-rebinding request too. The raw
   // Host header must also be loopback. A spoofed X-Forwarded-For must not load
-  // the admin file.
-  const hostHeader = request.headers.get("host");
-  if (
-    isLoopbackHost(request.nextUrl.hostname) &&
-    hostHeaderIsLoopback(hostHeader) &&
-    isLoopbackVaultBootstrap(method, pathname)
-  ) {
-    applyLoopbackAdminHeader(requestHeaders, {
-      method,
-      pathname,
-      urlHost: request.nextUrl.hostname,
-      hostHeader,
-      token: readLocalAdminToken(),
-    });
+  // the admin file. Key saves also need Origin to be this console's origin.
+  const attach = {
+    method,
+    pathname,
+    urlHost: request.nextUrl.hostname,
+    hostHeader: request.headers.get("host"),
+    origin: request.headers.get("origin"),
+    fetchSite: request.headers.get("sec-fetch-site"),
+  };
+  if (loopbackAdminAllowed(attach)) {
+    applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() });
   }
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });

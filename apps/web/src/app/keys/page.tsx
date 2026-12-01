@@ -15,7 +15,7 @@
  * OpenMW/tests/test_key_ui.py reads this file's source to lock it.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -23,10 +23,12 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Tabs, type TabDef } from "@/components/ui/Tabs";
-import { apiPost, isApiError } from "@/lib/api/client";
+import { apiPost } from "@/lib/api/client";
 import { createKey, listRoutePacks, type RoutePack } from "@/lib/api/keys";
 import { guessByokProvider, honestByokLabel } from "@/keys/byok";
+import { keyActionError } from "@/keys/errors";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
+import { looksLikeSitePasswordKey } from "@/lib/vault/inferProvider";
 import { FreeKeysWizard } from "./FreeKeysWizard";
 
 type KeyPath = "subscribe" | "byok" | "free" | "operator";
@@ -51,6 +53,7 @@ const PROVIDER_ID_BY_NAME: Record<string, string> = {
   "cortex api key": "cortex",
   cortex: "cortex",
   anthropic: "anthropic",
+  claude: "anthropic",
   openrouter: "openrouter",
   groq: "groq",
   "hugging face": "huggingface",
@@ -100,10 +103,13 @@ export default function KeysPage() {
   const [focusProvider, setFocusProvider] = useState("");
   const [sealed, setSealed] = useState(true);
 
-  useEffect(() => {
-    setPath(pathFromHash(window.location.hash));
+  useLayoutEffect(() => {
+    const apply = () => setPath(pathFromHash(window.location.hash));
+    apply();
     const q = new URLSearchParams(window.location.search).get("provider");
     if (q) setFocusProvider(q);
+    window.addEventListener("hashchange", apply);
+    return () => window.removeEventListener("hashchange", apply);
   }, []);
 
   useEffect(() => {
@@ -126,7 +132,7 @@ export default function KeysPage() {
       setIssued(res.token ?? "");
       setSubscribeMsg("Issued a Cortex API key. Copy it now.");
     } catch (err) {
-      setSubscribeMsg(isApiError(err) ? err.message : "Could not issue a Cortex API key");
+      setSubscribeMsg(keyActionError(err, "Could not issue a Cortex API key"));
     } finally {
       setBusy(null);
     }
@@ -167,13 +173,17 @@ export default function KeysPage() {
     const guess = guessByokProvider(secret);
     const label = typed || guess.displayName || "Brought key";
     const provider = typed ? providerIdFromName(typed) : (guess.providerId ?? FALLBACK_PROVIDER);
+    if (looksLikeSitePasswordKey(label, provider, "")) {
+      setByokMsg("Site passwords belong on /vault (Add password), not as an LLM hop.");
+      return;
+    }
     setBusy("byok");
     try {
       await createKey({ label, provider, secret, role: "backup" });
       setByokMsg(`Stored as ${label}`);
       setByokSecret("");
     } catch (err) {
-      setByokMsg(isApiError(err) ? err.message : "Could not store that key");
+      setByokMsg(keyActionError(err, "Could not store that key"));
     } finally {
       setBusy(null);
     }
