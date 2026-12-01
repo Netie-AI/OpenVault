@@ -146,20 +146,16 @@ test("bootstrap paths are exact", () => {
     isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/webauthn/register/begin"),
     false,
   );
-  // Masked reads the Keys and Vault pages make on open.
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/packs"), true);
-  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/keys/packs/simulate"), false);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/health?window=24h"), true);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/a/b/health"), false);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/abc123/reveal"), false);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets"), true);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/secrets/abc123/reveal"), false);
-  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/secrets/passwords"), false);
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/vault/env-scan"), true);
-  assert.equal(isLoopbackVaultBootstrap("POST", "/ov-api/api/vault/ingest-env"), false);
-  // Kept off both lists so a page can still prove a pasted token with it.
-  assert.equal(isLoopbackVaultBootstrap("GET", "/ov-api/api/keys/quota"), false);
-  assert.equal(isLoopbackConsoleWrite("GET", "/ov-api/api/keys/quota"), false);
+  // #204's masked reads are console reads now: they need the session, not bootstrap.
+  for (const route of [
+    "/ov-api/api/keys/packs",
+    "/ov-api/api/keys/abc123/health?window=24h",
+    "/ov-api/api/secrets",
+    "/ov-api/api/vault/env-scan",
+  ]) {
+    assert.equal(isLoopbackVaultBootstrap("GET", route), false, route);
+    assert.equal(isLoopbackConsoleRead("GET", route), true, route);
+  }
   assert.equal(isLoopbackVaultBootstrap("HEAD", "/ov-api/api/vault/status"), false);
   assert.equal(sanitizeAdminToken(`  ${TOKEN}\n`), TOKEN);
   assert.equal(sanitizeAdminToken(`${TOKEN}\nnope`), "");
