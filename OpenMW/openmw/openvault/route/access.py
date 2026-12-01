@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from openmw.openvault.paths import ensure_home
+from openmw.openvault.peers_io import mesh_lock, operator_url, read_text
 from openmw.openvault.ship.gate import GateAction, GateDecision, check_gate
 from openmw.openvault.vault.fallback import FallbackManager
 from openmw.openvault.vault.store import KeyVault
@@ -123,7 +124,8 @@ def _netie_kb_base_url() -> str:
 def _default_mesh() -> _MeshRecord:
     """Same four peers a missing mesh file produces, without writing the file."""
     ov_port = int(os.environ.get("OPENVAULT_PORT", "5000"))
-    openide = os.environ.get("OPENIDE_URL", "http://127.0.0.1:8765")
+    # The running app's own URLs win over the env, as in local_mesh (#189).
+    openide = operator_url("openide") or os.environ.get("OPENIDE_URL", "http://127.0.0.1:8765")
     rust = os.environ.get("OPENVAULT_RUST_URL", "http://127.0.0.1:5055")
     now = time.time()
     state = _MeshRecord()
@@ -139,7 +141,7 @@ def _default_mesh() -> _MeshRecord:
     state.peers["cortex"] = _PeerRecord(
         kind="cortex",
         name="Cortex / Netie Engine",
-        base_url=_cortex_base_url(),
+        base_url=operator_url("cortex") or _cortex_base_url(),
         status="unknown",
     )
     state.peers["openide"] = _PeerRecord(
@@ -160,9 +162,12 @@ def _default_mesh() -> _MeshRecord:
 def _load_mesh_view() -> _MeshRecord:
     """Read peer fields already on disk. A missing file stays the default view."""
     path = ensure_home() / _MESH_FILE
-    if not path.is_file():
-        return _default_mesh()
-    raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    # Under the mesh lock: on Windows an open reader makes an operator's save
+    # fail, and a read during a replace can fail too.
+    with mesh_lock():
+        if not path.is_file():
+            return _default_mesh()
+        raw: Any = json.loads(read_text(path))
     state = _MeshRecord(updated_at=float(raw.get("updated_at", time.time())))
     for key, row in raw.get("peers", {}).items():
         state.peers[str(key)] = _PeerRecord(**row)

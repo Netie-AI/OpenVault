@@ -7,6 +7,9 @@ POST /api/access/resolve and CORTEX_URL in the connect pack.
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,8 +21,10 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from openmw.openvault import peers_io
 from openmw.openvault.app import create_app
 from openmw.openvault.mesh import local_mesh as mesh
+from openmw.openvault.route import access
 from openmw.openvault.vault.admin_token import admin_headers
 from openmw.openvault.vault.crypto import Seal
 from openmw.openvault.vault.store import KeyVault
@@ -313,3 +318,146 @@ def test_pending_reply_has_no_peer_and_a_second_decide_is_409(app: FastAPI) -> N
     again = client.post(url, json={"approve": True}, headers=admin_headers())
     assert again.status_code == 409
     assert _cortex_location(client).startswith(_CORTEX)
+
+
+# -- review round 3: Windows saves, the app's own URLs, the self peer ---------
+
+
+def test_a_busy_mesh_file_is_retried_and_no_tmp_file_is_left(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows refuses os.replace while another handle has the target open.
+    real_replace = os.replace
+    refusals = {"left": 3}
+
+    def busy(src: Any, dst: Any) -> None:
+        if str(dst).endswith("local_mesh.json") and refusals["left"]:
+            refusals["left"] -= 1
+            raise PermissionError(13, "file in use")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(peers_io.os, "replace", busy)
+    monkeypatch.setattr(peers_io, "REPLACE_BACKOFF_S", 0.0)
+    client = _client(app)
+    req_id = _handshake(client, _ROGUE).json()["handshake"]["request_id"]
+    refusals["left"] = 3
+    res = client.post(
+        f"/api/local/handshake/{req_id}/decide", json={"approve": True}, headers=admin_headers()
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["handshake"]["status"] == "approved"
+    assert refusals["left"] == 0
+    assert _cortex_location(client).startswith(_ROGUE)
+    home = mesh.mesh_path().parent
+    assert not list(home.glob("*.tmp"))
+
+    refusals["left"] = peers_io.REPLACE_ATTEMPTS
+    with pytest.raises(PermissionError):
+        mesh.save_mesh(mesh.load_mesh())
+    assert not list(home.glob("*.tmp"))
+
+
+def test_readers_and_saves_do_not_collide(app: FastAPI, no_probe: None) -> None:
+    mesh.save_mesh(mesh.load_mesh())
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def read() -> None:
+        while not stop.is_set():
+            try:
+                access._load_mesh_view()
+                mesh.build_connect_pack()
+            except BaseException as exc:
+                errors.append(exc)
+                return
+
+    readers = [threading.Thread(target=read) for _ in range(2)]
+    for t in readers:
+        t.start()
+    try:
+        for _ in range(60):
+            mesh.refresh_mesh()
+    except BaseException as exc:
+        errors.append(exc)
+    finally:
+        stop.set()
+        for t in readers:
+            t.join()
+    assert errors == []
+
+
+_FLAG_CORTEX = "http://127.0.0.1:8099"
+
+
+def _flag_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
+    home = tmp_path / "ovhome"
+    monkeypatch.setenv("OPENVAULT_HOME", str(home))
+    monkeypatch.delenv("CORTEX_URL", raising=False)  # the --cortex-url flow
+    monkeypatch.delenv("OPENVAULT_REQUIRE_API_KEY", raising=False)
+    vault = KeyVault(db_path=home / "keys.db", seal=Seal(Fernet.generate_key()))
+    return create_app(
+        vault=vault, mock_health=True, enable_precheck_loop=False, cortex_url=_FLAG_CORTEX
+    )
+
+
+@pytest.mark.parametrize("old_file", [True, False])
+def test_the_cortex_url_the_app_was_given_is_the_operator_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, old_file: bool
+) -> None:
+    app = _flag_app(tmp_path, monkeypatch)
+    if old_file:
+        # The laptop shape before #189: cortex approved at the flag URL. The
+        # probe says it is down, and it is still the operator's Cortex.
+        mesh.mesh_path().parent.mkdir(parents=True, exist_ok=True)
+        row = {"kind": "cortex", "name": "Cortex", "base_url": _FLAG_CORTEX}
+        peers = {"cortex": {**row, "status": "approved", "approved": True}}
+        mesh.mesh_path().write_text(json.dumps({"peers": peers}), encoding="utf-8")
+        up = False
+    else:
+        up = True  # a fresh install: the refresh approves the flag URL
+    monkeypatch.setattr(mesh, "_probe_url", lambda url, paths, timeout_s=2.0: (up, "stub"))
+    with TestClient(app, client=("127.0.0.1", 5555)) as client:
+        assert _cortex_location(client).startswith(_FLAG_CORTEX)
+        pack = client.post("/api/local/connect-pack").json()
+        assert pack["env"]["CORTEX_URL"] == _FLAG_CORTEX
+        assert pack["cortex"]["base_url"] == _FLAG_CORTEX
+        assert pack["cortex"]["approved"] is True
+        assert pack["cortex"]["status"] == ("online" if up else "offline")
+        # A handshake still cannot move it.
+        _handshake(client, _ROGUE)
+        assert _cortex_location(client).startswith(_FLAG_CORTEX)
+    # The app's URLs last only while it runs.
+    assert mesh.default_mesh().peers["cortex"].base_url == mesh.DEFAULT_CORTEX_URL
+
+
+def test_openvault_is_never_announced_or_approved(app: FastAPI, no_probe: None) -> None:
+    client = _client(app)
+    before = client.post("/api/local/connect-pack").json()["openvault"]["base_url"]
+    self_url = "http://127.0.0.1:6999"
+    res = client.post(
+        "/api/local/handshake",
+        json={"peer_kind": "openvault", "name": "me?", "base_url": self_url},
+        headers=admin_headers(),  # the admin auto-approve path
+    )
+    assert res.status_code == 422
+    # A file from an older build can still hold a pending openvault request.
+    state = mesh.load_mesh()
+    state.handshakes["oldself"] = mesh.HandshakeRequest(
+        request_id="oldself",
+        peer_kind="openvault",
+        name="me?",
+        base_url=self_url,
+        capabilities=[],
+        created_at=time.time(),
+    )
+    mesh.save_mesh(state)
+    url = "/api/local/handshake/oldself/decide"
+    assert client.post(url, json={"approve": True}, headers=admin_headers()).status_code == 422
+    pack = client.post("/api/local/connect-pack").json()
+    assert pack["openvault"]["base_url"] == before
+    assert pack["env"]["OPENVAULT_URL"] == before
+    assert "6999" not in json.dumps(pack)
+    assert "6999" not in mesh.connect_pack_path().read_text(encoding="utf-8")
+    # A reject clears it without touching the self peer.
+    assert client.post(url, json={"approve": False}, headers=admin_headers()).status_code == 200
+    assert "6999" not in json.dumps(client.post("/api/local/connect-pack").json())

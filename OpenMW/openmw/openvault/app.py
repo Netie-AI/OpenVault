@@ -34,6 +34,7 @@ from openmw.openvault.mesh.cortex_client import CortexClient
 from openmw.openvault.mesh.local_mesh import (
     OPENIDE_DEFAULT_URL,
     HandshakeDecidedError,
+    SelfPeerError,
     announce_peer,
     build_connect_pack,
     cortex_base_url,
@@ -52,6 +53,7 @@ from openmw.openvault.mesh.orchestration import (
 )
 from openmw.openvault.mesh.slots import list_slots
 from openmw.openvault.observe.path import bottleneck_payload, observe_path_payload
+from openmw.openvault.peers_io import operator_urls
 from openmw.openvault.route.access import (
     AccessIntent,
     AccessKind,
@@ -1342,7 +1344,16 @@ def create_app(
     chat_task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
+        # OpenVault#189: the URLs this app was given (--cortex-url and the
+        # rest) are the operator's defaults while it runs, for approval,
+        # migration and what the pack and resolve advertise.
+        with operator_urls({"cortex": cortex_url, "openide": openide_url}):
+            async with _mesh_lifespan(app_):
+                yield
+
+    @asynccontextmanager
+    async def _mesh_lifespan(_app: FastAPI) -> AsyncIterator[None]:
         with mesh_lock():
             mesh = load_mesh()
             mesh.peers["cortex"].base_url = cortex_url.rstrip("/")
@@ -1573,13 +1584,18 @@ def create_app(
         # caller's auto_approve is ignored; the operator decides.
         _require_loopback(request, "mesh handshake")
         presented = (request.headers.get(ADMIN_HEADER) or "").strip()
-        return announce_peer(
-            peer_kind=body.peer_kind,
-            name=body.name,
-            base_url=body.base_url,
-            capabilities=body.capabilities,
-            admin=bool(presented) and admin_token_matches(presented),
-        )
+        try:
+            return announce_peer(
+                peer_kind=body.peer_kind,
+                name=body.name,
+                base_url=body.base_url,
+                capabilities=body.capabilities,
+                admin=bool(presented) and admin_token_matches(presented),
+            )
+        except SelfPeerError as exc:
+            raise HTTPException(
+                status_code=422, detail="openvault is this process; it is not announced"
+            ) from exc
 
     @app.post("/api/local/handshake/{request_id}/decide")
     def local_handshake_decide(
@@ -1593,6 +1609,10 @@ def create_app(
             raise HTTPException(status_code=404, detail="handshake not found") from exc
         except HandshakeDecidedError as exc:
             raise HTTPException(status_code=409, detail="handshake already decided") from exc
+        except SelfPeerError as exc:
+            raise HTTPException(
+                status_code=422, detail="openvault is this process; it is not approved"
+            ) from exc
 
     @app.post("/api/local/grants")
     def local_grants_start(body: GrantStartBody, request: Request) -> dict[str, Any]:

@@ -8,11 +8,8 @@ from __future__ import annotations
 
 import json
 import os
-import threading
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -22,6 +19,7 @@ import httpx
 import structlog
 
 from openmw.openvault.paths import ensure_home
+from openmw.openvault.peers_io import atomic_write, mesh_lock, operator_url, read_text
 
 log = structlog.get_logger()
 
@@ -115,15 +113,9 @@ class LocalMeshState:
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
-#: Every mesh read-modify-write holds this (OpenVault#189). Probes run outside
-#: it, so a slow peer never blocks an operator decision.
-_MESH_LOCK = threading.RLock()
-
-
-@contextmanager
-def mesh_lock() -> Iterator[None]:
-    with _MESH_LOCK:
-        yield
+# Every mesh read and read-modify-write holds ``mesh_lock`` (OpenVault#189,
+# imported from peers_io). Probes run outside it, so a slow peer never
+# blocks an operator decision.
 
 
 def _is_loopback(url: str) -> bool:
@@ -136,15 +128,19 @@ def _is_loopback(url: str) -> bool:
 
 
 def _default_url(kind: str) -> str | None:
-    """The operator's URL for a kind (env or default port), or None for no default."""
+    """The operator's URL for a kind (app flag, env or default port), or None."""
     peer = default_mesh().peers.get(kind)
     return peer.base_url.rstrip("/") if peer is not None else None
 
 
 def default_mesh() -> LocalMeshState:
     ov_port = int(os.environ.get("OPENVAULT_PORT", str(DEFAULT_PORTS["openvault"])))
-    cortex = cortex_base_url()
-    openide = os.environ.get("OPENIDE_URL", f"http://127.0.0.1:{DEFAULT_PORTS['openide']}")
+    # The URL the running app was given (create_app / --cortex-url) is the
+    # operator's default; the environment is the fallback.
+    cortex = operator_url("cortex") or cortex_base_url()
+    openide = operator_url("openide") or os.environ.get(
+        "OPENIDE_URL", f"http://127.0.0.1:{DEFAULT_PORTS['openide']}"
+    )
     rust = os.environ.get("OPENVAULT_RUST_URL", f"http://127.0.0.1:{DEFAULT_PORTS['rust_console']}")
     state = LocalMeshState()
     state.peers["openvault"] = Peer(
@@ -178,12 +174,19 @@ def default_mesh() -> LocalMeshState:
 
 
 def load_mesh() -> LocalMeshState:
-    path = mesh_path()
-    if not path.is_file():
-        state = default_mesh()
-        save_mesh(state)
-        return state
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    # Under the lock: a read while a save replaces the file fails on Windows,
+    # and a first-run default save must not land on a decision.
+    with mesh_lock():
+        path = mesh_path()
+        if not path.is_file():
+            state = default_mesh()
+            save_mesh(state)
+            return state
+        raw = json.loads(read_text(path))
+    return _mesh_from_raw(raw)
+
+
+def _mesh_from_raw(raw: Any) -> LocalMeshState:
     state = LocalMeshState(
         auto_approve_loopback=bool(raw.get("auto_approve_loopback", True)),
         updated_at=float(raw.get("updated_at", time.time())),
@@ -224,13 +227,12 @@ def _migrate_v1(state: LocalMeshState, base: LocalMeshState) -> None:
 
 
 def save_mesh(state: LocalMeshState) -> Path:
-    """Atomic: a reader never sees half a file."""
+    """Atomic, retried while Windows has the target open, under the mesh lock."""
     state.updated_at = time.time()
     state.schema = 2
     path = mesh_path()
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(state.to_dict(), indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    with mesh_lock():
+        atomic_write(path, json.dumps(state.to_dict(), indent=2))
     return path
 
 
@@ -354,6 +356,8 @@ def announce_peer(
     The caller cannot ask for approval itself. ``peer`` in the reply is the
     caller's approved peer, or None while the request is pending.
     """
+    if peer_kind == "openvault":
+        raise SelfPeerError(peer_kind)
     caps = capabilities or []
     url = base_url.rstrip("/")
     hs = HandshakeRequest(
@@ -392,6 +396,8 @@ def announce_peer(
 
 def _approve(state: LocalMeshState, hs: HandshakeRequest) -> Peer:
     """Create or update the peer from an approved handshake."""
+    if hs.peer_kind == "openvault":
+        raise SelfPeerError(hs.peer_kind)
     peer = state.peers.get(hs.peer_kind)
     if peer is None:
         peer = Peer(kind=hs.peer_kind, name=hs.name, base_url=hs.base_url)
@@ -410,6 +416,10 @@ class HandshakeDecidedError(ValueError):
     """The request was already approved or rejected."""
 
 
+class SelfPeerError(ValueError):
+    """``openvault`` is this process. Its URL is never announced or approved."""
+
+
 def decide_handshake(request_id: str, *, approve: bool, note: str = "") -> dict[str, Any]:
     """Operator decision on a pending request. A reject leaves the peer as it was."""
     with mesh_lock():
@@ -419,6 +429,9 @@ def decide_handshake(request_id: str, *, approve: bool, note: str = "") -> dict[
             raise KeyError(request_id)
         if hs.status != "pending":
             raise HandshakeDecidedError(request_id)
+        if approve and hs.peer_kind == "openvault":
+            # An old file may hold one. Reject still clears it.
+            raise SelfPeerError(hs.peer_kind)
         hs.status = "approved" if approve else "rejected"
         hs.note = note
         peer = _approve(state, hs) if approve else state.peers.get(hs.peer_kind)
@@ -451,7 +464,8 @@ def _advertised(state: LocalMeshState, kind: str) -> Peer | None:
 def build_connect_pack(state: LocalMeshState | None = None) -> dict[str, Any]:
     """Single JSON pack FreeIDE + Cortex paste/load for perfect local wiring."""
     state = state if state is not None else load_mesh()
-    ov = state.peers.get("openvault")
+    # The self block is this process, never a peer record (OpenVault#189).
+    ov = default_mesh().peers["openvault"]
     cortex = _advertised(state, "cortex")
     openide = _advertised(state, "openide")
     rust = _advertised(state, "rust_console")
