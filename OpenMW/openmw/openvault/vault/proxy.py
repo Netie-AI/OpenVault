@@ -25,6 +25,7 @@ from openmw.openvault.vault.budget import (
 )
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
 from openmw.openvault.vault.fallback import FallbackManager, note_key_used
+from openmw.openvault.vault.free_keys_onboard import looks_like_site_password_key
 from openmw.openvault.vault.hop_attempts import record_hop_attempt
 from openmw.openvault.vault.local_hop import (
     LOCAL_HOP_KEY_ID,
@@ -54,6 +55,7 @@ from openmw.openvault.vault.route_policy import (
     BUDGET_ERROR_TYPE,
     BudgetBlock,
     SpendGuard,
+    downgrade_of,
     requested_completions,
     usage_pair,
 )
@@ -75,6 +77,8 @@ def _sealed_refusal() -> tuple[int, dict[str, Any]]:
     }
 
 
+ANTHROPIC = "anthropic"
+ANTHROPIC_UNSUPPORTED = "openvault_anthropic_unsupported"
 _ANTHROPIC_STREAM_UNSUPPORTED = "stream is not supported by the Anthropic adapter yet"
 
 
@@ -93,9 +97,12 @@ def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) 
 
     ``anthropic_enabled`` is set only for an explicit policy hop. The adapter
     then serves ``/v1/chat/completions``. Every other anthropic candidate keeps
-    the historical skip so a vault key alone does not change the walk.
+    the historical skip so a vault key alone does not change the walk. The
+    shipped policy names no anthropic hop, and a pool walk (no ``role``), a
+    strict pin or a local-only request never carries a role step, so none of
+    them can reach it (BANK-03).
     """
-    if provider == "anthropic":
+    if provider == ANTHROPIC:
         if anthropic_enabled:
             return None
         return f"{label}: anthropic chat not via /v1 proxy yet"
@@ -124,7 +131,11 @@ async def _anthropic_hop_response(
     hop_body: dict[str, Any],
     model: str,
 ) -> _HopResponse:
-    """One Messages call. The key is revealed only inside the adapter header."""
+    """One Messages call. The key is revealed only inside the adapter header.
+
+    The URL is the adapter's fixed ``api.anthropic.com``: the key is never sent
+    to a base_url stored on a record.
+    """
 
     def _key(bound: str = secret) -> str:
         return bound
@@ -190,6 +201,10 @@ def _vault_candidates(
 ) -> list[ProxyCandidate]:
     hops: list[ProxyCandidate] = []
     for record in fallback.ordered_candidates(affinity_key=affinity_key_for(body, tenant=tenant)):
+        if looks_like_site_password_key(
+            label=record.label, provider=record.provider, base_url=record.base_url
+        ):
+            continue
         hops.append(
             ProxyCandidate(
                 label=record.label,
@@ -317,6 +332,27 @@ def _stamp_served(
     return attach_served_fields(
         body, provider=cand.provider, model=model, served_local=cand.served_local
     )
+
+
+def _with_downgrade(
+    trace: HopTrace,
+    spend: SpendGuard | None,
+    payload: dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+) -> dict[str, Any]:
+    """Mark a 200 that served only after a budget refusal. No-op otherwise."""
+    if spend is None:
+        return payload
+    fields = downgrade_of(spend.blocks, provider=provider, model=model)
+    if not fields:
+        return payload
+    trace.note_downgrade(
+        downgraded_from=str(fields["downgraded_from"]),
+        downgraded_to=str(fields["downgraded_to"]),
+    )
+    return {**payload, **fields}
 
 
 def _local_fail_reason(status: int | None, body_text: str, model: str) -> str:
@@ -921,6 +957,27 @@ def _models_to_send(
 _PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None]
 
 
+def _role_walk_notes(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[str]:
+    """Name why a role's listed hops cannot run at all, so the 502 says so.
+
+    An empty list is the shipped state of the opt-in ``escalate`` role. An
+    Anthropic hop with no healthy pooled key would otherwise vanish from the walk
+    without a trace, because the plan only visits hops that have a key.
+    """
+    if spend is None or spend.route_role is None:
+        return []
+    role = spend.route_role
+    hops = spend.policy.hops_for(role)
+    if not hops:
+        return [f"role {role}: the route policy lists no hops for it (opt-in tier is off)"]
+    keyed = {cand.provider for cand in candidates}
+    return [
+        f"{hop.provider}/{hop.model}: no healthy vault key for provider {hop.provider}"
+        for hop in hops
+        if hop.provider == ANTHROPIC and hop.provider not in keyed
+    ]
+
+
 def _walk_plan(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[_PlanStep]:
     """Role order when the caller sent ``role``; otherwise today's pool order.
 
@@ -988,22 +1045,31 @@ def _admit_hop(
         max_output=reserved,
         completions=requested_completions(hop_body),
     )
-    # Only a hop that took a hold is bounded. A free hop, or a pool-walk hop with
-    # no cap on it, goes upstream exactly as the caller sent it.
+    # Only a hop that took a hold is bounded. A free hop goes upstream exactly
+    # as the caller sent it. A paid hop with no cap is refused in admit and
+    # never reaches this send.
     if blocked is None and spend.holding:
         _bound_to_reservation(hop_body, reserved, stream=stream)
     return blocked
 
 
 def _sse_stamp(
-    spend: SpendGuard | None, provider: str, model: str
+    spend: SpendGuard | None,
+    provider: str,
+    model: str,
+    extra: dict[str, Any] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
-    """Model and provider on every chunk; tokens and cost on the usage chunk."""
+    """Model and provider on every chunk; tokens and cost on the usage chunk.
+
+    ``extra`` is the downgrade stamp, present on every chunk when this response
+    served only after a budget refusal.
+    """
     if spend is None:
         return None
+    added = dict(extra or {})
 
     def stamp(obj: dict[str, Any]) -> dict[str, Any]:
-        out: dict[str, Any] = {"model": model, "provider": provider}
+        out: dict[str, Any] = {"model": model, "provider": provider, **added}
         usage = obj.get("usage")
         if isinstance(usage, dict):
             tokens_in, tokens_out = usage_pair(usage)
@@ -1209,6 +1275,7 @@ async def chat_completions(
     context_blocked = 0
     considered = 0
     local_fail_reason = REASON_UNREACHABLE
+    errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
@@ -1263,6 +1330,14 @@ async def chat_completions(
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
+            if cand.provider == ANTHROPIC:
+                # Tools and n > 1 do not map. Say so with a typed 400 before any
+                # hold, key use or upstream call. Images were skipped above (no
+                # vision model) and stream takes prepare_chat_stream, which skips.
+                refused = anthropic_messages.refusal_for(work)
+                if refused is not None:
+                    trace.error_type = ANTHROPIC_UNSUPPORTED
+                    return refused
 
             limited = 0
             already_parked = 0
@@ -1315,7 +1390,7 @@ async def chat_completions(
                 _remember_key_use(cand)
                 started = time.perf_counter()
                 try:
-                    if cand.provider == "anthropic":
+                    if cand.provider == ANTHROPIC:
                         resp = await _anthropic_hop_response(client, secret, hop_body, model)
                     else:
                         resp = await client.post(url, headers=headers, json=hop_body)
@@ -1405,7 +1480,10 @@ async def chat_completions(
                         payload: dict[str, Any] | str = resp.json()
                     except Exception:
                         payload = {"raw": resp.text}
-                    return status_code, _stamp_served(payload, cand, model)
+                    stamped = _stamp_served(payload, cand, model)
+                    return status_code, _with_downgrade(
+                        trace, spend, stamped, provider=cand.provider, model=model
+                    )
                 if step == "dead":
                     errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
                     return _non_retryable(
@@ -1516,6 +1594,7 @@ async def prepare_chat_stream(
     async def _close_client() -> None:
         await client.aclose()
 
+    errors.extend(_role_walk_notes(candidates, spend))
     try:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
@@ -1576,10 +1655,10 @@ async def prepare_chat_stream(
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
-
-            if cand.provider == "anthropic":
+            if cand.provider == ANTHROPIC:
                 # The Messages adapter has no SSE translation. Say so and keep
-                # walking. A walk that can only offer this hop returns 400.
+                # walking, before any hold or key use. A walk that can only offer
+                # this hop returns 400.
                 errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
                 anthropic_stream_skips += 1
                 continue
@@ -1753,8 +1832,11 @@ async def prepare_chat_stream(
                 served_provider = cand.provider
                 served_model = model
                 served_local = cand.served_local
+                downgrade = _with_downgrade(
+                    trace, spend, {}, provider=served_provider, model=served_model
+                )
 
-                stamp = _sse_stamp(spend, served_provider, served_model)
+                stamp = _sse_stamp(spend, served_provider, served_model, downgrade)
 
                 async def _byte_iter(
                     response: httpx.Response = resp,

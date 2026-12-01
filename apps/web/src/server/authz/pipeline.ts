@@ -12,12 +12,12 @@ import {
 } from "./headers";
 import {
   applyLoopbackAdminHeader,
-  hostHeaderIsLoopback,
-  isLoopbackVaultBootstrap,
+  consoleOriginMatches,
+  loopbackAdminAllowed,
   readLocalAdminToken,
 } from "./loopbackVaultAdmin";
 import { classifyRequestPeerLocality } from "./peerStamp";
-import { isLocalOnlyPath, isLoopbackHost } from "./routeGuard";
+import { isLocalOnlyPath } from "./routeGuard";
 import type { AuthOutcome, RouteClassification } from "./types";
 
 export interface AuthzPipelineOptions {
@@ -28,20 +28,15 @@ function generateRequestId(): string {
   return randomUUID();
 }
 
-function isSameOriginOrLoopbackOrigin(origin: string | null, request: NextRequest): boolean {
-  if (!origin) return false;
-  if (origin === request.nextUrl.origin) return true;
-  try {
-    const { hostname } = new URL(origin);
-    return ["localhost", "127.0.0.1", "::1"].includes(hostname);
-  } catch {
-    return false;
-  }
-}
-
+/**
+ * CORS is echoed only for the console's own origin (the loopback Host this
+ * request was sent to). Another local port is a different origin and gets no
+ * Access-Control-Allow-Origin, so a page there cannot read a console response,
+ * including a bootstrap read that carried the local admin header.
+ */
 function applyCorsHeaders(response: NextResponse, request: NextRequest): void {
   const origin = request.headers.get("origin");
-  if (!isSameOriginOrLoopbackOrigin(origin, request)) return;
+  if (!consoleOriginMatches(origin, null, request.headers.get("host"))) return;
 
   response.headers.set("Access-Control-Allow-Origin", origin!);
   response.headers.set("Vary", "Origin");
@@ -160,20 +155,17 @@ export async function runAuthzPipeline(
   // The URL host alone is not a gate: `next start -H 127.0.0.1` builds it from
   // the bind address, so it is loopback for a DNS-rebinding request too. The raw
   // Host header must also be loopback. A spoofed X-Forwarded-For must not load
-  // the admin file.
-  const hostHeader = request.headers.get("host");
-  if (
-    isLoopbackHost(request.nextUrl.hostname) &&
-    hostHeaderIsLoopback(hostHeader) &&
-    isLoopbackVaultBootstrap(method, pathname)
-  ) {
-    applyLoopbackAdminHeader(requestHeaders, {
-      method,
-      pathname,
-      urlHost: request.nextUrl.hostname,
-      hostHeader,
-      token: readLocalAdminToken(),
-    });
+  // the admin file. Key saves also need Origin to be this console's origin.
+  const attach = {
+    method,
+    pathname,
+    urlHost: request.nextUrl.hostname,
+    hostHeader: request.headers.get("host"),
+    origin: request.headers.get("origin"),
+    fetchSite: request.headers.get("sec-fetch-site"),
+  };
+  if (loopbackAdminAllowed(attach)) {
+    applyLoopbackAdminHeader(requestHeaders, { ...attach, token: readLocalAdminToken() });
   }
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });

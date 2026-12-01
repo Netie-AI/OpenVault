@@ -5,8 +5,9 @@
  * including from 127.0.0.1. The browser must not paste that token. When the
  * request is addressed to a loopback host, this reads the local admin file and
  * sets the header on the upstream request for status, passphrase unseal, Hello
- * unseal, and GET /api/keys. Next applies that header to the /ov-api rewrite
- * and strips it from the browser response.
+ * unseal, and the masked reads in BOOTSTRAP (key list, price list, key health,
+ * secrets list, env scan). Next applies that header to the /ov-api rewrite and
+ * strips it from the browser response.
  *
  * "Addressed to a loopback host" means BOTH of these hold:
  *   1. the middleware URL host is loopback, and
@@ -16,6 +17,19 @@
  * URL from the server's bind hostname, not from the request, so it is loopback
  * for every request. A DNS-rebinding page sends `Host: evil.example:3010` to
  * 127.0.0.1:3010 and only the Host header differs. (2) is what refuses it.
+ *
+ * Console writes (save a key, test it, issue the operator Cortex key, add the
+ * local placeholders, lock the vault) also attach, but
+ * only when the browser proves the page is the console itself: `Origin` must
+ * equal the console origin built from the same loopback `Host`, and
+ * `Sec-Fetch-Site`, when sent, must be `same-origin`. The CSRF layer accepts
+ * any loopback Origin, so a page on another local port passes CSRF and is
+ * refused here. A request with no Origin (curl, a Referer-only form) is refused.
+ *
+ * Bootstrap GET reads do not need an Origin (curl and the CLI send none), but
+ * a browser read that says it came from another page (a foreign Origin, or
+ * Sec-Fetch-Site cross-site / same-site) does not attach either, and CORS is
+ * echoed only for the console origin.
  *
  * The file is not read for any other method or path, and never when the Host
  * header is missing, empty, repeated, or not loopback. A trusted
@@ -31,12 +45,35 @@ import { isLoopbackHost } from "./routeGuard";
 
 export const LOOPBACK_ADMIN_HEADER = "X-OpenVault-Admin";
 
-const BOOTSTRAP: ReadonlyArray<{ method: string; path: string }> = [
+type RouteRow = { method: string; path: string | RegExp };
+
+/** One key id path segment, as the backend issues them. */
+const KEY_ID = "[A-Za-z0-9_-]{1,128}";
+
+const BOOTSTRAP: ReadonlyArray<RouteRow> = [
   { method: "GET", path: "/api/vault/status" },
   { method: "POST", path: "/api/vault/unseal" },
   { method: "POST", path: "/api/vault/webauthn/unseal/begin" },
   { method: "POST", path: "/api/vault/webauthn/unseal/finish" },
   { method: "GET", path: "/api/keys" },
+  // Reads the Keys and Vault pages make on open. Each is masked or holds no
+  // secret: the Subscribe price list, per-key health stats, the secrets list
+  // and the env scan. None decrypts anything. A page that proves a pasted
+  // token must use an admin-only read that is not on this list.
+  { method: "GET", path: "/api/keys/packs" },
+  { method: "GET", path: new RegExp(`^/api/keys/${KEY_ID}/health$`) },
+  { method: "GET", path: "/api/secrets" },
+  { method: "GET", path: "/api/vault/env-scan" },
+];
+
+/** Writes from the console page. Attach also needs a same-origin proof. */
+const CONSOLE_WRITES: ReadonlyArray<RouteRow> = [
+  { method: "POST", path: "/api/keys" },
+  { method: "POST", path: new RegExp(`^/api/keys/${KEY_ID}/precheck$`) },
+  { method: "POST", path: "/api/keys/cortex" },
+  // Local placeholder slots (no secret), and Lock, which only removes access.
+  { method: "POST", path: "/api/vault/seed-essentials" },
+  { method: "POST", path: "/api/vault/lock" },
 ];
 
 /** Path after the /ov-api prefix, with no query and no traversal. */
@@ -103,11 +140,85 @@ export function hostHeaderIsLoopback(hostHeader: string | null | undefined): boo
   return LOOPBACK_HOST_NAMES.has(name.toLowerCase());
 }
 
-export function isLoopbackVaultBootstrap(method: string, pathname: string): boolean {
+function matchesRoute(rows: ReadonlyArray<RouteRow>, method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
   const bare = vaultBackendPath(pathname);
   if (!bare) return false;
-  return BOOTSTRAP.some((row) => row.method === verb && row.path === bare);
+  return rows.some(
+    (row) =>
+      row.method === verb && (typeof row.path === "string" ? row.path === bare : row.path.test(bare)),
+  );
+}
+
+export function isLoopbackVaultBootstrap(method: string, pathname: string): boolean {
+  return matchesRoute(BOOTSTRAP, method, pathname);
+}
+
+export function isLoopbackConsoleWrite(method: string, pathname: string): boolean {
+  return matchesRoute(CONSOLE_WRITES, method, pathname);
+}
+
+/**
+ * True only when `Origin` is the console origin for this loopback `Host`.
+ * A browser always sends Origin on a POST, and it names the page that made the
+ * request, so another local port or a remote page cannot match. Fails closed.
+ */
+export function consoleOriginMatches(
+  origin: string | null | undefined,
+  fetchSite: string | null | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
+  if (!origin || !hostHeader || !hostHeaderIsLoopback(hostHeader)) return false;
+  if (fetchSite != null && fetchSite !== "same-origin") return false;
+  const host = hostHeader.toLowerCase();
+  const presented = origin.toLowerCase();
+  return presented === `http://${host}` || presented === `https://${host}`;
+}
+
+/**
+ * True when a browser marked this request as coming from another page: an
+ * Origin that is not the console origin, or Sec-Fetch-Site other than
+ * same-origin / none. A client that sends neither header (curl, the CLI) is
+ * not a browser and is not refused here.
+ */
+export function browserSaysCrossOrigin(
+  origin: string | null | undefined,
+  fetchSite: string | null | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
+  if (fetchSite != null && fetchSite !== "same-origin" && fetchSite !== "none") return true;
+  if (origin != null && !consoleOriginMatches(origin, null, hostHeader)) return true;
+  return false;
+}
+
+export interface LoopbackAttachRequest {
+  method: string;
+  pathname: string;
+  /** Middleware URL host. */
+  urlHost: string;
+  /** Raw request Host header. */
+  hostHeader: string | null;
+  /** Raw request Origin header. Needed for console writes only. */
+  origin?: string | null;
+  /** Raw request Sec-Fetch-Site header. */
+  fetchSite?: string | null;
+}
+
+/** Whether this request may carry the local admin file token. Reads no file. */
+export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
+  if (!isLoopbackHost(input.urlHost)) return false;
+  if (!hostHeaderIsLoopback(input.hostHeader)) return false;
+  if (isLoopbackVaultBootstrap(input.method, input.pathname)) {
+    // Bootstrap reads return data, so a browser read from another page gets no
+    // token. The unseal POSTs keep their old rule: they return no vault data
+    // and still need the passphrase or a Hello assertion.
+    if (input.method.toUpperCase() !== "GET") return true;
+    return !browserSaysCrossOrigin(input.origin, input.fetchSite, input.hostHeader);
+  }
+  return (
+    isLoopbackConsoleWrite(input.method, input.pathname) &&
+    consoleOriginMatches(input.origin, input.fetchSite, input.hostHeader)
+  );
 }
 
 function expandHome(value: string, homedir: string): string {
@@ -153,21 +264,14 @@ export function readLocalAdminToken(
 /**
  * Set the upstream admin header. Returns false when the request must stay
  * unauthenticated at this layer. `urlHost` is the middleware URL host and
- * `hostHeader` is the raw request Host header; both must be loopback.
+ * `hostHeader` is the raw request Host header; both must be loopback. Console
+ * writes also need `origin` to match (see {@link consoleOriginMatches}).
  */
 export function applyLoopbackAdminHeader(
   headers: Headers,
-  input: {
-    method: string;
-    pathname: string;
-    urlHost: string;
-    hostHeader: string | null;
-    token: string;
-  },
+  input: LoopbackAttachRequest & { token: string },
 ): boolean {
-  if (!isLoopbackHost(input.urlHost)) return false;
-  if (!hostHeaderIsLoopback(input.hostHeader)) return false;
-  if (!isLoopbackVaultBootstrap(input.method, input.pathname)) return false;
+  if (!loopbackAdminAllowed(input)) return false;
   const token = sanitizeAdminToken(input.token);
   if (!token) return false;
   headers.set(LOOPBACK_ADMIN_HEADER, token);
