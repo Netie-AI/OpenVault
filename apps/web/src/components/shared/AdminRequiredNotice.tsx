@@ -10,20 +10,19 @@ import { consolePlace, signInHostUrl, type ConsolePlace } from "@/lib/api/consol
 import { cn } from "@/lib/utils";
 
 /** Default wording for a 401 from an action that needs a signed-in browser. */
-export const ADMIN_REQUIRED_TITLE = "Sign in this browser to do this";
+export const ADMIN_REQUIRED_TITLE = "Sign in to do this";
 export const ADMIN_REQUIRED_TEXT =
-  "OpenVault only lets a signed-in browser on this computer change keys, passwords and cards. " +
-  "You sign in once.";
+  "Only a signed-in browser on this computer can change keys, passwords and cards.";
 /** Shown on localhost or [::1]: sign-in lives on 127.0.0.1 only. */
 export const ADMIN_REQUIRED_OTHER_LOCAL_TEXT =
-  "Sign-in works at http://127.0.0.1, not at localhost. Open this page there and sign in once.";
+  "Sign-in only works at 127.0.0.1. Open this page there.";
 /** Shown when the page is open from another device or address. */
 export const ADMIN_REQUIRED_REMOTE_TEXT =
-  `Open the console on the computer that runs OpenVault, at ${LOCAL_CONSOLE_URL}, and sign in ` +
-  "there. From here, you can paste the admin token on the Providers page for this tab only.";
+  `Sign in on the computer that runs OpenVault, at ${LOCAL_CONSOLE_URL}. ` +
+  "Or paste the admin token on Providers for this tab only.";
 
 export interface AdminRequiredNoticeProps {
-  /** Short headline. Defaults to "Sign in this browser to do this". */
+  /** Short headline. Defaults to "Sign in to do this". */
   title?: string;
   /** What is blocked. Defaults to the shared sentence above. */
   message?: ReactNode;
@@ -74,7 +73,7 @@ export function AdminRequiredNotice({
       <KeyRound className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
       <div className="min-w-0 flex-1">
         <p className="text-sm font-medium text-foreground">{title}</p>
-        <div className="mt-0.5 text-sm leading-relaxed text-foreground/80">{text}</div>
+        <div className="mt-0.5 text-sm text-foreground/80">{text}</div>
         {place === "signin-host" ? <ConsoleSignIn onSignedIn={onSignedIn} className="mt-3" /> : null}
         {place !== "signin-host" || onRetry ? (
           <div className="mt-3 flex flex-wrap items-center gap-2">

@@ -1,14 +1,16 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { apiGet, apiPut, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
-import { WarningCallout } from "@/components/ui/WarningCallout";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { cn } from "@/lib/utils";
 
 type CortexStatus = {
@@ -60,72 +62,29 @@ function settle<T>(result: PromiseSettledResult<T>, empty: T): Settled<T> {
     : { state: "error", error: result.reason };
 }
 
-type Tone = "success" | "warning" | "danger" | "neutral";
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
-function TechnicalDetails({ rows }: { rows: Array<[string, string | null | undefined]> }) {
-  const shown = rows.filter((row): row is [string, string] => Boolean(row[1]));
-  if (shown.length === 0) return null;
-  return (
-    <details className="mt-4 text-xs text-muted-foreground">
-      <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-        Technical details
-      </summary>
-      <dl className="mt-2 space-y-1.5">
-        {shown.map(([k, v]) => (
-          <div key={k} className="min-w-0">
-            <dt className="inline text-muted-foreground">{k}: </dt>
-            <dd className="inline break-all font-mono text-foreground">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </details>
-  );
-}
-
 function Field({ label, value }: { label: string; value: string }) {
   return (
     <div className="min-w-0">
-      <p className="mb-1 text-xs text-muted-foreground">{label}</p>
-      <p className="break-words text-sm font-medium text-foreground">{value}</p>
+      <dt className="text-xs text-muted-foreground">{label}</dt>
+      <dd className="mt-0.5 break-words text-sm font-medium text-foreground">{value}</dd>
     </div>
   );
 }
 
 /** Size groups from the built-in model list, smallest first. */
 const GROUPS: ReadonlyArray<{ tier: string; title: string; hint: string }> = [
-  { tier: "NANO", title: "Smallest", hint: "Fastest. Runs on almost any computer." },
-  { tier: "SMALL", title: "Small", hint: "Quick, and fine on most laptops." },
+  { tier: "NANO", title: "Smallest", hint: "Runs on almost any computer." },
+  { tier: "SMALL", title: "Small", hint: "Fine on most laptops." },
   { tier: "MID", title: "Medium", hint: "Needs a good graphics card." },
   { tier: "LARGE", title: "Large", hint: "Needs a lot of graphics memory." },
-  { tier: "XLARGE", title: "Largest", hint: "Needs a powerful workstation or server." },
+  { tier: "XLARGE", title: "Largest", hint: "Needs a workstation or server." },
 ];
 
 function groupModels(models: Model[]): Array<{ key: string; title: string; hint: string; models: Model[] }> {
   const out: Array<{ key: string; title: string; hint: string; models: Model[] }> = [];
   const fromCortex = models.filter((m) => m.source === "cortex");
   if (fromCortex.length) {
-    out.push({ key: "cortex", title: "From Cortex", hint: "Models Cortex has ready.", models: fromCortex });
+    out.push({ key: "cortex", title: "Ready in Cortex", hint: "", models: fromCortex });
   }
   const local = models.filter((m) => m.source !== "cortex");
   for (const g of GROUPS) {
@@ -144,14 +103,18 @@ function engineList(payload: EnginesPayload | undefined): Engine[] {
   return raw.filter((e): e is Engine => Boolean(e) && typeof e === "object");
 }
 
+function needsSignIn(err: unknown): boolean {
+  return isApiError(err) && err.status === 401;
+}
+
 function errorText(err: unknown, fallback: string): string {
   if (isApiError(err)) {
     if (err.kind === "network" || err.kind === "timeout") {
-      return "Could not reach OpenVault. Check that it is running, then click Refresh.";
+      return "OpenVault is not answering. Make sure it is running, then press Refresh.";
     }
     if (err.status === 401) return adminRequiredMessage();
     if (err.status === 403) {
-      return "OpenVault only allows this on the computer it runs on. Open the console there.";
+      return "This only works on the computer OpenVault runs on. Open the console there.";
     }
   }
   return fallback;
@@ -170,6 +133,7 @@ export default function EnginePage() {
   const [round, setRound] = useState(0);
   const [saving, setSaving] = useState<string | null>(null);
   const [saveNote, setSaveNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saveNeedsSignIn, setSaveNeedsSignIn] = useState(false);
 
   const load = useCallback(async (signal: AbortSignal) => {
     const [st, sel, mod, eng] = await Promise.allSettled([
@@ -194,9 +158,17 @@ export default function EnginePage() {
     return () => ctrl.abort();
   }, [load, round]);
 
+  // A success note is a short confirmation; it clears itself.
+  useEffect(() => {
+    if (!saveNote?.ok) return;
+    const t = window.setTimeout(() => setSaveNote(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [saveNote]);
+
   function refresh() {
     setBusy(true);
     setSaveNote(null);
+    setSaveNeedsSignIn(false);
     setRound((n) => n + 1);
   }
 
@@ -209,6 +181,7 @@ export default function EnginePage() {
     if (!current) return;
     setSaving(model.id);
     setSaveNote(null);
+    setSaveNeedsSignIn(false);
     try {
       const saved = await apiPut<Selection>("/api/orchestration/selection", {
         primary_model: model.id,
@@ -218,82 +191,133 @@ export default function EnginePage() {
         notes: current.notes ?? "",
       });
       setSelection({ state: "ok", value: saved ?? {} });
-      setSaveNote({ ok: true, text: `${model.name || model.id} is now the main model.` });
+      setSaveNote({ ok: true, text: `Now using ${model.name || model.id}.` });
     } catch (err) {
+      setSaveNeedsSignIn(needsSignIn(err));
       setSaveNote({
         ok: false,
-        text: errorText(err, "Could not change the model. Click Refresh, then try again."),
+        text: errorText(err, "Could not switch the model. Press Refresh, then try again."),
       });
     } finally {
       setSaving(null);
     }
   }
 
-  // Cortex is only "connected" when it answers and also shares its models.
-  let cortex: { tone: Tone; label: string; text: string };
+  // Cortex only counts as working when it answers and also shares its models.
+  let cortex: { tone: StatusTone; label: string; text: string | null };
   if (status.state === "loading" || busy) {
-    cortex = { tone: "neutral", label: "Checking...", text: "Checking whether Cortex is running..." };
+    cortex = { tone: "neutral", label: "Checking...", text: null };
   } else if (status.state === "error") {
     cortex = {
       tone: "neutral",
-      label: "Could not check",
-      text: errorText(status.error, "Could not check Cortex. Click Refresh to try again."),
+      label: "Can't check",
+      text: needsSignIn(status.error)
+        ? null
+        : errorText(status.error, "Could not reach Cortex. Press Refresh to try again."),
     };
   } else if (status.value.online && models.state === "ok" && models.value.online !== false) {
-    cortex = { tone: "success", label: "Connected", text: "Cortex is running and shared its models." };
+    cortex = { tone: "success", label: "Working", text: null };
   } else if (status.value.online) {
+    // A failed model list says so in its own card; the built-in list is not shown then.
     cortex = {
       tone: "warning",
-      label: "Partly connected",
-      text: "Cortex answers, but did not share its models. The list below is the one built into OpenVault.",
+      label: "Needs attention",
+      text:
+        models.state === "error"
+          ? null
+          : "Cortex answered but sent no model list. Showing the built-in list.",
     };
   } else {
     cortex = {
       tone: "danger",
-      label: "Not connected",
-      text: "Cortex is not running. You can still pick a model now. It is used once Cortex starts.",
+      label: "Not running",
+      text: "Start Cortex to run models. You can still pick one now.",
     };
   }
 
   const engineName = (id: string | undefined) => {
-    if (!id) return "Not chosen yet";
+    if (!id) return "Not chosen";
     const hit = engineRows.find((e) => e.id === id);
     return hit?.name || id.charAt(0).toUpperCase() + id.slice(1);
   };
   const fallbacks = current?.fallback_models ?? [];
   const groups = groupModels(modelList);
+  const loadNeedsSignIn =
+    (status.state === "error" && needsSignIn(status.error)) ||
+    (selection.state === "error" && needsSignIn(selection.error)) ||
+    (models.state === "error" && needsSignIn(models.error));
 
   return (
     <PageContainer>
       <PageHeader
         title="Engine"
-        description="Choose the AI model your apps use. Cortex, the AI engine on this computer, runs it."
+        description="Pick the AI model your apps use."
+        actions={
+          <Button size="sm" variant="outline" disabled={busy || saving !== null} onClick={refresh}>
+            <RefreshCw aria-hidden="true" className={cn("size-3.5", busy && "animate-spin")} />
+            {busy ? "Checking..." : "Refresh"}
+          </Button>
+        }
       />
 
+      {loadNeedsSignIn || saveNeedsSignIn ? (
+        <AdminRequiredNotice
+          title="Sign in to change the model"
+          message="Only a signed-in browser can switch models."
+          className="mb-6"
+          onSignedIn={refresh}
+        />
+      ) : null}
+
       <div className="space-y-6">
-        <section data-glass aria-labelledby="cortex-title" className="rounded-2xl border border-border bg-card p-5">
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 id="cortex-title" className="text-sm font-semibold text-foreground">
-                  Cortex
-                </h2>
-                <StatusBadge tone={cortex.tone}>{cortex.label}</StatusBadge>
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">{cortex.text}</p>
-              {engineRows.length > 0 ? (
-                <p className="mt-1 text-sm text-muted-foreground">
-                  Engines it can use: {engineRows.map((e) => e.name || e.id).join(", ")}.
-                </p>
-              ) : null}
-            </div>
-            <Button size="sm" variant="outline" disabled={busy} onClick={refresh} className="shrink-0 self-start">
-              <RefreshCw className={cn("size-3.5", busy && "animate-spin")} />
-              {busy ? "Checking..." : "Refresh"}
-            </Button>
+        <section
+          data-glass
+          aria-labelledby="in-use-title"
+          className="rounded-2xl border border-border bg-card p-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="in-use-title" className="text-sm font-semibold text-foreground">
+              In use
+            </h2>
+            <p aria-live="polite" className="flex items-center gap-2 text-xs text-muted-foreground">
+              Cortex
+              <StatusBadge tone={cortex.tone}>{cortex.label}</StatusBadge>
+            </p>
           </div>
+          {cortex.text ? <p className="mt-1 text-sm text-muted-foreground">{cortex.text}</p> : null}
+
+          {selection.state === "loading" ? (
+            <p className="mt-4 text-sm text-muted-foreground">Loading...</p>
+          ) : selection.state === "error" ? (
+            <p className="mt-4 text-sm text-muted-foreground">
+              {needsSignIn(selection.error)
+                ? "Sign in to see this."
+                : errorText(selection.error, "Could not load the model in use. Press Refresh to try again.")}
+            </p>
+          ) : (
+            <>
+              <dl className="mt-4 grid gap-4 sm:grid-cols-3">
+                <Field
+                  label="Main model"
+                  value={current?.primary_model ? nameOf(current.primary_model) : "None yet"}
+                />
+                <Field label="Runs on" value={engineName(current?.engine_id)} />
+                <Field
+                  label="Backups"
+                  value={fallbacks.length > 0 ? fallbacks.map(nameOf).join(", ") : "None"}
+                />
+              </dl>
+              {current?.notes ? <p className="mt-4 text-sm text-muted-foreground">{current.notes}</p> : null}
+            </>
+          )}
+
           <TechnicalDetails
+            className="mt-4"
             rows={[
+              ["Model id", current?.primary_model],
+              ["Engine id", current?.engine_id],
+              ["Cortex tier", current?.cortex_tier],
+              ["Engines available", engineRows.map((e) => e.name || e.id).filter(Boolean).join(", ")],
               ["Address", status.state === "ok" ? status.value.base_url : null],
               ["Health check", status.state === "ok" ? status.value.detail : null],
               ["Model list online", models.state === "ok" ? String(models.value.online ?? false) : null],
@@ -302,93 +326,63 @@ export default function EnginePage() {
           />
         </section>
 
-        <section data-glass aria-labelledby="in-use-title" className="rounded-2xl border border-border bg-card p-5">
-          <h2 id="in-use-title" className="mb-4 text-sm font-semibold text-foreground">
-            Model in use
-          </h2>
-          {selection.state === "loading" ? (
-            <p className="text-sm text-muted-foreground">Checking...</p>
-          ) : selection.state === "error" ? (
-            <p className="text-sm text-muted-foreground">
-              {errorText(selection.error, "Could not load the model in use. Click Refresh to try again.")}
-            </p>
-          ) : (
-            <>
-              <div className="grid gap-4 sm:grid-cols-3">
-                <Field
-                  label="Main model"
-                  value={current?.primary_model ? nameOf(current.primary_model) : "None chosen yet"}
-                />
-                <Field label="Runs on" value={engineName(current?.engine_id)} />
-                <Field
-                  label="Backup models"
-                  value={fallbacks.length > 0 ? fallbacks.map(nameOf).join(", ") : "None"}
-                />
-              </div>
-              {current?.notes ? <p className="mt-4 text-sm text-muted-foreground">{current.notes}</p> : null}
-              <TechnicalDetails
-                rows={[
-                  ["Model id", current?.primary_model],
-                  ["Engine id", current?.engine_id],
-                  ["Cortex tier", current?.cortex_tier],
-                ]}
-              />
-            </>
-          )}
-        </section>
-
-        <section data-glass aria-labelledby="choose-title" className="rounded-2xl border border-border bg-card p-5">
+        <section
+          data-glass
+          aria-labelledby="choose-title"
+          className="rounded-2xl border border-border bg-card p-5"
+        >
           <h2 id="choose-title" className="text-sm font-semibold text-foreground">
             Choose a model
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Bigger models give better answers but need a stronger computer.
-          </p>
+          <p className="mt-1 text-sm text-muted-foreground">Bigger models answer better but need a stronger computer.</p>
 
-          {saveNote ? (
-            <p
-              role="status"
-              className={cn("mt-3 text-sm", saveNote.ok ? "text-success" : "text-danger")}
-            >
-              {saveNote.text}
-            </p>
-          ) : null}
+          <div aria-live="polite">
+            {saveNote ? (
+              <p className={cn("mt-3 text-sm", saveNote.ok ? "text-success" : "text-danger")}>
+                {saveNote.text}
+              </p>
+            ) : null}
+            {!current && selection.state === "error" && !needsSignIn(selection.error) ? (
+              <p className="mt-3 text-sm text-muted-foreground">
+                Switching is off until the current model loads. Press Refresh.
+              </p>
+            ) : null}
+          </div>
 
           {models.state === "loading" ? (
-            <p className="mt-4 text-sm text-muted-foreground">Loading models...</p>
+            <p className="mt-4 text-sm text-muted-foreground">Loading...</p>
           ) : models.state === "error" ? (
-            <WarningCallout
-              tone="danger"
-              className="mt-4"
-              title="Could not load the model list"
-              description={errorText(models.error, "Click Refresh to try again.")}
-            />
+            <p className="mt-4 text-sm text-danger">
+              {needsSignIn(models.error)
+                ? "Sign in to see this."
+                : errorText(models.error, "Could not load the model list. Press Refresh to try again.")}
+            </p>
           ) : groups.length === 0 ? (
-            <WarningCallout
-              tone="info"
-              className="mt-4"
-              title="No models yet"
-              description="Start Cortex to see the models it has, or add a key so your apps can use a hosted model."
-              actions={
-                <Button asChild size="sm" variant="outline">
-                  <Link href="/keys">Add a key</Link>
-                </Button>
-              }
-            />
+            <div className="mt-4 flex flex-wrap items-center gap-3">
+              <p className="text-sm text-muted-foreground">No models yet. Start Cortex or add a key.</p>
+              <Button asChild size="sm">
+                <Link href="/keys">Add key</Link>
+              </Button>
+            </div>
           ) : (
-            <div className="mt-4 grid gap-4 lg:grid-cols-2">
+            <div className="mt-5 grid gap-x-8 gap-y-6 lg:grid-cols-2">
               {groups.map((group) => (
-                <div key={group.key} className="rounded-xl border border-border bg-background/40 p-4">
-                  <h3 className="text-sm font-medium text-foreground">{group.title}</h3>
-                  {group.hint ? <p className="mt-0.5 text-xs text-muted-foreground">{group.hint}</p> : null}
-                  <ul className="mt-3 divide-y divide-border">
+                <div key={group.key} className="min-w-0">
+                  <h3 className="text-sm font-medium text-foreground">
+                    {group.title}
+                    {group.hint ? (
+                      <span className="ml-2 text-xs font-normal text-muted-foreground">{group.hint}</span>
+                    ) : null}
+                  </h3>
+                  <ul className="mt-2 divide-y divide-border">
                     {group.models.map((m) => {
+                      const label = m.name || m.id;
                       const inUse = current?.primary_model === m.id;
                       return (
                         <li key={m.id} className="flex items-center justify-between gap-3 py-2">
                           <div className="min-w-0">
-                            <p className="truncate text-sm text-foreground" title={m.name || m.id}>
-                              {m.name || m.id}
+                            <p className="truncate text-sm text-foreground" title={label}>
+                              {label}
                             </p>
                             {typeof m.params_B === "number" ? (
                               <p className="text-xs text-muted-foreground">Size {m.params_B}B</p>
@@ -401,11 +395,11 @@ export default function EnginePage() {
                               size="sm"
                               variant="outline"
                               className="shrink-0"
-                              disabled={saving !== null || !current}
+                              disabled={busy || saving !== null || !current}
                               onClick={() => void chooseModel(m)}
-                              aria-label={`Use ${m.name || m.id}`}
+                              aria-label={`Use ${label}`}
                             >
-                              {saving === m.id ? "Saving..." : "Use this model"}
+                              {saving === m.id ? "Saving..." : "Use"}
                             </Button>
                           )}
                         </li>

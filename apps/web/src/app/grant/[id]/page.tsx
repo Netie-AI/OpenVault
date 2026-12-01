@@ -1,16 +1,19 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { ArrowLeft, SearchX } from "lucide-react";
+import { ArrowLeft, RefreshCw } from "lucide-react";
 import { apiGet, apiPost, isApiError, isNotFound } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { cn } from "@/lib/utils";
 
@@ -32,55 +35,20 @@ const CODE_LENGTH = 4;
 const MAX_TRIES = 5;
 const POLL_MS = 5_000;
 
-type Tone = "success" | "danger" | "warning" | "neutral";
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
 /** Every status app_grants.py can return. */
-const STATUS: Record<string, { label: string; tone: Tone; text: string }> = {
-  pending: {
-    label: "Waiting for your answer",
-    tone: "warning",
-    text: "",
-  },
+const STATUS: Record<string, { label: string; tone: StatusTone; text: string }> = {
+  pending: { label: "Waiting", tone: "warning", text: "" },
   ready: {
     label: "Approved",
     tone: "success",
-    text: "The app can now finish setting up. For your safety the key is never shown on this page.",
+    text: "The app can finish setting up. Its key is never shown here.",
   },
-  delivered: {
-    label: "Approved, key sent",
-    tone: "success",
-    text: "The app has its key.",
-  },
-  denied: {
-    label: "Denied",
-    tone: "danger",
-    text: "The app did not get a key.",
-  },
+  delivered: { label: "Key sent", tone: "success", text: "The app has its key." },
+  denied: { label: "Denied", tone: "danger", text: "The app did not get a key." },
   expired: {
     label: "Expired",
     tone: "neutral",
-    text: "This request has expired. Requests last 15 minutes. Ask the app to request again.",
+    text: "Requests last 15 minutes. Ask the app to request again.",
   },
 };
 
@@ -88,16 +56,14 @@ function statusInfo(status: string | undefined) {
   return (
     STATUS[status ?? ""] ?? {
       label: "Unknown",
-      tone: "neutral" as Tone,
-      text: "OpenVault reported a status this page does not know. Go back to the list and open the request again.",
+      tone: "neutral" as StatusTone,
+      text: "Go back to the list and open the request again.",
     }
   );
 }
 
-
 /** app.py _require_loopback: 403 "... is loopback-only". */
-const LOOPBACK_ONLY =
-  "OpenVault only answers app requests on the computer it runs on. Open the console on that computer and try again.";
+const LOOPBACK_ONLY = "Open the console on the computer that runs OpenVault.";
 
 /** The decide route's 403 for a wrong pairing code (GrantRefusedError). */
 function isWrongCode(err: unknown): boolean {
@@ -106,36 +72,38 @@ function isWrongCode(err: unknown): boolean {
   );
 }
 
-function loadErrorMessage(err: unknown): string {
+type LoadError = { text: string; detail?: string; signIn?: boolean };
+
+function loadErrorMessage(err: unknown): LoadError {
   if (isApiError(err)) {
-    if (err.status === 401) return adminRequiredMessage();
-    if (err.status === 403) return LOOPBACK_ONLY;
+    if (err.status === 401) return { text: adminRequiredMessage(), signIn: true };
+    if (err.status === 403) return { text: LOOPBACK_ONLY };
     if (err.kind === "http" && typeof err.detail === "string" && err.detail.trim()) {
-      return `OpenVault said: ${err.detail.trim()}. Try again.`;
+      return { text: "OpenVault refused the request. Try again.", detail: err.detail.trim() };
     }
   }
-  return "OpenVault is not answering. Make sure it is running, then try again.";
+  return { text: "OpenVault is not answering. Check it is running, then try again." };
 }
 
 function decideErrorMessage(err: unknown): string {
   if (isApiError(err)) {
     if (err.kind === "network" || err.kind === "timeout") {
-      return "OpenVault is not answering, so your answer was not saved. Make sure it is running, then try again.";
+      return "OpenVault is not answering, so nothing was saved. Check it is running, then try again.";
     }
     if (err.status === 401) return adminRequiredMessage();
     if (err.status === 403 && !isWrongCode(err)) return LOOPBACK_ONLY;
     if (err.status === 403) {
-      return `That code does not match. Check the code on the app's screen and try again. After ${MAX_TRIES} wrong tries the request is cancelled.`;
+      return `Wrong code. Check the app's screen; ${MAX_TRIES} wrong tries cancel the request.`;
     }
     const detail = typeof err.detail === "string" ? err.detail : "";
     if (err.status === 400 && detail.includes("expired")) {
-      return "This request has expired. Ask the app to request again.";
+      return "This request expired. Ask the app to request again.";
     }
     if (err.status === 400 && detail.startsWith("grant is")) {
       return "This request was already answered.";
     }
   }
-  return "Could not save your answer. Try again.";
+  return "Your answer was not saved. Try again.";
 }
 
 function expiresIn(expiresAt: number | undefined, now: number): string | null {
@@ -143,17 +111,17 @@ function expiresIn(expiresAt: number | undefined, now: number): string | null {
   const ms = expiresAt * 1000 - now;
   if (ms <= 0) return "Expiring now";
   const min = Math.ceil(ms / 60_000);
-  return min <= 1 ? "Expires in under a minute" : `Expires in ${min} min`;
+  return min <= 1 ? "Under a minute left" : `${min} min left`;
 }
 
 function BackLink() {
   return (
     <Link
       href="/grant"
-      className="mb-4 inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+      className="mb-4 inline-flex items-center gap-1.5 rounded text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
     >
-      <ArrowLeft className="size-4" />
-      All app requests
+      <ArrowLeft aria-hidden className="size-4" />
+      All requests
     </Link>
   );
 }
@@ -163,9 +131,11 @@ export default function GrantDecidePage() {
   const id = String(params?.id || "");
   const [row, setRow] = useState<GrantView | null>(null);
   const [notFound, setNotFound] = useState(false);
-  const [loadError, setLoadError] = useState("");
+  const [loadError, setLoadError] = useState<LoadError | null>(null);
+  const [reloading, setReloading] = useState(false);
   const [code, setCode] = useState("");
   const [decideError, setDecideError] = useState("");
+  const [decideSignIn, setDecideSignIn] = useState(false);
   const [wrongCode, setWrongCode] = useState(false);
   const [busy, setBusy] = useState<"approve" | "deny" | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -184,14 +154,14 @@ export default function GrantDecidePage() {
       if (ac.signal.aborted) return;
       setRow(data);
       setNotFound(false);
-      setLoadError("");
+      setLoadError(null);
       setNow(Date.now());
     } catch (err) {
       if (ac.signal.aborted || (isApiError(err) && err.kind === "aborted")) return;
       if (isNotFound(err)) {
         setRow(null);
         setNotFound(true);
-        setLoadError("");
+        setLoadError(null);
       } else {
         setLoadError(loadErrorMessage(err));
       }
@@ -199,6 +169,15 @@ export default function GrantDecidePage() {
       if (inFlight.current === ac) inFlight.current = null;
     }
   }, [id]);
+
+  const retry = useCallback(async () => {
+    setReloading(true);
+    try {
+      await load();
+    } finally {
+      setReloading(false);
+    }
+  }, [load]);
 
   useEffect(() => {
     void load();
@@ -232,6 +211,7 @@ export default function GrantDecidePage() {
     inFlight.current = null;
     setBusy(approve ? "approve" : "deny");
     setDecideError("");
+    setDecideSignIn(false);
     setWrongCode(false);
     try {
       const data = await apiPost<GrantView>(
@@ -246,6 +226,7 @@ export default function GrantDecidePage() {
         setNotFound(true);
       } else {
         setDecideError(decideErrorMessage(err));
+        setDecideSignIn(isApiError(err) && err.status === 401);
         if (isWrongCode(err)) {
           setWrongCode(true);
           setCode("");
@@ -259,95 +240,92 @@ export default function GrantDecidePage() {
     }
   }
 
-  const armed = pending && code.length === CODE_LENGTH && busy === null;
+  const codeComplete = code.length === CODE_LENGTH;
+  const armed = pending && codeComplete && busy === null;
   const info = statusInfo(row?.status);
   const expiry = pending ? expiresIn(row?.expires_at, now) : null;
   const showLabel = row?.label && row.label !== row.client_name;
   // Five wrong codes flip the request to denied. Say so instead of a bare "Denied".
   const burned = wrongCode && row?.status === "denied";
+  const needsSignIn = Boolean(loadError?.signIn) || decideSignIn;
+  const codeError = Boolean(decideError) && !decideSignIn;
+
+  if (notFound) {
+    return (
+      <PageContainer>
+        <PageHeader title="Request not found" description="It may have expired. Ask the app to request again." />
+        <Button asChild>
+          <Link href="/grant">See requests</Link>
+        </Button>
+      </PageContainer>
+    );
+  }
 
   return (
     <PageContainer>
       <BackLink />
-      <PageHeader
-        title="Approve an app"
-        description="An app on this computer wants its own OpenVault key. Type the code the app is showing, then approve or deny. The key goes straight to the app and is never shown here."
-      />
+      <PageHeader title="Approve app" description="Type the code the app shows, then approve or deny." />
 
       <div className="max-w-lg space-y-4">
-        {loadError && (
-          <WarningCallout
-            tone="danger"
-            title="Could not load this request"
-            description={loadError}
-            actions={
-              <Button size="sm" variant="outline" onClick={() => void load()}>
-                Try again
-              </Button>
-            }
+        {needsSignIn && (
+          <AdminRequiredNotice
+            title="Sign in to answer app requests"
+            message={loadError?.signIn ? loadError.text : decideError}
+            onSignedIn={() => {
+              setDecideSignIn(false);
+              setDecideError("");
+              void retry();
+            }}
+            onRetry={() => {
+              setDecideSignIn(false);
+              setDecideError("");
+              void retry();
+            }}
           />
         )}
 
-        {!row && !notFound && !loadError && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
-            <p className="text-sm text-muted-foreground">Loading request…</p>
-          </div>
+        {loadError && !loadError.signIn && (
+          <WarningCallout
+            tone="danger"
+            title="Could not load this request"
+            description={loadError.text}
+            actions={
+              <Button size="sm" variant="outline" disabled={reloading} onClick={() => void retry()}>
+                <RefreshCw aria-hidden className={cn(reloading && "animate-spin")} />
+                {reloading ? "Checking…" : "Try again"}
+              </Button>
+            }
+          >
+            {loadError.detail ? (
+              <TechnicalDetails className="mt-2" rows={[["Server said", loadError.detail]]} />
+            ) : null}
+          </WarningCallout>
         )}
 
-        {notFound && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
-            <div className="flex items-start gap-3">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/60 text-muted-foreground">
-                <SearchX className="size-4" />
-              </div>
-              <div className="min-w-0">
-                <h2 className="text-base font-semibold text-foreground">Request not found</h2>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  This app request does not exist or has expired. Requests last 15 minutes. Ask
-                  the app to request again if you still want to approve it.
-                </p>
-              </div>
-            </div>
-            <Button asChild className="mt-5">
-              <Link href="/grant">See all app requests</Link>
-            </Button>
-          </div>
-        )}
+        {!row && !loadError && <p className="text-sm text-muted-foreground">Loading…</p>}
 
         {row && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
+          <section data-glass className="rounded-2xl border border-border bg-card p-6">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
-                <p className="text-xs text-muted-foreground">App</p>
-                <p className="break-words text-lg font-semibold text-foreground">
+                <h2 className="break-words text-lg font-semibold text-foreground">
                   {row.client_name || "Unnamed app"}
-                </p>
+                </h2>
                 {showLabel && (
                   <p className="break-words text-sm text-muted-foreground">{row.label}</p>
                 )}
               </div>
               <div className="flex flex-col items-start gap-1 sm:items-end">
-                <StatusBadge tone={info.tone}>{burned ? "Cancelled" : info.label}</StatusBadge>
+                <span aria-live="polite">
+                  <StatusBadge tone={info.tone}>{burned ? "Cancelled" : info.label}</StatusBadge>
+                </span>
                 {expiry && <span className="text-xs text-muted-foreground">{expiry}</span>}
               </div>
             </div>
 
-            {decideError && !burned && (
-              <WarningCallout
-                tone={wrongCode && pending ? "warning" : "danger"}
-                title={wrongCode ? "Wrong code" : "Your answer was not saved"}
-                description={decideError}
-                className="mt-5"
-              />
-            )}
-
             {pending && (
               <div className="mt-5 space-y-2">
                 <Label htmlFor="grant-code">Code from the app</Label>
-                <p className="text-sm text-muted-foreground">
-                  Type the {CODE_LENGTH}-character code the app is showing. This makes sure you
-                  are approving the right app.
-                </p>
                 <Input
                   ref={codeInput}
                   id="grant-code"
@@ -368,8 +346,20 @@ export default function GrantDecidePage() {
                   spellCheck={false}
                   autoFocus
                   disabled={busy !== null}
+                  aria-describedby="grant-code-hint"
+                  aria-invalid={wrongCode || undefined}
                 />
-                <div className="flex flex-wrap gap-2 pt-3">
+                {/* Keyed so a new error mounts a fresh alert and screen readers announce it. */}
+                {codeError ? (
+                  <p key="error" id="grant-code-hint" role="alert" className="text-sm text-danger">
+                    {decideError}
+                  </p>
+                ) : (
+                  <p key="hint" id="grant-code-hint" className="min-h-5 text-sm text-muted-foreground">
+                    {codeComplete ? null : `Enter all ${CODE_LENGTH} characters to answer.`}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-2 pt-1">
                   <Button onClick={() => void decide(true)} disabled={!armed}>
                     {busy === "approve" ? "Approving…" : "Approve"}
                   </Button>
@@ -381,18 +371,15 @@ export default function GrantDecidePage() {
             )}
 
             {!pending && (
-              <>
-                <p className="mt-5 text-sm text-foreground">
-                  {burned
-                    ? "Too many wrong codes, so OpenVault cancelled this request. Ask the app to request again."
+              <p className="mt-4 text-sm text-foreground" aria-live="polite">
+                {burned
+                  ? "Too many wrong codes, so the request was cancelled. Ask the app to request again."
+                  : decideError && !decideSignIn && !wrongCode
+                    ? decideError
                     : info.text}
-                </p>
-                <Button asChild variant="outline" className="mt-5">
-                  <Link href="/grant">Back to app requests</Link>
-                </Button>
-              </>
+              </p>
             )}
-          </div>
+          </section>
         )}
       </div>
     </PageContainer>

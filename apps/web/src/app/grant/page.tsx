@@ -5,9 +5,12 @@ import Link from "next/link";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { apiGet, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { cn } from "@/lib/utils";
 
@@ -21,21 +24,23 @@ type GrantView = {
   expires_at?: number;
 };
 
+type LoadError = { text: string; detail?: string; signIn?: boolean };
+
 /** Requests last 15 minutes (TTL_S in app_grants.py); poll so new ones show up. */
 const POLL_MS = 5_000;
 
-function describeError(err: unknown): string {
+function describeError(err: unknown): LoadError {
   if (isApiError(err)) {
-    if (err.status === 401) return adminRequiredMessage();
+    if (err.status === 401) return { text: adminRequiredMessage(), signIn: true };
     if (err.status === 403) {
       // app.py _require_loopback: the list only answers on this computer.
-      return "OpenVault only shows app requests on the computer it runs on. Open the console on that computer.";
+      return { text: "Open the console on the computer that runs OpenVault." };
     }
     if (err.kind === "http" && typeof err.detail === "string" && err.detail.trim()) {
-      return `OpenVault said: ${err.detail.trim()}. Press Try again.`;
+      return { text: "OpenVault refused the request. Try again.", detail: err.detail.trim() };
     }
   }
-  return "Could not load app requests. Make sure OpenVault is running, then press Try again.";
+  return { text: "OpenVault is not answering. Check it is running, then try again." };
 }
 
 function expiresIn(expiresAt: number | undefined, now: number): string | null {
@@ -43,14 +48,15 @@ function expiresIn(expiresAt: number | undefined, now: number): string | null {
   const ms = expiresAt * 1000 - now;
   if (ms <= 0) return "Expiring now";
   const min = Math.ceil(ms / 60_000);
-  return min <= 1 ? "Expires in under a minute" : `Expires in ${min} min`;
+  return min <= 1 ? "Under a minute left" : `${min} min left`;
 }
 
 export default function GrantListPage() {
   const [rows, setRows] = useState<GrantView[] | null>(null);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<LoadError | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [busy, setBusy] = useState(false);
+  // Only a check the user asked for shows "Checking…"; the 5 s poll stays quiet.
+  const [checking, setChecking] = useState(false);
   const inFlight = useRef<AbortController | null>(null);
 
   const load = useCallback(async () => {
@@ -58,24 +64,20 @@ export default function GrantListPage() {
     inFlight.current?.abort();
     const ac = new AbortController();
     inFlight.current = ac;
-    setBusy(true);
     try {
       const data = await apiGet<{ grants?: GrantView[] }>("/api/local/grants", {
         signal: ac.signal,
       });
       if (ac.signal.aborted) return;
       setRows(data.grants ?? []);
-      setError("");
+      setError(null);
       setNow(Date.now());
     } catch (err) {
       // Unmount, StrictMode's double effect, or a newer load. Not a failure.
       if (ac.signal.aborted || (isApiError(err) && err.kind === "aborted")) return;
       setError(describeError(err));
     } finally {
-      if (inFlight.current === ac) {
-        inFlight.current = null;
-        setBusy(false);
-      }
+      if (inFlight.current === ac) inFlight.current = null;
     }
   }, []);
 
@@ -98,85 +100,94 @@ export default function GrantListPage() {
     };
   }, [load]);
 
+  const checkNow = useCallback(async () => {
+    setChecking(true);
+    try {
+      await load();
+    } finally {
+      setChecking(false);
+    }
+  }, [load]);
+
   const loading = rows === null && !error;
+  const empty = rows !== null && rows.length === 0 && !error;
+  const checkButton = (label: string) => (
+    <Button size="sm" variant="outline" disabled={checking} onClick={() => void checkNow()}>
+      <RefreshCw aria-hidden className={cn(checking && "animate-spin")} />
+      {checking ? "Checking…" : label}
+    </Button>
+  );
 
   return (
     <PageContainer>
-      <PageHeader
-        title="App requests"
-        description="Apps on this computer that asked for their own OpenVault key. Open a request, type the code the app shows, then approve or deny it."
-      />
+      <PageHeader title="App requests" description="Apps on this computer that want their own key." />
 
       <div className="max-w-2xl space-y-4">
-        {error && (
-          <WarningCallout
-            tone="danger"
-            title="Could not load app requests"
-            description={error}
-            actions={
-              <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>
-                <RefreshCw className={cn("size-3.5", busy && "animate-spin")} />
-                {busy ? "Trying…" : "Try again"}
-              </Button>
-            }
+        {error?.signIn && (
+          <AdminRequiredNotice
+            title="Sign in to see app requests"
+            message={error.text}
+            onSignedIn={() => void checkNow()}
+            onRetry={() => void checkNow()}
           />
         )}
 
-        {loading && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
-            <p className="text-sm text-muted-foreground">Loading app requests…</p>
-          </div>
-        )}
-
-        {rows !== null && rows.length === 0 && !error && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
-            <p className="text-sm font-medium text-foreground">No apps are waiting</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              When an app on this computer asks for a key, it shows up here within a few
-              seconds. You can leave this page open.
+        <div aria-live="polite" className="empty:hidden">
+          {error && !error.signIn && (
+            <WarningCallout
+              tone="danger"
+              title="Could not load requests"
+              description={error.text}
+              actions={checkButton("Try again")}
+            >
+              {error.detail ? (
+                <TechnicalDetails className="mt-2" rows={[["Server said", error.detail]]} />
+              ) : null}
+            </WarningCallout>
+          )}
+          {loading && <p className="text-sm text-muted-foreground">Loading…</p>}
+          {empty && (
+            <p className="text-sm text-muted-foreground">
+              No apps are waiting. New requests show up here on their own.
             </p>
-            <details className="mt-4 text-xs text-muted-foreground">
-              <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-                Technical details
-              </summary>
-              <p className="mt-2">An app on this computer starts a request with:</p>
-              <code className="mt-1 block break-all rounded-lg border border-border bg-background/60 px-3 py-2 font-mono text-foreground">
+          )}
+        </div>
+
+        {empty && (
+          <div className="space-y-3">
+            {checkButton("Check now")}
+            <TechnicalDetails summary="How an app asks">
+              <code className="block break-all rounded-lg border border-border bg-background/60 px-3 py-2 font-mono text-foreground">
                 openvault grant request --client MyApp
               </code>
-            </details>
+            </TechnicalDetails>
           </div>
         )}
 
         {rows !== null && rows.length > 0 && (
-          <ul className="space-y-2">
+          <ul className="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-card" data-glass>
             {rows.map((row) => {
               const expiry = expiresIn(row.expires_at, now);
+              const name = row.client_name || "Unnamed app";
               const showLabel = row.label && row.label !== row.client_name;
               return (
                 <li key={row.grant_id}>
                   <Link
                     href={`/grant/${encodeURIComponent(row.grant_id)}`}
-                    data-glass
-                    className="flex items-center gap-3 rounded-2xl border border-border bg-card px-4 py-3 transition-colors hover:bg-accent/40"
+                    className="flex items-center gap-3 px-4 py-3 transition-colors hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40"
                   >
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-semibold text-foreground">
-                        {row.client_name || "Unnamed app"}
-                      </p>
+                      <p className="truncate text-sm font-semibold text-foreground">{name}</p>
                       {showLabel && (
                         <p className="truncate text-xs text-muted-foreground">{row.label}</p>
                       )}
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
-                        <span className="inline-flex items-center gap-1.5 rounded-full border border-warning-border bg-warning-bg px-2.5 py-0.5 font-medium text-warning">
-                          <span aria-hidden className="size-1.5 rounded-full bg-warning" />
-                          Waiting for you
-                        </span>
-                        {expiry && <span className="text-muted-foreground">{expiry}</span>}
-                      </div>
                     </div>
-                    <span className="hidden shrink-0 text-xs font-medium text-foreground/70 sm:inline">
-                      Review
-                    </span>
+                    {expiry && (
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {expiry}
+                      </span>
+                    )}
+                    <StatusBadge tone="warning">Waiting</StatusBadge>
                     <ChevronRight aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   </Link>
                 </li>

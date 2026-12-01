@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { ExternalLink } from "lucide-react";
 import {
   clearAdminSession,
@@ -9,15 +9,19 @@ import {
   writeAdminSession,
 } from "@/lib/api/adminSession";
 import { apiGet, BROWSER_API_PREFIX } from "@/lib/api/client";
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
+import { useConsoleSession, type ConsoleSessionStatus } from "@/lib/api/useConsoleSession";
+import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
-import { consoleSessionHeaders } from "@/lib/api/consoleSession";
-import { cn } from "@/lib/utils";
 
 type ProviderCard = {
   id: string;
@@ -50,35 +54,32 @@ type Result = {
   badge: string;
   text: string;
   link?: { href: string; label: string };
-};
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
+  /** The key is stored now, so the field can be emptied. */
+  saved?: boolean;
+  /** Server reply, shown only under "Technical details". */
+  detail?: string;
 };
 
 /** Section ids come from the backend; the headings shown here are ours. */
 const SECTION_COPY: Record<string, { title: string; lead: string }> = {
-  free: {
-    title: "Free to start",
-    lead: "These providers have a free tier or give you free credits when you sign up.",
-  },
-  premium: {
-    title: "Paid",
-    lead: "These need a paid account with the provider.",
-  },
+  free: { title: "Free to start", lead: "Free tier or free credits on sign-up." },
+  premium: { title: "Paid", lead: "Needs a paid account." },
 };
 
-const SAVE_ON_KEYS = { href: "/keys#byok", label: "Save it on the Keys page" };
-const SIGN_IN_ON_SETTINGS = { href: "/settings", label: "Sign in on Settings" };
-const SEE_ON_KEYS = { href: "/keys", label: "See it on Keys" };
-const OPENVAULT_DOWN =
-  "Could not reach OpenVault on this computer. Check that it is running, then try again.";
-const TOO_SLOW = "Took too long, try again.";
-/** Just above the 30 s upstream limit in app/api/provider-cards/route.ts. */
+const SAVE_ON_KEYS = { href: "/keys#byok", label: "Save on Keys" };
+const SEE_ON_KEYS = { href: "/keys", label: "View keys" };
+const OPEN_VAULT = { href: "/vault", label: "Open vault" };
+const OPENVAULT_DOWN = "Could not reach OpenVault. Check it is running, then try again.";
+const TOO_SLOW = "No answer yet. It may still save, so check Keys before retrying.";
+/** Just above the 30 s limit in app/api/provider-cards/route.ts. */
 const ADD_TIMEOUT_MS = 35_000;
+
+/** Statuses where the console adds no sign-in for us, so a pasted token is the only way in. */
+const NOT_SIGNED_IN: ReadonlySet<ConsoleSessionStatus> = new Set([
+  "signed-out",
+  "other-local",
+  "remote",
+]);
 
 function scrub(text: string, hidden: readonly string[]): string {
   let out = text;
@@ -88,21 +89,7 @@ function scrub(text: string, hidden: readonly string[]): string {
   return out;
 }
 
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
-/** Turn the add reply into one plain sentence and, where it helps, a next step. */
+/** Turn the add reply into a badge, one plain sentence and, where it helps, a next step. */
 function describeResult(
   status: number,
   data: AddBody | null,
@@ -113,37 +100,36 @@ function describeResult(
   const label = (data?.label ?? "").trim() || name;
   const masked = (data?.masked_id ?? "").trim();
   const keyRef = masked ? ` (${masked})` : "";
+  const detail = outcome || undefined;
 
   if (status === 401 || status === 403) {
     if (!hadToken) {
-      return {
-        tone: "warning",
-        badge: "Sign in first",
-        text: "To use Test and add here, sign this browser in once on the Settings page, or paste the admin token at the top of this page.",
-        link: SIGN_IN_ON_SETTINGS,
-      };
+      return { tone: "warning", badge: "Sign in first", text: adminRequiredMessage(), detail };
     }
     return {
       tone: "danger",
       badge: "Not saved",
-      text: outcome || "The admin token was not accepted. Copy it again, then retry.",
+      text: "The admin token was not accepted. Copy it again, then retry.",
       link: SAVE_ON_KEYS,
+      detail,
     };
   }
   if (outcome === "added") {
     return {
       tone: "success",
       badge: "Saved",
-      text: `Your ${label} key${keyRef} is saved and ready to use.`,
+      text: `${label} key${keyRef} works and is saved.`,
       link: SEE_ON_KEYS,
+      saved: true,
     };
   }
   if (outcome === "duplicate") {
     return {
-      tone: "warning",
+      tone: "neutral",
       badge: "Already saved",
-      text: `This key is already saved as ${label}${keyRef}. Nothing was added.`,
+      text: `This key is already saved${keyRef}.`,
       link: SEE_ON_KEYS,
+      saved: true,
     };
   }
   if (outcome === "no key entered") {
@@ -152,64 +138,87 @@ function describeResult(
   if (outcome === "vault is sealed") {
     return {
       tone: "warning",
-      badge: "Vault locked",
-      text: "The vault is locked. Unlock it on the Vault page, then try again.",
-      link: { href: "/vault", label: "Open Vault" },
+      badge: "Locked",
+      text: "The vault is locked. Unlock it, then try again.",
+      link: OPEN_VAULT,
     };
   }
   if (outcome === "no catalog chat model to test" || outcome === "no catalog base url to test") {
     return {
       tone: "warning",
       badge: "Not saved",
-      text: `OpenVault cannot test ${label} keys yet. Save this key on the Keys page instead.`,
+      text: `${label} keys cannot be tested here yet. Save it on Keys instead.`,
       link: SAVE_ON_KEYS,
+      detail,
     };
   }
   if (outcome.startsWith("unknown catalog id")) {
     return {
       tone: "danger",
       badge: "Not saved",
-      text: "OpenVault does not know this provider. Reload the page, then try again.",
+      text: "This service is not recognised. Reload the page, then try again.",
+      detail,
     };
   }
   if (outcome.startsWith("test call failed")) {
     const code = Number(/HTTP (\d{3})/.exec(outcome)?.[1] ?? 0);
     let text = `${label} could not check this key. Try again in a moment.`;
     if (code === 401 || code === 403) {
-      text = `${label} did not accept this key. Check that you copied all of it, then try again.`;
+      text = `${label} rejected this key. Check you copied all of it, then retry.`;
     } else if (code === 429) {
-      text = `${label} is limiting requests right now. Wait a minute, then try again.`;
-    } else if (code > 0) {
-      text = `${label} returned an error (code ${code}) while checking the key. Try again in a moment.`;
+      text = `${label} is busy right now. Wait a minute, then retry.`;
     } else if (outcome.includes("timeout")) {
       text = `${label} took too long to answer. Try again in a moment.`;
     } else if (outcome.includes("unreachable")) {
-      text = `Could not reach ${label} to check the key. Check your internet connection, then try again.`;
+      text = `Could not reach ${label}. Check your internet, then retry.`;
     }
-    return { tone: "danger", badge: "Not saved", text };
+    return { tone: "danger", badge: "Not saved", text, detail };
   }
   if (status >= 200 && status < 300) {
-    return { tone: "neutral", badge: "Done", text: outcome || "OpenVault answered without details." };
+    return {
+      tone: "neutral",
+      badge: "Done",
+      text: "Check Keys to see if it saved.",
+      link: SEE_ON_KEYS,
+      detail,
+    };
   }
   return {
     tone: "danger",
     badge: "Not saved",
-    text: outcome || "Something went wrong. Try again in a moment.",
+    text: "Something went wrong. Try again in a moment.",
+    detail,
   };
 }
 
-function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }) {
+function ProviderCardForm({
+  card,
+  admin,
+  blockedReason,
+  onSignInNeeded,
+  onSealed,
+}: {
+  card: ProviderCard;
+  admin: string;
+  /** Why the test cannot run right now, or "" when it can. */
+  blockedReason: string;
+  onSignInNeeded: () => void;
+  onSealed: () => void;
+}) {
   const inputId = useId();
+  const reasonId = useId();
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Result | null>(null);
+  // Blocks a second submit fired before the busy state re-renders.
+  const inFlight = useRef(false);
 
   async function onSubmit(ev: FormEvent) {
     ev.preventDefault();
     const pasted = secret.trim();
-    if (!pasted || busy) return;
+    if (!pasted || inFlight.current || blockedReason) return;
     const presented = admin.trim();
-    setSecret("");
+    inFlight.current = true;
     setBusy(true);
     setResult(null);
     const headers: Record<string, string> = {
@@ -234,33 +243,42 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
         masked_id: scrub(String(raw?.masked_id ?? ""), hidden),
         outcome: scrub(String(raw?.outcome ?? ""), hidden),
       };
-      setResult(describeResult(res.status, data, card.name, Boolean(presented)));
+      const next = describeResult(res.status, data, card.name, Boolean(presented));
+      setResult(next);
+      if (next.saved) setSecret("");
+      if ((res.status === 401 || res.status === 403) && !presented) onSignInNeeded();
+      if (data.outcome === "vault is sealed") onSealed();
     } catch {
       // A timed-out check may still finish on the server, so do not say "Not saved".
       setResult(
         ac.signal.aborted
-          ? { tone: "warning", badge: "No answer", text: TOO_SLOW }
+          ? { tone: "warning", badge: "No answer", text: TOO_SLOW, link: SEE_ON_KEYS }
           : { tone: "danger", badge: "Not saved", text: OPENVAULT_DOWN },
       );
     } finally {
       clearTimeout(timer);
+      inFlight.current = false;
       setBusy(false);
     }
   }
 
+  const disabled = busy || !secret.trim() || Boolean(blockedReason);
+  // The page already says why at the top; repeat it here only once a key is pasted.
+  const showReason = Boolean(blockedReason) && secret.trim() !== "";
+
   return (
     <Card data-provider={card.id} className="flex flex-col p-5">
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex items-center gap-3">
         <img
           src={`${BROWSER_API_PREFIX}${card.icon}`}
           alt=""
-          width={36}
-          height={36}
-          className="size-9 shrink-0 rounded-lg"
+          width={32}
+          height={32}
+          className="size-8 shrink-0 rounded-lg"
         />
-        <h3 className="min-w-0 flex-1 text-sm font-semibold text-foreground">{card.name}</h3>
+        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">{card.name}</h3>
         <a
-          className={buttonVariants({ variant: "outline", size: "sm" })}
+          className={buttonVariants({ variant: "ghost", size: "sm" })}
           href={card.register_url}
           target="_blank"
           rel="noopener noreferrer"
@@ -271,8 +289,8 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
         </a>
       </div>
       <form className="mt-4 space-y-2" onSubmit={(ev) => void onSubmit(ev)}>
-        <Label htmlFor={inputId} className="text-xs text-muted-foreground">
-          Paste your {card.name} key
+        <Label htmlFor={inputId} className="sr-only">
+          {card.name} key
         </Label>
         <Input
           id={inputId}
@@ -280,27 +298,37 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
           name="secret"
           autoComplete="off"
           spellCheck={false}
+          placeholder="Paste key"
           value={secret}
           onChange={(ev) => setSecret(ev.target.value)}
           disabled={busy}
+          aria-describedby={showReason ? reasonId : undefined}
         />
-        <Button type="submit" className="w-full" disabled={busy || !secret.trim()}>
+        <Button type="submit" className="w-full" disabled={disabled}>
           {busy ? "Testing..." : "Test and add"}
         </Button>
+        {showReason ? (
+          <p id={reasonId} className="text-xs text-muted-foreground">
+            {blockedReason}
+          </p>
+        ) : null}
       </form>
-      <div aria-live="polite" className="mt-3 min-h-[1.25rem]">
+      <div aria-live="polite" className="mt-3 empty:mt-0">
         {result ? (
           <div className="space-y-1.5">
             <StatusBadge tone={result.tone}>{result.badge}</StatusBadge>
-            <p className="text-xs text-muted-foreground">{result.text}</p>
-            {result.link ? (
-              <Link
-                href={result.link.href}
-                className="inline-block text-xs font-medium text-primary underline underline-offset-4"
-              >
-                {result.link.label}
-              </Link>
-            ) : null}
+            <p className="text-xs text-muted-foreground">
+              {result.text}{" "}
+              {result.link ? (
+                <Link
+                  href={result.link.href}
+                  className="whitespace-nowrap font-medium text-primary underline underline-offset-4"
+                >
+                  {result.link.label}
+                </Link>
+              ) : null}
+            </p>
+            <TechnicalDetails rows={[["Reply", result.detail]]} />
           </div>
         ) : null}
       </div>
@@ -315,11 +343,20 @@ export default function ProvidersPage() {
   const [reloadKey, setReloadKey] = useState(0);
   const [sealed, setSealed] = useState(false);
   const [admin, setAdmin] = useState("");
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const session = useConsoleSession();
 
   useEffect(() => {
     // sessionStorage key openvault.admin, shared with the vault gate.
-    setAdmin(readAdminSession());
+    const saved = readAdminSession();
+    setAdmin(saved);
+    if (saved) setTokenOpen(true);
   }, []);
+
+  // From another device the token is the only way in, so show the field.
+  useEffect(() => {
+    if (session.status === "remote") setTokenOpen(true);
+  }, [session.status]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -338,12 +375,20 @@ export default function ProvidersPage() {
     return () => ac.abort();
   }, [reloadKey]);
 
+  // Re-checked when the tab regains focus, so unlocking in another tab re-enables the cards.
   useEffect(() => {
     const ac = new AbortController();
-    apiGet<{ sealed?: boolean }>("/api/vault/status", { signal: ac.signal })
-      .then((st) => setSealed(Boolean(st.sealed)))
-      .catch(() => undefined);
-    return () => ac.abort();
+    const check = () => {
+      apiGet<{ sealed?: boolean }>("/api/vault/status", { signal: ac.signal })
+        .then((st) => setSealed(Boolean(st.sealed)))
+        .catch(() => undefined);
+    };
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      window.removeEventListener("focus", check);
+      ac.abort();
+    };
   }, [reloadKey]);
 
   function onAdmin(value: string) {
@@ -356,108 +401,133 @@ export default function ProvidersPage() {
     clearAdminSession();
   }
 
+  const hasToken = admin.trim() !== "";
+  const needsSignIn = NOT_SIGNED_IN.has(session.status) && !hasToken;
+  // Remote devices cannot sign in, so the notice there would only point back to this page.
+  const showSignInNotice = needsSignIn && session.status !== "remote";
+
+  let blockedReason = "";
+  if (sealed) blockedReason = "Unlock the vault first.";
+  else if (needsSignIn) {
+    blockedReason =
+      session.status === "remote" ? "Paste the admin token above first." : "Sign in above first.";
+  }
+
   const cardCount = sections.reduce((n, s) => n + s.cards.length, 0);
 
   return (
     <PageContainer>
       <PageHeader
         title="Providers"
-        description="Get a key from a provider's site and paste it here. OpenVault checks that the key works before it saves it."
+        description="Paste a key from an AI service to test and save it."
       />
 
-      {sealed ? (
-        <WarningCallout
-          className="mb-6"
-          title="The vault is locked"
-          description="Unlock it to save keys."
-          actions={
-            <Button asChild size="sm" variant="outline">
-              <Link href="/vault">Open Vault</Link>
-            </Button>
-          }
-        />
-      ) : null}
-
-      <Card className="mb-8 max-w-2xl p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <Label htmlFor="admin-token">Admin token (optional)</Label>
-          {admin ? <StatusBadge tone="success">Entered for this tab</StatusBadge> : null}
-        </div>
-        <p className="mt-2 text-sm text-muted-foreground">
-          Only needed when this browser is not signed in, for example from another computer. On
-          this computer, sign in once on the Settings page instead.
-        </p>
-        <div className="mt-3 flex gap-2">
-          <Input
-            id="admin-token"
-            type="password"
-            name="admin"
-            autoComplete="off"
-            spellCheck={false}
-            placeholder="Paste the admin token"
-            value={admin}
-            onChange={(ev) => onAdmin(ev.target.value)}
+      <div className="space-y-4">
+        {sealed ? (
+          <WarningCallout
+            title="Vault locked"
+            description="Unlock it to save keys."
+            actions={
+              <Button asChild size="sm" variant="outline">
+                <Link href={OPEN_VAULT.href}>{OPEN_VAULT.label}</Link>
+              </Button>
+            }
           />
-          {admin ? (
-            <Button variant="ghost" className="h-11" onClick={onClearAdmin}>
-              Clear
+        ) : null}
+
+        {showSignInNotice ? (
+          <AdminRequiredNotice
+            title="Sign in to add keys"
+            message="You only need to do this once on this computer."
+            onSignedIn={session.refresh}
+          />
+        ) : null}
+
+        <details
+          open={tokenOpen}
+          onToggle={(ev) => setTokenOpen(ev.currentTarget.open)}
+          className="group max-w-xl"
+        >
+          <summary className="flex w-fit cursor-pointer select-none items-center gap-2 rounded text-sm font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+            Admin token
+            {hasToken ? <StatusBadge tone="success">Entered</StatusBadge> : null}
+          </summary>
+          <div className="mt-3 space-y-2">
+            <p className="text-xs text-muted-foreground">
+              Only needed if this browser cannot sign in. Find it in the admin token file in your
+              OpenVault folder. It stays in this tab only.
+            </p>
+            <div className="flex gap-2">
+              <Label htmlFor="admin-token" className="sr-only">
+                Admin token
+              </Label>
+              <Input
+                id="admin-token"
+                type="password"
+                name="admin"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="Paste admin token"
+                value={admin}
+                onChange={(ev) => onAdmin(ev.target.value)}
+              />
+              {admin ? (
+                <Button variant="ghost" className="h-11" onClick={onClearAdmin}>
+                  Clear
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div className="mt-8 empty:mt-0" aria-live="polite">
+        {loading && cardCount === 0 ? (
+          <p className="text-sm text-muted-foreground">Loading...</p>
+        ) : null}
+
+        {loadFailed ? (
+          <WarningCallout
+            tone="danger"
+            title="Could not load services"
+            description="Check OpenVault is running, then try again."
+            actions={
+              <Button size="sm" variant="outline" onClick={() => setReloadKey((k) => k + 1)}>
+                Try again
+              </Button>
+            }
+          />
+        ) : null}
+
+        {!loading && !loadFailed && cardCount === 0 ? (
+          <div className="flex flex-wrap items-center gap-3">
+            <p className="text-sm text-muted-foreground">No services listed right now.</p>
+            <Button asChild size="sm" variant="outline">
+              <Link href={SAVE_ON_KEYS.href}>Save a key</Link>
             </Button>
-          ) : null}
-        </div>
-        <p className="mt-2 text-xs text-muted-foreground">
-          Find it in the admin token file in your OpenVault folder. It stays in this browser tab
-          only.{" "}
-          {admin ? null : (
-            <>
-              <Link href="/settings" className="font-medium text-primary underline underline-offset-4">
-                Sign in this browser on Settings
-              </Link>{" "}
-              to skip this.
-            </>
-          )}
-        </p>
-      </Card>
-
-      {loading && cardCount === 0 ? (
-        <p className="text-sm text-muted-foreground">Loading providers...</p>
-      ) : null}
-
-      {loadFailed ? (
-        <WarningCallout
-          tone="danger"
-          className="mb-6"
-          title="Could not load the provider list"
-          description="Check that OpenVault is running on this computer, then try again."
-          actions={
-            <Button size="sm" variant="outline" onClick={() => setReloadKey((k) => k + 1)}>
-              Try again
-            </Button>
-          }
-        />
-      ) : null}
-
-      {!loading && !loadFailed && cardCount === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No providers are listed right now. You can still{" "}
-          <Link href="/keys#byok" className="font-medium text-primary underline underline-offset-4">
-            save a key on the Keys page
-          </Link>
-          .
-        </p>
-      ) : null}
+          </div>
+        ) : null}
+      </div>
 
       {sections.map((section) => {
         if (section.cards.length === 0) return null;
         const copy = SECTION_COPY[section.id];
         return (
-          <section key={section.id} data-section={section.id} className="mt-8 first:mt-0">
-            <h2 className="text-lg font-semibold tracking-tight text-foreground">
+          <section key={section.id} data-section={section.id} className="mt-8">
+            <h2 className="text-base font-semibold tracking-tight text-foreground">
               {copy?.title ?? section.title}
             </h2>
             {copy?.lead ? <p className="mt-1 text-sm text-muted-foreground">{copy.lead}</p> : null}
             <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {section.cards.map((card) => (
-                <ProviderCardForm key={card.id} card={card} admin={admin} />
+                <ProviderCardForm
+                  key={card.id}
+                  card={card}
+                  admin={admin}
+                  blockedReason={blockedReason}
+                  onSignInNeeded={session.refresh}
+                  onSealed={() => setSealed(true)}
+                />
               ))}
             </div>
           </section>

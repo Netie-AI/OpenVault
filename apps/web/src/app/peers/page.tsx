@@ -1,12 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { apiGet, apiPost, isApiError, isNotFound, LONG_TIMEOUT_MS } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { cn } from "@/lib/utils";
 
@@ -104,29 +107,6 @@ function probeMesh(): Promise<MeshPayload> {
   return probe;
 }
 
-type Tone = "success" | "danger" | "warning" | "neutral";
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
 /** Display names by peer kind (local_mesh.py PeerKind). */
 const KIND_NAME: Record<string, string> = {
   openvault: "OpenVault",
@@ -146,55 +126,37 @@ function isOptional(kind: string, pack: ConnectPack | undefined): boolean {
   return false;
 }
 
-type PeerView = { label: string; tone: Tone; line: string };
+type PeerView = { label: string; tone: StatusTone; line: string };
 
 function describePeer(peer: Peer, optional: boolean, hasPendingHandshake: boolean): PeerView {
   if (peer.kind === "openvault") {
-    return { label: "Running", tone: "success", line: "This is OpenVault, the app you are using now." };
+    return { label: "Running", tone: "success", line: "The app you are using now." };
   }
   const running = peer.status === "online" || peer.status === "approved";
   if (peer.status === "rejected") {
-    return { label: "Blocked", tone: "danger", line: "You blocked this app from connecting." };
+    return { label: "Blocked", tone: "danger", line: "You denied this app." };
   }
   // A refresh re-probes an announced peer back to online/offline, so the
   // open handshake, not the status, is what says it is waiting.
   if (hasPendingHandshake && !peer.approved) {
-    return {
-      label: "Waiting for approval",
-      tone: "warning",
-      line: "Asked to connect. Approve or deny it above.",
-    };
+    return { label: "Waiting", tone: "warning", line: "Approve or deny it above." };
   }
   if (peer.status === "pending_approve") {
-    return {
-      label: "Waiting for approval",
-      tone: "warning",
-      line: "Asked to connect. Press Check again to see the request.",
-    };
+    return { label: "Waiting", tone: "warning", line: "Press Check to see the request." };
   }
   if (running && peer.approved) {
     return { label: "Connected", tone: "success", line: "Running and connected." };
   }
   if (running) {
-    return { label: "Running", tone: "warning", line: "Running, but not connected yet." };
+    return { label: "Not connected", tone: "warning", line: "Running, not connected yet." };
   }
   if (peer.status === "offline") {
     if (optional) {
-      return {
-        label: "Optional, not running",
-        tone: "neutral",
-        line: "Not needed for everyday use. Nothing to do.",
-      };
+      return { label: "Optional", tone: "neutral", line: "Not needed for everyday use." };
     }
-    return {
-      label: "Not running",
-      tone: "warning",
-      line: peer.approved
-        ? "Connected before, but not answering now. Start it on this computer."
-        : "Not answering. Start it on this computer.",
-    };
+    return { label: "Not running", tone: "warning", line: "Start it on this computer." };
   }
-  return { label: "Not checked yet", tone: "neutral", line: "Press Check again to look for it." };
+  return { label: "Not checked", tone: "neutral", line: "Press Check to look for it." };
 }
 
 /** "A", "A and B", "A, B and C" */
@@ -209,35 +171,46 @@ function formatSeen(ts: number | null | undefined): string {
   return Number.isNaN(d.getTime()) ? "Never seen" : `Last seen ${d.toLocaleString()}`;
 }
 
-function describeError(err: unknown): string {
-  if (isApiError(err) && err.status === 401) return adminRequiredMessage();
-  if (isApiError(err) && err.status === 403) {
-    return "OpenVault only allows this on the computer it runs on. Open the console there.";
-  }
-  return "Could not check the other apps. Make sure OpenVault is running, then press Check again.";
+function isSignIn(err: unknown): boolean {
+  return isApiError(err) && err.status === 401;
 }
+
+function describeError(err: unknown): string {
+  if (isSignIn(err)) return adminRequiredMessage();
+  if (isApiError(err) && err.status === 403) {
+    return "This only works on the computer running OpenVault. Open the console there.";
+  }
+  return "Could not reach OpenVault. Check that it is running, then press Check.";
+}
+
+type Deciding = { id: string; approve: boolean };
 
 export default function PeersPage() {
   const [data, setData] = useState<MeshPayload | null>(null);
   const [err, setErr] = useState("");
+  const [signIn, setSignIn] = useState(false);
   const [checking, setChecking] = useState(true);
-  const [deciding, setDeciding] = useState<string | null>(null);
+  const [deciding, setDeciding] = useState<Deciding | null>(null);
   const [decideErr, setDecideErr] = useState("");
+  const [decided, setDecided] = useState("");
   // Only the newest check may write state; a slow older answer is dropped.
   const seq = useRef(0);
 
   const load = useCallback(async () => {
     const mine = ++seq.current;
     setChecking(true);
+    setDecided("");
     try {
       const payload = await probeMesh();
       if (mine !== seq.current) return;
       setData(payload);
       setErr("");
+      setSignIn(false);
     } catch (e) {
       if (mine !== seq.current) return;
       // Keep what is already on screen; just say the latest check failed.
       setErr(describeError(e));
+      setSignIn(isSignIn(e));
     } finally {
       if (mine === seq.current) setChecking(false);
     }
@@ -268,8 +241,10 @@ export default function PeersPage() {
   }, []);
 
   async function decideHandshake(hs: Handshake, approve: boolean) {
-    setDeciding(hs.request_id);
+    const name = displayName(hs.peer_kind, hs.name);
+    setDeciding({ id: hs.request_id, approve });
     setDecideErr("");
+    setDecided("");
     try {
       const out = await apiPost<{ handshake: Handshake; peer: Peer | null }>(
         `/api/local/handshake/${encodeURIComponent(hs.request_id)}/decide`,
@@ -283,6 +258,7 @@ export default function PeersPage() {
         const handshakes = { ...(prev.mesh.handshakes ?? {}), [hs.request_id]: out.handshake };
         return { ...prev, mesh: { ...prev.mesh, peers, handshakes } };
       });
+      setDecided(approve ? `${name} approved.` : `${name} denied.`);
     } catch (e) {
       if (isNotFound(e)) {
         setDecideErr("That request is gone. It may have been answered already.");
@@ -295,8 +271,9 @@ export default function PeersPage() {
         });
       } else if (isApiError(e) && (e.status === 401 || e.status === 403)) {
         setDecideErr(describeError(e));
+        if (isSignIn(e)) setSignIn(true);
       } else {
-        setDecideErr("Could not save your answer. Make sure OpenVault is running, then try again.");
+        setDecideErr("Your answer was not saved. Check that OpenVault is running, then try again.");
       }
     } finally {
       setDeciding(null);
@@ -321,7 +298,6 @@ export default function PeersPage() {
 
   const summary = useMemo(() => {
     let total = 0;
-    let running = 0;
     let connected = 0;
     const notRunning: string[] = [];
     // Approved before, but not answering now.
@@ -333,14 +309,13 @@ export default function PeersPage() {
       total += 1;
       const up = peer.status === "online" || peer.status === "approved";
       const name = displayName(peer.kind, peer.name);
-      if (up) running += 1;
       if (peer.status === "rejected") blocked.push(name);
       else if (peer.status === "pending_approve") notConnected.push(name);
       else if (!up) (peer.approved ? offline : notRunning).push(name);
       else if (!peer.approved) notConnected.push(name);
       if (up && peer.approved) connected += 1;
     }
-    return { total, running, connected, notRunning, offline, notConnected, blocked };
+    return { total, connected, notRunning, offline, notConnected, blocked };
   }, [peers, pack]);
 
   // perfect_local.ready stays true while an approved FreeIDE is offline, and
@@ -351,226 +326,209 @@ export default function PeersPage() {
   function nextStep(): string {
     if (allSet) return "Everything is connected.";
     const { notRunning, offline, notConnected, blocked } = summary;
-    if (pendingHandshakes.length > 0) return "Approve the apps waiting below.";
+    if (pendingHandshakes.length > 0) return "Approve or deny the apps waiting above.";
     const toStart = [...offline, ...notRunning];
     if (toStart.length > 0) {
       const many = toStart.length > 1;
       // An app approved before connects again once it runs; a new one may need a yes here.
       if (autoConnect || notRunning.length === 0) {
-        return `${joinAnd(toStart)} ${many ? "are" : "is"} not running. Start ${many ? "them" : "it"} on this computer and ${many ? "they connect by themselves" : "it connects by itself"}.`;
+        return `Start ${joinAnd(toStart)} on this computer. ${many ? "They connect by themselves." : "It connects by itself."}`;
       }
       const approveWho = offline.length > 0 ? joinAnd(notRunning) : many ? "them" : "it";
-      return `${joinAnd(toStart)} ${many ? "are" : "is"} not running. Start ${many ? "them" : "it"} on this computer, then approve ${approveWho} here.`;
+      return `Start ${joinAnd(toStart)} on this computer, then approve ${approveWho} here.`;
     }
     if (notConnected.length > 0) {
-      return `${joinAnd(notConnected)} ${notConnected.length > 1 ? "are" : "is"} running but not connected yet. Press Check again.`;
+      return `${joinAnd(notConnected)} ${notConnected.length > 1 ? "are" : "is"} not connected yet. Press Check.`;
     }
     if (blocked.length > 0) {
       const them = blocked.length > 1 ? "them" : "it";
-      return `You blocked ${joinAnd(blocked)}. To connect ${them}, restart ${them} on this computer.`;
+      return `You denied ${joinAnd(blocked)}. Restart ${them} to ask again.`;
     }
-    return "Start Cortex and FreeIDE on this computer, then press Check again.";
+    return "Start Cortex or FreeIDE on this computer, then press Check.";
   }
+
   const env = pack?.env ?? {};
+  const busyDeciding = deciding !== null;
 
   return (
     <PageContainer>
       <PageHeader
         title="Peers"
-        description="Other apps on this computer that work with OpenVault, like Cortex and FreeIDE. See which ones are running and connected."
+        description="Apps on this computer that work with OpenVault."
+        actions={
+          <Button onClick={() => void load()} disabled={checking || busyDeciding}>
+            <RefreshCw aria-hidden className={cn("size-3.5", checking && "animate-spin")} />
+            {checking ? "Checking..." : "Check"}
+          </Button>
+        }
       />
 
       <div className="space-y-6">
-        {err && (
-          <WarningCallout
-            tone="danger"
-            title="Could not check the other apps"
-            description={err}
-            actions={
-              !data ? (
-                <Button size="sm" variant="outline" disabled={checking} onClick={() => void load()}>
-                  {checking ? "Checking…" : "Check again"}
-                </Button>
-              ) : undefined
-            }
+        {signIn ? (
+          <AdminRequiredNotice
+            title="Sign in to check your apps"
+            message={adminRequiredMessage()}
+            onSignedIn={() => {
+              setSignIn(false);
+              setErr("");
+              setDecideErr("");
+              void load();
+            }}
           />
-        )}
+        ) : err ? (
+          <WarningCallout tone="danger" title="Check failed" description={err} />
+        ) : null}
 
         {!data && checking && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6">
-            <div className="flex items-center gap-3">
-              <RefreshCw aria-hidden className="size-4 shrink-0 animate-spin text-muted-foreground" />
-              <p className="text-sm text-muted-foreground">
-                Checking which apps are running. This can take up to 30 seconds.
-              </p>
-            </div>
-          </div>
+          <p
+            role="status"
+            aria-live="polite"
+            className="flex items-center gap-2 text-sm text-muted-foreground"
+          >
+            <RefreshCw aria-hidden className="size-4 shrink-0 animate-spin" />
+            Checking your apps. This can take 30 seconds.
+          </p>
         )}
 
-        {data && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-5">
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-base font-semibold text-foreground">Local setup</h2>
-                  {summary.total > 0 && (
-                    <StatusBadge tone={allSet ? "success" : "warning"}>
-                      {allSet ? "All set" : "Needs attention"}
-                    </StatusBadge>
-                  )}
-                </div>
-                <p className="text-sm text-foreground">
-                  {summary.total === 0
-                    ? "No other apps found yet."
-                    : `${summary.running} of ${summary.total} apps running, ${summary.connected} connected.`}
-                </p>
-                <p className="text-sm text-muted-foreground">{nextStep()}</p>
-              </div>
-              <Button
-                onClick={() => void load()}
-                disabled={checking || deciding !== null}
-                className="shrink-0 self-start"
-              >
-                <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
-                {checking ? "Checking…" : "Check again"}
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {data && (pendingHandshakes.length > 0 || decideErr) && (
-          <div data-glass className="rounded-2xl border border-warning-border bg-card p-5">
-            <h2 className="text-base font-semibold text-foreground">Waiting for approval</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              These apps asked to connect to OpenVault. Approve only apps you started yourself.
-            </p>
-            {decideErr && (
-              <WarningCallout
-                tone="danger"
-                title="Your answer was not saved"
-                description={decideErr}
-                className="mt-4"
-              />
+        {data && (pendingHandshakes.length > 0 || (decideErr && !signIn) || decided) && (
+          <section
+            data-glass
+            aria-label={pendingHandshakes.length > 0 ? undefined : "Approvals"}
+            aria-labelledby={pendingHandshakes.length > 0 ? "approve-title" : undefined}
+            className={cn(
+              "rounded-2xl border bg-card p-5",
+              pendingHandshakes.length > 0 ? "border-warning-border" : "border-border",
             )}
-            {pendingHandshakes.length > 0 && (
-              <ul className="mt-4 space-y-3">
+          >
+            {/* Kept mounted after the last answer so the result line below is still read out. */}
+            {pendingHandshakes.length > 0 ? (
+              <>
+                <h2 id="approve-title" className="text-base font-semibold text-foreground">
+                  Waiting for approval
+                </h2>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Approve only apps you started yourself.
+                </p>
+              </>
+            ) : null}
+            <div
+              aria-live="polite"
+              className={pendingHandshakes.length > 0 ? undefined : "[&>p:first-child]:mt-0"}
+            >
+              {decided && <p className="mt-3 text-sm text-success">{decided}</p>}
+              {decideErr && !signIn && <p className="mt-3 text-sm text-danger">{decideErr}</p>}
+              {checking && pendingHandshakes.length > 0 && (
+                <p className="mt-3 text-sm text-muted-foreground">Wait for the check to finish.</p>
+              )}
+            </div>
+            {pendingHandshakes.length > 0 ? (
+              <ul className="mt-3 divide-y divide-border">
                 {pendingHandshakes.map((hs) => {
-                  const busy = deciding === hs.request_id;
+                  const mine = deciding?.id === hs.request_id;
+                  const name = displayName(hs.peer_kind, hs.name);
+                  // A check running now would save its older copy over this answer.
+                  const disabled = busyDeciding || checking;
                   return (
                     <li
                       key={hs.request_id}
-                      className="flex flex-col gap-3 rounded-xl border border-border bg-background/40 p-4 sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-col gap-3 py-3 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
                     >
                       <div className="min-w-0">
-                        <p className="text-sm font-semibold text-foreground">
-                          {displayName(hs.peer_kind, hs.name)}
-                        </p>
-                        {hs.name && hs.name !== displayName(hs.peer_kind, hs.name) && (
+                        <p className="text-sm font-medium text-foreground">{name}</p>
+                        {hs.name && hs.name !== name && (
                           <p className="break-words text-xs text-muted-foreground">{hs.name}</p>
                         )}
                       </div>
                       <div className="flex shrink-0 flex-wrap gap-2">
-                        {/* A check running now would save its older copy over this answer. */}
                         <Button
                           size="sm"
-                          disabled={deciding !== null || checking}
+                          disabled={disabled}
                           onClick={() => void decideHandshake(hs, true)}
                         >
-                          {busy ? "Saving…" : "Approve"}
+                          {mine && deciding?.approve ? "Approving..." : "Approve"}
                         </Button>
                         <Button
                           size="sm"
                           variant="outline"
-                          disabled={deciding !== null || checking}
+                          disabled={disabled}
                           onClick={() => void decideHandshake(hs, false)}
                         >
-                          Deny
+                          {mine && !deciding?.approve ? "Denying..." : "Deny"}
                         </Button>
                       </div>
                     </li>
                   );
                 })}
               </ul>
-            )}
-          </div>
+            ) : null}
+          </section>
         )}
 
-        {data && peers.length === 0 && (
-          <div data-glass className="rounded-2xl border border-border bg-card p-6 text-center">
-            <p className="text-sm font-medium text-foreground">No other apps found</p>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Start Cortex or FreeIDE on this computer, then press Check again.
+        {data && (
+          <section
+            data-glass
+            aria-labelledby="apps-title"
+            className="rounded-2xl border border-border bg-card p-5"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="apps-title" className="text-base font-semibold text-foreground">
+                {summary.total === 0
+                  ? "No other apps found"
+                  : `${summary.connected} of ${summary.total} apps connected`}
+              </h2>
+              {summary.total > 0 && (
+                <StatusBadge tone={allSet ? "success" : "warning"}>
+                  {allSet ? "All set" : "Needs attention"}
+                </StatusBadge>
+              )}
+            </div>
+            <p aria-live="polite" className="mt-1 text-sm text-muted-foreground">
+              {nextStep()}
             </p>
-          </div>
-        )}
 
-        {data && peers.length > 0 && (
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-            {peers.map((peer) => {
-              const optional = isOptional(peer.kind, pack);
-              const hasPending = pendingHandshakes.some((hs) => hs.peer_kind === peer.kind);
-              const view = describePeer(peer, optional, hasPending);
-              return (
-                <div
-                  key={peer.key}
-                  data-glass
-                  className="flex flex-col rounded-2xl border border-border bg-card p-5"
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="min-w-0 break-words text-sm font-semibold text-foreground">
-                      {displayName(peer.kind, peer.name)}
-                    </h3>
-                    <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
-                  </div>
-                  <p className="mt-2 text-sm text-muted-foreground">{view.line}</p>
-                  {peer.kind !== "openvault" && (
-                    <p className="mt-1 text-xs text-muted-foreground">{formatSeen(peer.last_seen)}</p>
-                  )}
-                  <details className="mt-3 text-xs text-muted-foreground">
-                    <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-                      Technical details
-                    </summary>
-                    <dl className="mt-2 grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
-                      <dt>Name</dt>
-                      <dd className="min-w-0 break-words text-foreground">{peer.name}</dd>
-                      <dt>Address</dt>
-                      <dd className="min-w-0 break-all font-mono text-foreground">{peer.base_url}</dd>
-                      {peer.detail && (
-                        <>
-                          <dt>Last check</dt>
-                          <dd className="min-w-0 break-words font-mono text-foreground">
-                            {peer.detail}
-                          </dd>
-                        </>
-                      )}
-                    </dl>
-                  </details>
-                </div>
-              );
-            })}
-          </div>
+            {peers.length > 0 && (
+              <ul className="mt-4 divide-y divide-border">
+                {peers.map((peer) => {
+                  const optional = isOptional(peer.kind, pack);
+                  const hasPending = pendingHandshakes.some((hs) => hs.peer_kind === peer.kind);
+                  const view = describePeer(peer, optional, hasPending);
+                  return (
+                    <li key={peer.key} className="py-3 last:pb-0">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <h3 className="break-words text-sm font-medium text-foreground">
+                            {displayName(peer.kind, peer.name)}
+                          </h3>
+                          <p className="mt-0.5 text-sm text-muted-foreground">{view.line}</p>
+                          {peer.kind !== "openvault" && (
+                            <p className="text-xs text-muted-foreground">
+                              {formatSeen(peer.last_seen)}
+                            </p>
+                          )}
+                        </div>
+                        <StatusBadge tone={view.tone}>{view.label}</StatusBadge>
+                      </div>
+                      <TechnicalDetails
+                        className="mt-2"
+                        rows={[
+                          ["Name", peer.name],
+                          ["Address", peer.base_url],
+                          ["Last check", peer.detail],
+                        ]}
+                      />
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
         )}
 
         {data && Object.keys(env).length > 0 && (
-          <details
-            data-glass
-            className="rounded-2xl border border-border bg-card px-5 py-4 text-sm text-muted-foreground"
-          >
-            <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-              Addresses other apps use
-            </summary>
-            <p className="mt-3 text-xs">
-              Cortex and FreeIDE read these settings to find each other on this computer.
-            </p>
-            <dl className="mt-3 grid gap-3 text-xs sm:grid-cols-2">
-              {Object.entries(env).map(([key, value]) => (
-                <div key={key} className="min-w-0">
-                  <dt className="font-mono">{key}</dt>
-                  <dd className="break-all font-mono font-medium text-foreground">{value}</dd>
-                </div>
-              ))}
-            </dl>
-          </details>
+          <TechnicalDetails
+            summary="Settings other apps use"
+            rows={Object.entries(env).map(([key, value]) => [key, value] as const)}
+          />
         )}
       </div>
     </PageContainer>

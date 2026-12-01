@@ -9,11 +9,14 @@
  */
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { apiGet, apiPost, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
@@ -86,105 +89,79 @@ function settle<T>(result: PromiseSettledResult<T>, empty: T): Settled<T> {
     : { state: "error", error: result.reason };
 }
 
-const LOCAL_ONLY =
-  "This page only works on the computer running OpenVault. Open the console there.";
+const LOCAL_ONLY = "This page only works on the computer running OpenVault. Open the console there.";
+const SIGN_IN_FIRST = "Sign in above to see this.";
+
+function needsSignIn(err: unknown): boolean {
+  return isApiError(err) && err.status === 401;
+}
 
 function isLocalOnly(err: unknown): boolean {
   return isApiError(err) && (err.status === 401 || err.status === 403);
 }
 
 function errorText(err: unknown, fallback: string): string {
-  if (isApiError(err) && err.status === 401) return adminRequiredMessage();
+  if (needsSignIn(err)) return adminRequiredMessage();
   if (isLocalOnly(err)) return LOCAL_ONLY;
   if (isApiError(err) && (err.kind === "network" || err.kind === "timeout")) {
-    return "Could not reach OpenVault. Check that it is running, then click Refresh.";
+    return "Could not reach OpenVault. Check that it is running, then press Refresh.";
   }
   return fallback;
+}
+
+/** Section text for a failed load. A 401 points at the one sign-in box at the top. */
+function sectionError(err: unknown, fallback: string): string {
+  return needsSignIn(err) ? SIGN_IN_FIRST : errorText(err, fallback);
 }
 
 function wasCancelled(err: unknown): boolean {
   return isApiError(err) && err.kind === "aborted";
 }
 
-type Tone = "success" | "warning" | "info" | "neutral";
+type ActionCopy = { title: string; body: string; button: string; busy: string; unavailable: string };
 
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  info: { box: "border-info-border bg-info-bg text-info", dot: "bg-info" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
-function TechnicalDetails({ rows }: { rows: Array<[string, string | null | undefined]> }) {
-  const shown = rows.filter((row): row is [string, string] => Boolean(row[1]));
-  if (shown.length === 0) return null;
-  return (
-    <details className="mt-4 text-xs text-muted-foreground">
-      <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-        Technical details
-      </summary>
-      <dl className="mt-2 space-y-1.5">
-        {shown.map(([k, v]) => (
-          <div key={k} className="min-w-0">
-            <dt className="inline text-muted-foreground">{k}: </dt>
-            <dd className="inline break-all font-mono text-foreground">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </details>
-  );
-}
-
-function Row({ k, v }: { k: string; v: string }) {
-  return (
-    <div className="flex flex-col gap-0.5 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-      <dt className="text-sm text-muted-foreground">{k}</dt>
-      <dd className="text-sm font-medium text-foreground">{v}</dd>
-    </div>
-  );
-}
-
-const ACTION_COPY: Record<string, { title: string; body: string; button: string; unavailable: string }> = {
+const ACTION_COPY: Record<string, ActionCopy> = {
   "gpu.status": {
-    title: "Graphics card status",
-    body: "Read the temperature, load and memory use of the graphics card.",
-    button: "Check now",
-    unavailable: "OpenVault cannot read the graphics card on this computer.",
+    title: "Graphics card",
+    body: "Temperature, load and memory use.",
+    button: "Check",
+    busy: "Checking...",
+    unavailable: "OpenVault cannot read the graphics card here.",
   },
   "cpu.hint": {
-    title: "Processor power plan",
-    body: "See the power setting OpenVault suggests for steady speed. Nothing is changed.",
-    button: "Preview suggestion",
-    unavailable: "OpenVault cannot suggest a power plan on this computer.",
+    title: "Processor power",
+    body: "A suggested power setting for steady speed.",
+    button: "Preview",
+    busy: "Previewing...",
+    unavailable: "No suggestion for this computer.",
   },
   "gpu.power_hint": {
     title: "Graphics card power",
-    body: "Change how much power the graphics card may use.",
+    body: "How much power the graphics card may use.",
     button: "Preview",
-    unavailable: "Not available yet. OpenVault cannot change graphics card power on this computer.",
+    busy: "Previewing...",
+    unavailable: "This computer does not allow it yet.",
   },
   "fan.set": {
     title: "Fan speed",
-    body: "Set how fast the fans spin.",
+    body: "How fast the fans spin.",
     button: "Preview",
-    unavailable:
-      "Not available. This computer does not let apps set the fan speed. Use your system's power settings instead.",
+    busy: "Previewing...",
+    unavailable: "This computer does not allow it. Use its power settings.",
   },
 };
+
+function copyFor(id: string): ActionCopy {
+  return (
+    ACTION_COPY[id] ?? {
+      title: id,
+      body: "",
+      button: "Preview",
+      busy: "Previewing...",
+      unavailable: "Not available on this computer.",
+    }
+  );
+}
 
 function detailFor(caps: Capabilities, id: string): string | undefined {
   if (id === "gpu.status") return caps.gpu_status_detail;
@@ -208,20 +185,21 @@ function looksLikeCommand(text: string): boolean {
 }
 
 function ResultView({ id, result }: { id: string; result: ActionResult }) {
+  const box = "mt-3 rounded-lg bg-muted/40 p-3 text-sm";
   if (!result.ok) {
     return (
-      <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
+      <div className={box}>
         <p className="text-foreground">
-          {id === "gpu.status" ? "Could not read the graphics card." : "Nothing to show for this one."}
+          {id === "gpu.status" ? "Could not read the graphics card." : "No suggestion this time."}
         </p>
-        <TechnicalDetails rows={[["Error", result.error]]} />
+        <TechnicalDetails className="mt-2" rows={[["Error", result.error]]} />
       </div>
     );
   }
   if (id === "gpu.status") {
     const devices = result.devices ?? [];
     return (
-      <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
+      <div className={box}>
         {devices.length === 0 ? (
           <p className="text-muted-foreground">No graphics card found.</p>
         ) : (
@@ -246,27 +224,34 @@ function ResultView({ id, result }: { id: string; result: ActionResult }) {
     const command = result.recommendation.split("#")[0].trim();
     if (!looksLikeCommand(command)) {
       return (
-        <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
-          <p className="text-foreground">OpenVault did not change anything. Its suggestion:</p>
-          <p className="mt-2 text-foreground">{result.recommendation.trim()}</p>
+        <div className={box}>
+          <p className="text-muted-foreground">Suggestion. Nothing was changed.</p>
+          <p className="mt-1 text-foreground">{result.recommendation.trim()}</p>
         </div>
       );
     }
     return (
-      <div className="mt-3 rounded-lg border border-border bg-background/60 p-3 text-sm">
-        <p className="text-foreground">
-          OpenVault did not change anything. To apply the suggestion yourself, run this in a terminal:
-        </p>
-        <code className="mt-2 block break-all rounded-md border border-border bg-card px-2 py-1.5 font-mono text-xs text-foreground">
+      <div className={box}>
+        <p className="text-muted-foreground">Nothing was changed. To apply it, run this in a terminal:</p>
+        <code className="mt-2 block break-all rounded-md bg-card px-2 py-1.5 font-mono text-xs text-foreground">
           {command}
         </code>
       </div>
     );
   }
+  return <p className="mt-3 text-sm text-muted-foreground">Done. Nothing was changed.</p>;
+}
+
+function Row({ k, v }: { k: string; v: string }) {
   return (
-    <p className="mt-3 text-sm text-muted-foreground">Preview finished. Nothing was changed.</p>
+    <div className="flex flex-col gap-0.5 py-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+      <dt className="text-sm text-muted-foreground">{k}</dt>
+      <dd className="text-sm font-medium text-foreground">{v}</dd>
+    </div>
   );
 }
+
+const SECTION = "rounded-2xl border border-border bg-card p-5";
 
 export default function SystemPage() {
   const [catalog, setCatalog] = useState<Settled<Catalog>>({ state: "loading" });
@@ -277,6 +262,8 @@ export default function SystemPage() {
   const [running, setRunning] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, ActionResult>>({});
   const [actionErr, setActionErr] = useState<Record<string, string>>({});
+  // A hardware check can need sign-in even when the page itself loaded.
+  const [actionSignIn, setActionSignIn] = useState(false);
 
   const load = useCallback(async (signal: AbortSignal) => {
     const [cat, b, c] = await Promise.allSettled([
@@ -302,6 +289,7 @@ export default function SystemPage() {
     setBusy(true);
     setResults({});
     setActionErr({});
+    setActionSignIn(false);
     setRound((n) => n + 1);
   }
 
@@ -317,158 +305,160 @@ export default function SystemPage() {
       });
       setResults((prev) => ({ ...prev, [id]: res?.result ?? {} }));
     } catch (err) {
+      if (needsSignIn(err)) setActionSignIn(true);
       setActionErr((prev) => ({
         ...prev,
-        [id]: errorText(err, "That check did not finish. Try again."),
+        [id]: needsSignIn(err)
+          ? "Sign in above, then try again."
+          : errorText(err, "That did not finish. Try again."),
       }));
     } finally {
       setRunning(null);
     }
   }
 
-  const allLocalOnly =
-    [catalog, bind, caps].every((s) => s.state === "error" && isLocalOnly(s.error));
+  const loads = [catalog, bind, caps];
+  const signIn = actionSignIn || loads.some((s) => s.state === "error" && needsSignIn(s.error));
+  const allLocalOnly = loads.every((s) => s.state === "error" && isLocalOnly(s.error));
 
   const plans = catalog.state === "ok" ? Object.values(catalog.value.plans ?? {}) : [];
+  const usage = catalog.state === "ok" ? catalog.value.usage : undefined;
   const actions = caps.state === "ok" ? caps.value.actions ?? [] : [];
   const firstRunnable = actions.find((a) => a.capability)?.id;
+  const host = bind.state === "ok" ? bind.value.default_host : undefined;
 
   return (
     <PageContainer>
       <PageHeader
         title="System"
-        description="Check this computer's hardware, see who can connect to OpenVault, and see your plans."
+        description="Hardware, connections and plans for this computer."
+        actions={
+          <Button variant="outline" onClick={refresh} disabled={busy}>
+            <RefreshCw aria-hidden className={cn("size-3.5", busy && "animate-spin")} />
+            {busy ? "Refreshing..." : "Refresh"}
+          </Button>
+        }
       />
 
-      <div className="-mt-4 mb-4 flex justify-end">
-        <Button variant="outline" size="sm" onClick={refresh} disabled={busy}>
-          <RefreshCw className={cn("size-3.5", busy && "animate-spin")} />
-          {busy ? "Checking..." : "Refresh"}
-        </Button>
-      </div>
+      {signIn ? (
+        <AdminRequiredNotice
+          title="Sign in to see system details"
+          message={adminRequiredMessage()}
+          onSignedIn={refresh}
+          className="mb-6"
+        />
+      ) : null}
 
-      {allLocalOnly ? (
+      {allLocalOnly && !signIn ? (
         <WarningCallout tone="warning" title="Open this on the OpenVault computer" description={LOCAL_ONLY} />
-      ) : (
+      ) : allLocalOnly ? null : (
         <div className="space-y-6">
-          <section data-glass aria-labelledby="hw-title" className="rounded-2xl border border-border bg-card p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 id="hw-title" className="text-sm font-semibold text-foreground">
-                Hardware
-              </h2>
-              <StatusBadge tone="info">Preview only</StatusBadge>
-            </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              OpenVault only reads or previews here. It never changes your hardware from this page.
-            </p>
+          <section data-glass aria-labelledby="hw-title" className={SECTION}>
+            <h2 id="hw-title" className="text-base font-semibold text-foreground">
+              Hardware
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">Nothing here changes your hardware.</p>
 
             {caps.state === "loading" ? (
-              <p className="mt-4 text-sm text-muted-foreground">Checking what OpenVault can control...</p>
+              <p role="status" className="mt-4 text-sm text-muted-foreground">
+                Loading...
+              </p>
             ) : caps.state === "error" ? (
-              <p className="mt-4 text-sm text-danger">
-                {errorText(caps.error, "Could not check the hardware controls. Click Refresh to try again.")}
+              <p role="alert" className="mt-4 text-sm text-danger">
+                {sectionError(caps.error, "Could not load hardware checks. Press Refresh to try again.")}
               </p>
             ) : actions.length === 0 ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                No hardware controls are available on this computer.
-              </p>
+              <p className="mt-4 text-sm text-muted-foreground">No hardware checks on this computer.</p>
             ) : (
-              <ul className="mt-4 divide-y divide-border">
-                {actions.map((a) => {
-                  const copy = ACTION_COPY[a.id] ?? {
-                    title: a.id,
-                    body: "",
-                    button: "Preview",
-                    unavailable: "Not available on this computer.",
-                  };
-                  const available = a.capability === true;
-                  return (
-                    <li key={a.id} className="py-4 first:pt-0 last:pb-0">
-                      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-sm font-medium text-foreground">{copy.title}</h3>
-                            {!available ? (
-                              <StatusBadge tone="neutral">Not available</StatusBadge>
-                            ) : null}
+              <>
+                <ul className="mt-4 divide-y divide-border">
+                  {actions.map((a) => {
+                    const copy = copyFor(a.id);
+                    const available = a.capability === true;
+                    return (
+                      <li key={a.id} className="py-3 first:pt-0 last:pb-0">
+                        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-sm font-medium text-foreground">{copy.title}</h3>
+                              {!available ? <StatusBadge tone="neutral">Not available</StatusBadge> : null}
+                            </div>
+                            <p className="mt-0.5 text-sm text-muted-foreground">
+                              {available ? copy.body : copy.unavailable}
+                            </p>
                           </div>
-                          <p className="mt-1 text-sm text-muted-foreground">
-                            {available ? copy.body : copy.unavailable}
-                          </p>
+                          {available ? (
+                            <Button
+                              size="sm"
+                              variant={a.id === firstRunnable ? "default" : "outline"}
+                              className="shrink-0 self-start"
+                              disabled={running !== null}
+                              onClick={() => void runPreview(a.id)}
+                            >
+                              {running === a.id ? copy.busy : copy.button}
+                            </Button>
+                          ) : null}
                         </div>
-                        {available ? (
-                          <Button
-                            size="sm"
-                            variant={a.id === firstRunnable ? "default" : "outline"}
-                            className="shrink-0 self-start"
-                            disabled={running !== null}
-                            onClick={() => void runPreview(a.id)}
-                          >
-                            {running === a.id ? "Checking..." : copy.button}
-                          </Button>
-                        ) : null}
-                      </div>
-                      {actionErr[a.id] ? (
-                        <p className="mt-2 text-sm text-danger">{actionErr[a.id]}</p>
-                      ) : null}
-                      {results[a.id] ? <ResultView id={a.id} result={results[a.id]} /> : null}
-                      {caps.state === "ok" ? (
-                        <TechnicalDetails
-                          rows={[
-                            ["Action", a.id],
-                            ["Detail", detailFor(caps.value, a.id)],
-                          ]}
-                        />
-                      ) : null}
-                    </li>
-                  );
-                })}
-              </ul>
+                        <div aria-live="polite">
+                          {actionErr[a.id] ? (
+                            <p className="mt-2 text-sm text-danger">{actionErr[a.id]}</p>
+                          ) : null}
+                          {results[a.id] ? <ResultView id={a.id} result={results[a.id]} /> : null}
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                {caps.state === "ok" ? (
+                  <TechnicalDetails
+                    className="mt-4"
+                    rows={[
+                      ["Platform", caps.value.platform],
+                      ...actions.map((a) => {
+                        const detail = detailFor(caps.value, a.id);
+                        return [copyFor(a.id).title, detail ? `${a.id}: ${detail}` : a.id] as const;
+                      }),
+                    ]}
+                  />
+                ) : null}
+              </>
             )}
           </section>
 
-          <section data-glass aria-labelledby="conn-title" className="rounded-2xl border border-border bg-card p-5">
-            <h2 id="conn-title" className="text-sm font-semibold text-foreground">
+          <section data-glass aria-labelledby="conn-title" className={SECTION}>
+            <h2 id="conn-title" className="text-base font-semibold text-foreground">
               Connections
             </h2>
-            <p className="mt-1 text-sm text-muted-foreground">Who can reach OpenVault on this computer.</p>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Never paste your OpenVault token into another app or a chat.
+            </p>
             {bind.state === "loading" ? (
-              <p className="mt-4 text-sm text-muted-foreground">Loading...</p>
+              <p role="status" className="mt-4 text-sm text-muted-foreground">
+                Loading...
+              </p>
             ) : bind.state === "error" ? (
-              <p className="mt-4 text-sm text-danger">
-                {errorText(bind.error, "Could not load the connection settings. Click Refresh to try again.")}
+              <p role="alert" className="mt-4 text-sm text-danger">
+                {sectionError(bind.error, "Could not load connection settings. Press Refresh to try again.")}
               </p>
             ) : (
               <>
                 <dl className="mt-3 divide-y divide-border">
-                  <Row
-                    k="Reachable from other computers"
-                    v={bind.value.public_bind_allowed ? "Yes" : "No"}
-                  />
+                  <Row k="Other computers can connect" v={bind.value.public_bind_allowed ? "Yes" : "No"} />
                   <Row
                     k="Listens on"
-                    v={
-                      !bind.value.default_host ||
-                      ["127.0.0.1", "localhost", "::1"].includes(bind.value.default_host)
-                        ? "This computer only"
-                        : bind.value.default_host
-                    }
+                    v={!host || ["127.0.0.1", "localhost", "::1"].includes(host) ? "This computer only" : host}
                   />
                   <Row
-                    k="New app keys can be issued"
-                    v={bind.value.mint_loopback_only ? "Only from this computer" : "From other computers too"}
+                    k="New app keys"
+                    v={bind.value.mint_loopback_only ? "This computer only" : "Any computer"}
                   />
                 </dl>
-                <p className="mt-3 text-sm text-muted-foreground">
-                  Never paste an OpenVault token into another app or a chat.
-                </p>
                 <TechnicalDetails
+                  className="mt-3"
                   rows={[
                     [
                       "Address",
-                      bind.value.default_host
-                        ? `${bind.value.default_host}${bind.value.custody_port ? `:${bind.value.custody_port}` : ""}`
-                        : null,
+                      host ? `${host}${bind.value.custody_port ? `:${bind.value.custody_port}` : ""}` : null,
                     ],
                     ["Internal writers", bind.value.internal_writers_url],
                     ["Public keys (JWKS)", bind.value.jwks_url || bind.value.jwks_uri],
@@ -480,62 +470,63 @@ export default function SystemPage() {
             )}
             <div className="mt-4 flex flex-wrap gap-2">
               <Button asChild size="sm" variant="outline">
-                <Link href="/freeroute">Check FreeRoute</Link>
-              </Button>
-              <Button asChild size="sm" variant="outline">
                 <Link href="/keys">Manage keys</Link>
+              </Button>
+              <Button asChild size="sm" variant="ghost">
+                <Link href="/freeroute">Open FreeRoute</Link>
               </Button>
             </div>
           </section>
 
-          <section aria-labelledby="plans-title">
-            <h2 id="plans-title" className="text-sm font-semibold text-foreground">
-              Plans
-            </h2>
-            <p className="mb-3 mt-1 text-sm text-muted-foreground">
-              The plans you offer. Prices here are for display only. Nobody is billed from this page.
-              {catalog.state === "ok"
-                ? catalog.value.usage?.priced
-                  ? catalog.value.usage.unit_sign
-                    ? ` Usage is priced at ${catalog.value.usage.unit_sign}.`
-                    : " Usage pricing is set."
-                  : " Usage pricing is not set yet."
-                : ""}
-            </p>
+          <section data-glass aria-labelledby="plans-title" className={SECTION}>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="plans-title" className="text-base font-semibold text-foreground">
+                Plans
+              </h2>
+              {usage ? (
+                <StatusBadge tone={usage.priced ? "success" : "neutral"}>
+                  {usage.priced
+                    ? usage.unit_sign
+                      ? `Usage ${usage.unit_sign}`
+                      : "Usage priced"
+                    : "Usage price not set"}
+                </StatusBadge>
+              ) : null}
+            </div>
+            <p className="mt-1 text-sm text-muted-foreground">Prices shown only. Nobody is billed here.</p>
             {catalog.state === "loading" ? (
-              <p className="text-sm text-muted-foreground">Loading plans...</p>
+              <p role="status" className="mt-4 text-sm text-muted-foreground">
+                Loading...
+              </p>
             ) : catalog.state === "error" ? (
-              <p className="text-sm text-danger">
-                {errorText(catalog.error, "Could not load the plans. Click Refresh to try again.")}
+              <p role="alert" className="mt-4 text-sm text-danger">
+                {sectionError(catalog.error, "Could not load plans. Press Refresh to try again.")}
               </p>
             ) : plans.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No plans are set up yet.</p>
+              <p className="mt-4 text-sm text-muted-foreground">No plans set up yet.</p>
             ) : (
-              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              <ul className="mt-3 divide-y divide-border">
                 {plans.map((p) => {
                   const team = p.family === "team";
-                  const price = p.display_usd_sign || "";
                   const seat = p.seat_usd_sign || "";
                   return (
-                    <div key={p.id} data-glass className="rounded-2xl border border-border bg-card p-4">
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="text-sm font-semibold text-foreground">{p.display_name}</p>
-                        <span className="text-sm font-semibold tabular-nums text-foreground">{price}</span>
+                    <li key={p.id} className="flex items-start justify-between gap-3 py-3 last:pb-0">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-foreground">{p.display_name}</p>
+                        <p className="mt-0.5 text-sm text-muted-foreground">
+                          {team ? (seat ? `For teams. Plus ${seat} per seat.` : "For teams.") : "For one person."}
+                          {p.usage_credit_discount_pct
+                            ? ` ${p.usage_credit_discount_pct}% off usage.`
+                            : ""}
+                        </p>
                       </div>
-                      <p className="mt-1 text-sm text-muted-foreground">
-                        {team
-                          ? seat
-                            ? `For teams. Plus ${seat} for each seat.`
-                            : "For teams."
-                          : "For one person."}
-                        {p.usage_credit_discount_pct
-                          ? ` Includes ${p.usage_credit_discount_pct}% off usage.`
-                          : ""}
-                      </p>
-                    </div>
+                      <span className="shrink-0 text-sm font-semibold tabular-nums text-foreground">
+                        {p.display_usd_sign || ""}
+                      </span>
+                    </li>
                   );
                 })}
-              </div>
+              </ul>
             )}
           </section>
         </div>

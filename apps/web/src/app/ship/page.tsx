@@ -12,12 +12,14 @@ import {
   isApiError,
   ovUrl,
 } from "@/lib/api/client";
-import { adminRequiredMessage } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { frameworks } from "@/lib/frameworks";
 import { cn } from "@/lib/utils";
@@ -70,7 +72,11 @@ type GitHubStatus = {
 
 type Notice = { tone: "info" | "success" | "danger"; text: string } | null;
 
-/** Short chip names. The backend titles are long and full of jargon. */
+/** What the page is busy with, so the right button can say so. */
+type Task = "folder" | "zip" | "detect" | "host" | "deploy";
+
+type GhTask = "connect" | "save" | "remove";
+
 const TARGET_LABEL: Record<string, string> = {
   spaceship_ftp: "Spaceship",
   cloudflare_pages: "Cloudflare Pages",
@@ -81,16 +87,14 @@ const TARGET_LABEL: Record<string, string> = {
   local_demo: "Practice run",
 };
 
-/** One plain sentence per host, shown under the chips. */
 const TARGET_TEXT: Record<string, string> = {
-  spaceship_ftp: "Uploads your site to the Spaceship hosting you already pay for.",
-  cloudflare_pages: "Free hosting for websites. You need a Cloudflare account and an API token.",
-  coolify: "Deploys to a Coolify server you run yourself.",
-  netlify: "Free hosting for websites. You need a Netlify account and an access token.",
-  vps_ssh:
-    "We sign in to a server you rent (for example Hetzner or DigitalOcean), set it up and run your app there.",
-  aws_guide: "A step-by-step guide for hosting on AWS. Nothing is deployed from here yet.",
-  local_demo: "Runs the deploy steps on this computer as a practice. Nothing goes online.",
+  spaceship_ftp: "Uploads to the Spaceship hosting you already pay for.",
+  cloudflare_pages: "Free website hosting. Needs a Cloudflare account and token.",
+  coolify: "Deploys to a Coolify server you run.",
+  netlify: "Free website hosting. Needs a Netlify account and token.",
+  vps_ssh: "We set up a server you rent and run your app there.",
+  aws_guide: "A setup guide only. Nothing deploys from here yet.",
+  local_demo: "Runs the steps on this computer. Nothing goes online.",
 };
 
 type NextStep = {
@@ -101,32 +105,31 @@ type NextStep = {
 const KEYS_LINK = { href: "/keys", label: "Open Keys" };
 const CLOUDFLARE_TOKEN_LINK = {
   href: "https://dash.cloudflare.com/profile/api-tokens",
-  label: "Create a Cloudflare token",
+  label: "Create Cloudflare token",
   external: true,
 };
 
-/** What to do when a host is not ready, in words a non-engineer can act on. */
 const NEXT_STEP: Record<string, NextStep> = {
   cloudflare_pages: {
-    text: "Create a Cloudflare API token with the Cloudflare Pages: Edit permission, save it on the Keys page, then press Check again.",
+    text: "Create a Cloudflare token with Pages edit access, save it in Keys, then check again.",
     links: [CLOUDFLARE_TOKEN_LINK, KEYS_LINK],
   },
   netlify: {
-    text: "Add your Netlify access token on the Keys page, then press Check again.",
+    text: "Save your Netlify token in Keys, then check again.",
     links: [KEYS_LINK],
   },
   coolify: {
-    text: "Coolify is not set up on this computer yet. It needs your Coolify server address and an access token. The technical details list the settings.",
+    text: "Coolify is not set up on this computer. Technical details list what it needs.",
   },
   spaceship_ftp: {
-    text: "Spaceship hosting is not set up on this computer yet. It needs your FTP host, user name and password. The technical details list the settings.",
+    text: "Spaceship is not set up on this computer. Technical details list what it needs.",
   },
   vps_ssh: {
-    text: "Type your server's IP address or name in the box above, then press Check this server.",
+    text: "Enter your server address above, then press Check server.",
   },
   aws_guide: {
-    text: "AWS cannot be deployed from here yet. Open the AWS setup guide instead.",
-    links: [{ href: "/ship/cicd", label: "Open the AWS guide" }],
+    text: "Use the AWS guide instead.",
+    links: [{ href: "/ship/cicd", label: "Open AWS guide" }],
   },
 };
 
@@ -136,17 +139,17 @@ function nextStep(target: string, blocker = ""): NextStep | undefined {
     const b = blocker.toLowerCase();
     if (b.includes("account id")) {
       return {
-        text: "Cloudflare also needs your account ID on this computer. Open any domain in the Cloudflare dashboard; the account ID is on its Overview page. The technical details name the setting.",
+        text: "Cloudflare also needs your account ID. It is on any domain's Overview page in Cloudflare. Technical details name the setting.",
       };
     }
     if (b.includes("wrangler")) {
       return {
-        text: "Cloudflare's upload tool (wrangler) is not installed on this computer. Install it with npm install -g wrangler, then press Check again.",
+        text: "Install Cloudflare's upload tool with npm install -g wrangler, then check again.",
       };
     }
     if (b.includes("rejected")) {
       return {
-        text: "Cloudflare did not accept the saved token. Create a new one with the Cloudflare Pages: Edit permission, save it on the Keys page, then press Check again.",
+        text: "Cloudflare rejected the saved token. Create a new one with Pages edit access and save it in Keys.",
         links: [CLOUDFLARE_TOKEN_LINK, KEYS_LINK],
       };
     }
@@ -158,26 +161,14 @@ const CATEGORY_TEXT: Record<string, string> = {
   static: "Website",
   frontend: "Website with a build step",
   backend: "Server app",
-  fullstack: "Full app (website and server)",
+  fullstack: "Website and server",
 };
 
 function appTypeName(stack: Stack): string {
   const id = stack.framework || stack.primary || "";
   if (id === "static") return "Plain website";
-  if (!id || id === "unknown") return "Not sure yet";
+  if (!id || id === "unknown") return "Not sure";
   return frameworks.find((fw) => fw.id === id)?.name || id;
-}
-
-function suggestionText(rec: Recommend, stack: Stack | null): string {
-  const label = TARGET_LABEL[rec.target || ""] || rec.target || "this host";
-  const kind = stack?.category || stack?.primary;
-  if (rec.target === "cloudflare_pages" && kind === "static") {
-    return "We suggest Cloudflare Pages because your project is a plain website, and it hosts websites for free.";
-  }
-  if (rec.target === "local_demo") {
-    return "We suggest a practice run first. Nothing goes online.";
-  }
-  return `We suggest ${label} for this kind of project.`;
 }
 
 function isAbsolutePath(p: string): boolean {
@@ -188,85 +179,55 @@ function describeError(e: unknown): string {
   if (isApiError(e)) {
     if (e.kind === "network") return "OpenVault is not answering. Check it is running, then try again.";
     if (e.kind === "timeout") return "This took too long. Try again.";
-    if (e.status >= 500) return `Something went wrong inside OpenVault (error ${e.status}). Try again.`;
+    if (e.status >= 500) return "Something went wrong in OpenVault. Try again.";
     return e.message;
   }
   return e instanceof Error ? e.message : String(e);
 }
 
-type Tone = "success" | "danger" | "warning" | "info" | "muted";
-
-const TONE: Record<Tone, string> = {
-  success: "border-success-border bg-success-bg text-success",
-  danger: "border-danger-border bg-danger-bg text-danger",
-  warning: "border-warning-border bg-warning-bg text-warning",
-  info: "border-info-border bg-info-bg text-info",
-  muted: "border-border bg-muted text-muted-foreground",
-};
-
-function Pill({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${TONE[tone]}`}
-    >
-      <span aria-hidden className="size-1.5 rounded-full bg-current" />
-      {children}
-    </span>
-  );
-}
-
-function TechnicalDetails({ value }: { value: unknown }) {
-  return (
-    <details className="mt-3 text-xs text-muted-foreground">
-      <summary className="cursor-pointer select-none hover:text-foreground">Technical details</summary>
-      <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border bg-background p-3 font-mono text-[11px]">
-        {typeof value === "string" ? value : JSON.stringify(value, null, 2)}
-      </pre>
-    </details>
-  );
-}
-
-function StepCard({
+function Step({
   n,
   title,
-  description,
+  hint,
   children,
   className,
   ...rest
 }: {
-  n?: number;
+  n: number;
   title: string;
-  description?: ReactNode;
+  hint?: ReactNode;
   children: ReactNode;
   className?: string;
 } & HTMLAttributes<HTMLElement>) {
+  const headingId = `ship-step-${n}`;
   return (
-    <section
-      data-glass
-      className={cn("rounded-2xl border border-border bg-card p-5", className)}
-      {...rest}
-    >
+    <section aria-labelledby={headingId} className={cn("p-5 sm:p-6", className)} {...rest}>
       <div className="mb-4 flex items-start gap-3">
-        {n ? (
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-semibold text-foreground">
-            {n}
-          </span>
-        ) : null}
+        <span
+          aria-hidden
+          className="flex size-6 shrink-0 items-center justify-center rounded-full bg-muted text-xs font-semibold text-foreground"
+        >
+          {n}
+        </span>
         <div className="min-w-0">
-          <h2 className="text-sm font-semibold text-foreground">{title}</h2>
-          {description ? (
-            <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>
+          <h2 id={headingId} className="text-sm font-semibold text-foreground">
+            {title}
+          </h2>
+          {hint ? (
+            <p className="mt-0.5 text-sm text-muted-foreground" aria-live="polite">
+              {hint}
+            </p>
           ) : null}
         </div>
       </div>
-      {children}
+      <div className="sm:pl-9">{children}</div>
     </section>
   );
 }
 
 function Working({ text }: { text: string }) {
   return (
-    <p className="mt-3 flex items-center gap-2 text-xs text-muted-foreground" role="status">
+    <p className="mt-3 flex items-center gap-2 text-sm text-muted-foreground" role="status">
       <Loader2 className="size-3.5 animate-spin" aria-hidden />
       {text}
     </p>
@@ -277,7 +238,15 @@ function NoticeLine({ notice }: { notice: Notice }) {
   if (!notice) return null;
   const tone =
     notice.tone === "danger" ? "text-danger" : notice.tone === "success" ? "text-success" : "text-muted-foreground";
-  return <p className={`mt-3 text-sm ${tone}`}>{notice.text}</p>;
+  return (
+    <p className={`mt-3 text-sm ${tone}`} role={notice.tone === "danger" ? "alert" : "status"}>
+      {notice.text}
+    </p>
+  );
+}
+
+function Spin() {
+  return <Loader2 className="animate-spin" aria-hidden />;
 }
 
 export default function ShipPage() {
@@ -296,20 +265,26 @@ export default function ShipPage() {
   const [projectNotice, setProjectNotice] = useState<Notice>(null);
   const [hostErr, setHostErr] = useState("");
   const [deployErr, setDeployErr] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [phase, setPhase] = useState<{ card: 1 | 2 | 3; text: string } | null>(null);
+  const [deployNeedsAdmin, setDeployNeedsAdmin] = useState(false);
+  const [phase, setPhase] = useState<{ step: 1 | 2 | 3; task: Task; text: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const busy = phase !== null;
 
   const [gh, setGh] = useState<GitHubStatus | null>(null);
   const [ghLoading, setGhLoading] = useState(true);
-  const [ghBusy, setGhBusy] = useState(false);
+  const [ghTask, setGhTask] = useState<GhTask | null>(null);
   const [ghNotice, setGhNotice] = useState<Notice>(null);
   const [ghNeedsAdmin, setGhNeedsAdmin] = useState(false);
   const [ghCommand, setGhCommand] = useState("");
   const [copied, setCopied] = useState(false);
   const [pat, setPat] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const ghBusy = ghTask !== null;
 
-  /** The path we last ran detection for; leaving the field unchanged must not redo it. */
+  const zipInputRef = useRef<HTMLInputElement>(null);
+  /** The token action a sign-in should retry. */
+  const ghRetryRef = useRef<GhTask | null>(null);
+  /** The path we last ran detection for; pressing Check folder again on it must not redo it. */
   const detectedPathRef = useRef("");
   /** Once the user picks a host we stop replacing it with our suggestion. */
   const userPickedRef = useRef(false);
@@ -331,12 +306,13 @@ export default function ShipPage() {
     setGhLoading(true);
     setGhNotice(null);
     setGhNeedsAdmin(false);
+    setConfirmRemove(false);
     try {
       const data = await apiGet<GitHubStatus>("/api/ship/github/status", { timeoutMs: 30_000 });
       setGh(data);
     } catch (e) {
       setGh(null);
-      setGhNotice({ tone: "danger", text: `Could not check GitHub. ${describeError(e)}` });
+      setGhNotice({ tone: "danger", text: `Couldn't check GitHub. ${describeError(e)}` });
     } finally {
       setGhLoading(false);
     }
@@ -348,7 +324,7 @@ export default function ShipPage() {
   }, [loadTargets, loadGitHub]);
 
   async function connectGhCli() {
-    setGhBusy(true);
+    setGhTask("connect");
     setGhNotice(null);
     setGhNeedsAdmin(false);
     try {
@@ -361,7 +337,7 @@ export default function ShipPage() {
         setGhCommand(out.command);
         setGhNotice({
           tone: "info",
-          text: "Run this command in a terminal on this computer. A browser window opens so you can sign in to GitHub. Then press Check again.",
+          text: "Run this in a terminal, sign in to GitHub in the browser, then press Check again.",
         });
       } else {
         setGhCommand("");
@@ -369,14 +345,14 @@ export default function ShipPage() {
         setGhNotice({
           tone: "danger",
           text: missing
-            ? "The GitHub CLI is not installed on this computer. Install it from cli.github.com, or paste a GitHub access token below."
-            : `Could not start the GitHub sign-in. ${out.error || "Try again."}`,
+            ? "The GitHub CLI is not installed. Install it from cli.github.com, or paste a token below."
+            : `Couldn't start GitHub sign-in. ${out.error || "Try again."}`,
         });
       }
     } catch (e) {
       setGhNotice({ tone: "danger", text: describeError(e) });
     } finally {
-      setGhBusy(false);
+      setGhTask(null);
     }
   }
 
@@ -387,34 +363,36 @@ export default function ShipPage() {
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
       setCopied(false);
+      setGhNotice({ tone: "danger", text: "Couldn't copy. Select the command and copy it by hand." });
     }
   }
 
-  function ghActionError(e: unknown, action: string) {
+  function ghActionError(e: unknown, task: GhTask, action: string) {
     if (isApiError(e) && e.status === 401) {
+      ghRetryRef.current = task;
       setGhNeedsAdmin(true);
       return;
     }
     if (isApiError(e) && e.status === 403) {
       setGhNotice({
         tone: "danger",
-        text: `Could not ${action}: the vault is locked. Unlock it on the Keys page, then try again.`,
+        text: `Couldn't ${action}: the vault is locked. Unlock it in Keys, then try again.`,
       });
       return;
     }
     if (isApiError(e) && e.status === 400) {
-      setGhNotice({ tone: "danger", text: `GitHub did not accept that token: ${e.message}` });
+      setGhNotice({ tone: "danger", text: `GitHub rejected that token: ${e.message}` });
       return;
     }
-    setGhNotice({ tone: "danger", text: `Could not ${action}. ${describeError(e)}` });
+    setGhNotice({ tone: "danger", text: `Couldn't ${action}. ${describeError(e)}` });
   }
 
   async function saveGhPat() {
     if (!pat.trim()) {
-      setGhNotice({ tone: "danger", text: "Paste a GitHub access token first." });
+      setGhNotice({ tone: "danger", text: "Paste a GitHub token first." });
       return;
     }
-    setGhBusy(true);
+    setGhTask("save");
     setGhNotice(null);
     setGhNeedsAdmin(false);
     try {
@@ -427,29 +405,38 @@ export default function ShipPage() {
       setGhCommand("");
       setGhNotice(
         out.connected
-          ? { tone: "success", text: `Token saved. Connected to GitHub as ${out.login || "your account"}.` }
-          : { tone: "danger", text: "Token saved, but GitHub did not accept it. Check the token and try again." },
+          ? { tone: "success", text: `Saved. Connected as ${out.login || "your account"}.` }
+          : { tone: "danger", text: "Saved, but GitHub rejected the token. Check it and try again." },
       );
     } catch (e) {
-      ghActionError(e, "save the token");
+      ghActionError(e, "save", "save the token");
     } finally {
-      setGhBusy(false);
+      setGhTask(null);
     }
   }
 
   async function clearGhPat() {
-    setGhBusy(true);
+    setConfirmRemove(false);
+    setGhTask("remove");
     setGhNotice(null);
     setGhNeedsAdmin(false);
     try {
       const out = await apiFetch<GitHubStatus>("/api/ship/github/pat", { method: "DELETE" });
       setGh(out);
-      setGhNotice({ tone: "success", text: "Saved GitHub token removed." });
+      setGhNotice({ tone: "success", text: "Token removed." });
     } catch (e) {
-      ghActionError(e, "remove the token");
+      ghActionError(e, "remove", "remove the token");
     } finally {
-      setGhBusy(false);
+      setGhTask(null);
     }
+  }
+
+  function afterGhSignIn() {
+    setGhNeedsAdmin(false);
+    const retry = ghRetryRef.current;
+    ghRetryRef.current = null;
+    if (retry === "save") void saveGhPat();
+    else if (retry === "remove") void clearGhPat();
   }
 
   async function runPreflight(nextTarget: string): Promise<void> {
@@ -464,7 +451,7 @@ export default function ShipPage() {
       if (targetRef.current === nextTarget) setPreflight(pre);
     } catch (e) {
       setPreflight(null);
-      setHostErr(`Could not check the host. ${describeError(e)}`);
+      setHostErr(`Couldn't check the host. ${describeError(e)}`);
     }
   }
 
@@ -475,6 +462,7 @@ export default function ShipPage() {
     setPath(p);
     setProjectNotice(null);
     setDeployErr("");
+    setDeployNeedsAdmin(false);
     setDeployOut(null);
     if (!isAbsolutePath(p)) {
       detectedPathRef.current = "";
@@ -486,8 +474,7 @@ export default function ShipPage() {
       });
       return;
     }
-    setBusy(true);
-    setPhase({ card: 1, text: "Checking your project…" });
+    setPhase({ step: 1, task: "detect", text: "Checking your project..." });
     try {
       const st =
         detected ||
@@ -504,7 +491,7 @@ export default function ShipPage() {
       }
       setStack(st);
       detectedPathRef.current = p;
-      setPhase({ card: 2, text: "Choosing where to host it…" });
+      setPhase({ step: 2, task: "host", text: "Choosing a host..." });
       const rec = await apiPost<Recommend>("/api/ship/recommend", {
         project_path: p,
         stack: st,
@@ -516,24 +503,22 @@ export default function ShipPage() {
         : rec.target || "cloudflare_pages";
       setTarget(nextTarget);
       targetRef.current = nextTarget;
-      setPhase({ card: 2, text: "Checking the host is ready…" });
+      setPhase({ step: 2, task: "host", text: "Checking the host..." });
       await runPreflight(nextTarget);
     } catch (e) {
       detectedPathRef.current = "";
       setStack(null);
       setRecommend(null);
       setPreflight(null);
-      setProjectNotice({ tone: "danger", text: `Could not check this project. ${describeError(e)}` });
+      setProjectNotice({ tone: "danger", text: `Couldn't check this project. ${describeError(e)}` });
     } finally {
-      setBusy(false);
       setPhase(null);
     }
   }
 
   async function pickFolder() {
-    setBusy(true);
     setProjectNotice(null);
-    setPhase({ card: 1, text: "Pick a folder in the window that opened…" });
+    setPhase({ step: 1, task: "folder", text: "Pick a folder in the window that opened." });
     let picked = "";
     try {
       // The backend keeps its dialog open for 300s; wait a little longer so
@@ -546,20 +531,16 @@ export default function ShipPage() {
       if (data.ok && data.path) {
         picked = data.path;
       } else if (!data.error || data.error === "cancelled") {
-        setProjectNotice({
-          tone: "info",
-          text: "No folder picked. Paste the folder path or upload a zip instead.",
-        });
+        setProjectNotice({ tone: "info", text: "No folder picked." });
       } else {
         setProjectNotice({
           tone: "danger",
-          text: `The folder window did not work (${data.error}). Paste the folder path instead.`,
+          text: `The folder window failed (${data.error}). Type the path instead.`,
         });
       }
     } catch (e) {
-      setProjectNotice({ tone: "danger", text: `Could not open the folder window. ${describeError(e)}` });
+      setProjectNotice({ tone: "danger", text: `Couldn't open the folder window. ${describeError(e)}` });
     } finally {
-      setBusy(false);
       setPhase(null);
     }
     if (picked) {
@@ -573,9 +554,8 @@ export default function ShipPage() {
       setProjectNotice({ tone: "danger", text: "That is not a .zip file. Zip your project folder and try again." });
       return;
     }
-    setBusy(true);
     setProjectNotice(null);
-    setPhase({ card: 1, text: `Uploading ${file.name}…` });
+    setPhase({ step: 1, task: "zip", text: `Uploading ${file.name}...` });
     let staged: { dir: string; stack?: Stack } | null = null;
     try {
       const session = await apiPost<{ session_id: string }>("/api/ship/library/upload-session");
@@ -591,22 +571,22 @@ export default function ShipPage() {
         results?: Array<{ ok?: boolean; error?: string }>;
       };
       if (!res.ok) {
-        throw new Error(`The upload failed (error ${res.status}). Try again, or pick the folder instead.`);
+        throw new Error("The upload failed. Try again, or choose the folder instead.");
       }
       if (body.ok === false) {
         const reason = body.results?.find((r) => r.ok === false)?.error || "";
         throw new Error(
           reason.toLowerCase().includes("zip")
             ? "That file is not a valid zip. Zip your project folder and try again."
-            : `The upload failed${reason ? ` (${reason})` : ""}. Try again, or pick the folder instead.`,
+            : `The upload failed${reason ? ` (${reason})` : ""}. Try again, or choose the folder instead.`,
         );
       }
-      setPhase({ card: 1, text: "Reading the zip…" });
+      setPhase({ step: 1, task: "zip", text: "Reading the zip..." });
       const scan = await apiPost<{ ok?: boolean; staging_dir?: string; stack?: Stack; error?: string }>(
         `/api/ship/library/upload-session/${session.session_id}/scan`,
       );
       if (!scan.ok || !scan.staging_dir) {
-        throw new Error("We could not read that zip. Check it is a .zip of your project folder.");
+        throw new Error("We couldn't read that zip. Check it is a .zip of your project folder.");
       }
       staged = { dir: scan.staging_dir, stack: scan.stack };
     } catch (e) {
@@ -615,7 +595,6 @@ export default function ShipPage() {
         text: isApiError(e) ? `The upload failed. ${describeError(e)}` : e instanceof Error ? e.message : String(e),
       });
     } finally {
-      setBusy(false);
       setPhase(null);
     }
     if (staged) {
@@ -625,46 +604,44 @@ export default function ShipPage() {
   }
 
   async function changeTarget(next: string) {
+    if (next === targetRef.current && preflight) return;
     userPickedRef.current = true;
     setTarget(next);
     targetRef.current = next;
     setDeployOut(null);
     setDeployErr("");
+    setDeployNeedsAdmin(false);
     setPreflight(null);
-    setBusy(true);
-    setPhase({ card: 2, text: "Checking the host is ready…" });
+    setPhase({ step: 2, task: "host", text: "Checking the host..." });
     try {
       await runPreflight(next);
     } finally {
-      setBusy(false);
       setPhase(null);
     }
   }
 
   async function recheckHost() {
-    setBusy(true);
-    setPhase({ card: 2, text: target === "vps_ssh" ? "Checking your server…" : "Checking the host is ready…" });
+    setPhase({ step: 2, task: "host", text: target === "vps_ssh" ? "Checking your server..." : "Checking the host..." });
     try {
       await runPreflight(target);
     } finally {
-      setBusy(false);
       setPhase(null);
     }
   }
 
   async function deploy() {
     if (!path.trim() || !stack) {
-      setDeployErr("Pick a folder or upload a zip first.");
+      setDeployErr("Choose a project first.");
       return;
     }
     if (!preflight?.ready) {
-      setDeployErr("The host is not ready yet. Fix the item in step 2, then deploy.");
+      setDeployErr("The host is not ready. Fix it in step 2 first.");
       return;
     }
-    setBusy(true);
     setDeployErr("");
+    setDeployNeedsAdmin(false);
     setDeployOut(null);
-    setPhase({ card: 3, text: "Deploying… this can take a few minutes." });
+    setPhase({ step: 3, task: "deploy", text: "This can take a few minutes." });
     try {
       const out = await apiPost<Record<string, unknown>>(
         "/api/ship/engine",
@@ -694,19 +671,18 @@ export default function ShipPage() {
       const reason = String(out.error || "");
       setDeployErr(
         reason === "monthly bill cap exceeded"
-          ? "Your monthly hosting spend limit has been reached, so the deploy did not start."
-          : `The deploy did not start.${reason ? ` ${reason}.` : ""} The technical details below have more.`,
+          ? "Your monthly hosting spend limit is reached, so the deploy didn't start."
+          : `The deploy didn't start.${reason ? ` ${reason}.` : ""} Technical details below have more.`,
       );
     } catch (e) {
       if (isApiError(e) && e.status === 409) {
-        setDeployErr("A deploy for this project is already running. Wait for it to finish, then try again.");
+        setDeployErr("A deploy for this project is already running. Wait for it to finish.");
       } else if (isApiError(e) && e.status === 401) {
-        setDeployErr(adminRequiredMessage());
+        setDeployNeedsAdmin(true);
       } else {
-        setDeployErr(`The deploy did not start. ${describeError(e)}`);
+        setDeployErr(`The deploy didn't start. ${describeError(e)}`);
       }
     } finally {
-      setBusy(false);
       setPhase(null);
     }
   }
@@ -719,363 +695,377 @@ export default function ShipPage() {
   const practice = preflight ? preflight.real_publish === false : target === "local_demo";
   const next = nextStep(target, preflight?.blocker);
   const ghSealed = !gh?.connected && /sealed/i.test(gh?.detail || "");
+  const task = phase?.task;
 
   let deployHint = "";
-  if (!stack) deployHint = "Pick your project in step 1 first.";
-  else if (!preflight) deployHint = "Choose where to host it in step 2 first.";
-  else if (!ready) deployHint = "The host is not ready yet. Fix the item in step 2, then deploy.";
-  else if (practice) deployHint = "This is a practice run. Nothing goes online.";
-  else deployHint = `This puts your project online with ${targetLabel}.`;
+  if (!stack) deployHint = path.trim() ? "Press Check folder first." : "Choose a project first.";
+  else if (!preflight) deployHint = "Choose a host first.";
+  else if (!ready) deployHint = "Fix the host in step 2 first.";
+  else if (practice) deployHint = "Press Deploy for a practice run.";
+  else deployHint = `Puts your project online with ${targetLabel}.`;
 
   return (
     <PageContainer>
-      <PageHeader
-        title="Ship"
-        description="Put a website or app from this computer online. Pick the project folder, check the host is ready, then press Deploy."
-      />
+      <PageHeader title="Ship" description="Put a project from this computer online." />
 
-      <div className="space-y-5">
-        {/* 1. Project */}
-        <StepCard
-          n={1}
-          title="Pick your project"
-          description="Choose the folder your app lives in, or upload it as a .zip. You can also drop a .zip on this card."
-          className={cn(dragOver && "ring-2 ring-ring/40")}
-          onDragOver={(e) => {
-            if (busy) return;
-            e.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragOver(false);
-            if (busy) return;
-            const f = e.dataTransfer.files?.[0];
-            if (f) void onZip(f);
-          }}
-        >
-          <div className="flex flex-wrap gap-2">
-            <Button onClick={() => void pickFolder()} disabled={busy}>
-              <FolderOpen />
-              Choose folder
-            </Button>
-            <Button
-              asChild
-              variant="outline"
-              className={cn(busy && "pointer-events-none opacity-50")}
-            >
-              <label aria-disabled={busy}>
-                <Upload />
-                Upload zip
-                <input
-                  type="file"
-                  accept=".zip,application/zip"
-                  className="hidden"
-                  disabled={busy}
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) void onZip(f);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-            </Button>
-          </div>
-
-          <div className="mt-4 space-y-2">
-            <Label htmlFor="ship-path">Or type the project folder</Label>
-            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
-              <Input
-                id="ship-path"
-                value={path}
-                onChange={(e) => {
-                  setPath(e.target.value);
-                  setZipName("");
-                }}
-                onBlur={() => void afterPath(path)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void afterPath(path);
-                }}
-                placeholder="C:\Users\you\my-app"
-                disabled={busy}
-                className="min-w-0"
-              />
-              <Button
-                variant="outline"
-                disabled={busy || !path.trim()}
-                onClick={() => void afterPath(path, undefined, true)}
-              >
-                Use this folder
+      <div className="space-y-6">
+        <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card">
+          {/* 1. Project */}
+          <Step
+            n={1}
+            title="Project"
+            hint="Choose a folder, or upload or drop a .zip."
+            className={cn("rounded-t-2xl", dragOver && "ring-2 ring-inset ring-ring/40")}
+            onDragOver={(e) => {
+              if (busy) return;
+              e.preventDefault();
+              setDragOver(true);
+            }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setDragOver(false);
+              if (busy) return;
+              const f = e.dataTransfer.files?.[0];
+              if (f) void onZip(f);
+            }}
+          >
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => void pickFolder()} disabled={busy}>
+                {task === "folder" ? <Spin /> : <FolderOpen />}
+                {task === "folder" ? "Choosing..." : "Choose folder"}
               </Button>
+              <Button variant="outline" disabled={busy} onClick={() => zipInputRef.current?.click()}>
+                {task === "zip" ? <Spin /> : <Upload />}
+                {task === "zip" ? "Uploading..." : "Upload zip"}
+              </Button>
+              <input
+                ref={zipInputRef}
+                type="file"
+                accept=".zip,application/zip"
+                className="hidden"
+                tabIndex={-1}
+                aria-hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void onZip(f);
+                  e.target.value = "";
+                }}
+              />
             </div>
-          </div>
 
-          {phase?.card === 1 ? <Working text={phase.text} /> : null}
-          <NoticeLine notice={projectNotice} />
-
-          {stack ? (
-            <div className="mt-4 rounded-xl border border-border bg-background/50 p-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <Pill tone="success">Project found</Pill>
-                {zipName ? <span className="text-xs text-muted-foreground">From {zipName}</span> : null}
-              </div>
-              <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
-                <div>
-                  <dt className="text-xs text-muted-foreground">App type</dt>
-                  <dd className="font-medium text-foreground">{appTypeName(stack)}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-muted-foreground">Kind</dt>
-                  <dd className="font-medium text-foreground">
-                    {CATEGORY_TEXT[stack.category || ""] || "Not sure yet"}
-                  </dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-muted-foreground">Build command</dt>
-                  <dd className="break-all font-mono text-xs text-foreground">
-                    {stack.build_command || <span className="font-sans text-sm">None needed</span>}
-                  </dd>
-                </div>
-              </dl>
-              <TechnicalDetails value={stack} />
-            </div>
-          ) : !projectNotice && phase?.card !== 1 ? (
-            <p className="mt-4 text-sm text-muted-foreground">
-              We work out what kind of app it is, suggest where to host it, and check the host is
-              ready before you deploy.
-            </p>
-          ) : null}
-        </StepCard>
-
-        {/* 2. Host */}
-        <StepCard
-          n={2}
-          title="Where to host it"
-          description={
-            recommend ? suggestionText(recommend, stack) : "Pick a host. We check it is ready before you deploy."
-          }
-        >
-          <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Host">
-            {chips.map((t) => {
-              const selected = target === t.id;
-              const suggested = recommend?.target === t.id;
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  disabled={busy}
-                  onClick={() => void changeTarget(t.id)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors disabled:opacity-50",
-                    selected
-                      ? "border-primary bg-primary/10 font-medium text-foreground"
-                      : "border-border text-muted-foreground hover:bg-muted",
-                  )}
-                >
-                  {TARGET_LABEL[t.id] || t.title || t.id}
-                  {suggested ? (
-                    <span className="rounded-full bg-muted px-1.5 text-[10px] text-muted-foreground">
-                      Suggested
-                    </span>
-                  ) : null}
-                  {t.sponsored ? (
-                    <span className="rounded-full bg-muted px-1.5 text-[10px] text-muted-foreground">
-                      Sponsored
-                    </span>
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-
-          <p className="mt-3 text-sm text-muted-foreground">
-            {TARGET_TEXT[target] || chips.find((c) => c.id === target)?.blurb}
-          </p>
-
-          {target === "vps_ssh" ? (
             <div className="mt-4 space-y-2">
-              <Label htmlFor="ship-vps">Your server (IP address or name)</Label>
+              <Label htmlFor="ship-path">Or type the folder path</Label>
               <div className="flex flex-wrap gap-2 sm:flex-nowrap">
                 <Input
-                  id="ship-vps"
-                  value={vpsHost}
-                  onChange={(e) => setVpsHost(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && vpsHost.trim()) void recheckHost();
+                  id="ship-path"
+                  value={path}
+                  onChange={(e) => {
+                    setPath(e.target.value);
+                    setZipName("");
+                    // Deploy sends this path, so a checked project no longer matches once it is edited.
+                    if (stack && e.target.value.trim() !== detectedPathRef.current) {
+                      setStack(null);
+                      setRecommend(null);
+                      setDeployOut(null);
+                      setDeployErr("");
+                    }
                   }}
-                  placeholder="203.0.113.10"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !busy) void afterPath(path, undefined, true);
+                  }}
+                  placeholder="C:\Users\you\my-app"
                   disabled={busy}
                   className="min-w-0"
                 />
                 <Button
                   variant="outline"
-                  disabled={busy || !vpsHost.trim()}
-                  onClick={() => void recheckHost()}
+                  disabled={busy || !path.trim()}
+                  onClick={() => void afterPath(path, undefined, true)}
                 >
-                  Check this server
+                  {task === "detect" ? <Spin /> : null}
+                  {task === "detect" ? "Checking..." : "Check folder"}
                 </Button>
               </div>
-              <p className="text-xs text-muted-foreground">
-                We sign in with your SSH key, set the server up, build your app there and turn on
-                HTTPS once your domain points to this address.
-              </p>
             </div>
-          ) : null}
 
-          {target === "spaceship_ftp" ? (
-            <p className="mt-3 rounded-xl border border-border bg-background/50 p-3 text-xs text-muted-foreground">
-              Publishing to Spaceship must be turned on for this computer first. We only show a live
-              link after we have checked the site answers, and we never upload a .env file to the
-              public folder.
-            </p>
-          ) : null}
+            {phase?.step === 1 ? <Working text={phase.text} /> : null}
+            <NoticeLine notice={projectNotice} />
 
-          {phase?.card === 2 ? <Working text={phase.text} /> : null}
-          {hostErr ? <p className="mt-3 text-sm text-danger">{hostErr}</p> : null}
-
-          {preflight && phase?.card !== 2 ? (
-            <div
-              className={cn(
-                "mt-4 rounded-xl border p-4",
-                ready ? "border-success-border bg-success-bg/40" : "border-warning-border bg-warning-bg/40",
-              )}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Pill tone={ready ? "success" : "warning"}>{ready ? "Ready to deploy" : "Not ready yet"}</Pill>
-                <Button variant="outline" size="sm" disabled={busy} onClick={() => void recheckHost()}>
-                  Check again
-                </Button>
+            {stack ? (
+              <div className="mt-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone="success">Found</StatusBadge>
+                  {zipName ? <span className="text-xs text-muted-foreground">From {zipName}</span> : null}
+                </div>
+                <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-3">
+                  <div>
+                    <dt className="text-xs text-muted-foreground">App</dt>
+                    <dd className="font-medium text-foreground">{appTypeName(stack)}</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Kind</dt>
+                    <dd className="font-medium text-foreground">
+                      {CATEGORY_TEXT[stack.category || ""] || "Not sure"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Build</dt>
+                    <dd className="break-all font-mono text-xs text-foreground">
+                      {stack.build_command || <span className="font-sans text-sm">None needed</span>}
+                    </dd>
+                  </div>
+                </dl>
+                <TechnicalDetails className="mt-3" value={stack} />
               </div>
-              {!ready ? (
-                <div className="mt-2 text-sm text-foreground">
-                  <p>{next?.text || "This host is not set up yet. The technical details say what is missing."}</p>
-                  {next?.links?.length ? (
-                    <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
-                      {next.links.map((l) =>
-                        l.external ? (
-                          <a
-                            key={l.href}
-                            href={l.href}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-sm text-primary underline-offset-4 hover:underline"
-                          >
-                            {l.label}
-                            <ExternalLink className="size-3" aria-hidden />
-                          </a>
-                        ) : (
-                          <Link
-                            key={l.href}
-                            href={l.href}
-                            className="inline-block text-sm text-primary underline-offset-4 hover:underline"
-                          >
-                            {l.label}
-                          </Link>
-                        ),
-                      )}
-                    </div>
+            ) : null}
+          </Step>
+
+          {/* 2. Host */}
+          <Step n={2} title="Host" hint={TARGET_TEXT[target] || chips.find((c) => c.id === target)?.blurb}>
+            <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Host">
+              {chips.map((t) => {
+                const selected = target === t.id;
+                const suggested = recommend?.target === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    disabled={busy}
+                    onClick={() => void changeTarget(t.id)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50",
+                      selected
+                        ? "border-primary bg-primary/10 font-medium text-foreground"
+                        : "border-border text-muted-foreground hover:bg-muted",
+                    )}
+                  >
+                    {TARGET_LABEL[t.id] || t.title || t.id}
+                    {suggested ? (
+                      <span className="rounded-full bg-muted px-1.5 text-[10px] text-muted-foreground">
+                        Suggested
+                      </span>
+                    ) : null}
+                    {t.sponsored ? (
+                      <span className="rounded-full bg-muted px-1.5 text-[10px] text-muted-foreground">
+                        Sponsored
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            {target === "vps_ssh" ? (
+              <div className="mt-4 space-y-2">
+                <Label htmlFor="ship-vps">Server address</Label>
+                <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+                  <Input
+                    id="ship-vps"
+                    value={vpsHost}
+                    onChange={(e) => setVpsHost(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && vpsHost.trim() && !busy) void recheckHost();
+                    }}
+                    placeholder="203.0.113.10"
+                    disabled={busy}
+                    aria-describedby="ship-vps-hint"
+                    className="min-w-0"
+                  />
+                  <Button
+                    variant="outline"
+                    disabled={busy || !vpsHost.trim()}
+                    onClick={() => void recheckHost()}
+                  >
+                    {task === "host" ? <Spin /> : null}
+                    {task === "host" ? "Checking..." : "Check server"}
+                  </Button>
+                </div>
+                <p id="ship-vps-hint" className="text-xs text-muted-foreground">
+                  Uses your SSH key. HTTPS turns on once your domain points here.
+                </p>
+              </div>
+            ) : null}
+
+            {phase?.step === 2 ? <Working text={phase.text} /> : null}
+            {hostErr ? (
+              <p className="mt-3 text-sm text-danger" role="alert">
+                {hostErr}
+              </p>
+            ) : null}
+
+            {preflight && phase?.step !== 2 ? (
+              <div className="mt-4 space-y-2">
+                <div className="flex flex-wrap items-center gap-2" aria-live="polite">
+                  <StatusBadge tone={ready ? "success" : "warning"}>
+                    {ready ? (practice ? "Ready for practice" : "Ready") : "Not ready"}
+                  </StatusBadge>
+                  {target !== "vps_ssh" ? (
+                    <Button variant="ghost" size="sm" disabled={busy} onClick={() => void recheckHost()}>
+                      Check again
+                    </Button>
                   ) : null}
                 </div>
-              ) : (
-                <p className="mt-2 text-sm text-foreground">
-                  {practice ? "Ready for a practice run." : `${targetLabel} is set up and answering.`}
-                </p>
-              )}
-              <TechnicalDetails
-                value={{
-                  target: preflight.target || target,
-                  ready: preflight.ready,
-                  blocker: preflight.blocker || undefined,
-                  facts: preflight.facts,
-                  needs: chips.find((c) => c.id === target)?.needs,
-                  suggestion: recommend?.reason,
+                {!ready ? (
+                  <div className="text-sm text-foreground">
+                    <p>{next?.text || "This host is not set up. Technical details say what is missing."}</p>
+                    {next?.links?.length ? (
+                      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1">
+                        {next.links.map((l) =>
+                          l.external ? (
+                            <a
+                              key={l.href}
+                              href={l.href}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 rounded text-sm text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                            >
+                              {l.label}
+                              <ExternalLink className="size-3" aria-hidden />
+                            </a>
+                          ) : (
+                            <Link
+                              key={l.href}
+                              href={l.href}
+                              className="inline-block rounded text-sm text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                            >
+                              {l.label}
+                            </Link>
+                          ),
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+                <TechnicalDetails
+                  value={{
+                    target: preflight.target || target,
+                    ready: preflight.ready,
+                    blocker: preflight.blocker || undefined,
+                    facts: preflight.facts,
+                    needs: chips.find((c) => c.id === target)?.needs,
+                    suggestion: recommend?.reason,
+                  }}
+                />
+              </div>
+            ) : null}
+          </Step>
+
+          {/* 3. Deploy */}
+          <Step n={3} title="Deploy" hint={deployHint} className="rounded-b-2xl">
+            <div className="space-y-2">
+              <Label htmlFor="ship-host">Web address (optional)</Label>
+              <Input
+                id="ship-host"
+                value={hostname}
+                onChange={(e) => setHostname(e.target.value)}
+                placeholder="app.yourdomain.com"
+                disabled={busy}
+                aria-describedby="ship-host-hint"
+              />
+              <p id="ship-host-hint" className="text-xs text-muted-foreground">
+                Leave empty to use the host&apos;s address.
+              </p>
+            </div>
+            <div className="mt-4">
+              <Button disabled={busy || !stack || !ready} onClick={() => void deploy()}>
+                {task === "deploy" ? <Spin /> : <Rocket />}
+                {task === "deploy" ? "Deploying..." : "Deploy"}
+              </Button>
+            </div>
+            {phase?.step === 3 ? <Working text={phase.text} /> : null}
+            {deployErr ? (
+              <p className="mt-3 text-sm text-danger" role="alert">
+                {deployErr}
+              </p>
+            ) : null}
+            {deployNeedsAdmin ? (
+              <AdminRequiredNotice
+                className="mt-4"
+                title="Sign in to deploy"
+                message="Deploying needs a signed-in browser."
+                onSignedIn={() => {
+                  setDeployNeedsAdmin(false);
+                  if (!busy) void deploy();
                 }}
               />
-            </div>
-          ) : null}
-        </StepCard>
-
-        {/* 3. Deploy */}
-        <StepCard n={3} title="Deploy" description={deployHint}>
-          <div className="space-y-2">
-            <Label htmlFor="ship-host">Your web address (optional)</Label>
-            <Input
-              id="ship-host"
-              value={hostname}
-              onChange={(e) => setHostname(e.target.value)}
-              placeholder="app.yourdomain.com"
-              disabled={busy}
-            />
-            <p className="text-xs text-muted-foreground">
-              Leave it empty to use the address the host gives you.
-            </p>
-          </div>
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <Button disabled={busy || !stack || !ready} onClick={() => void deploy()}>
-              <Rocket />
-              Deploy
-            </Button>
-          </div>
-          {phase?.card === 3 ? <Working text={phase.text} /> : null}
-          {deployErr ? <p className="mt-3 text-sm text-danger">{deployErr}</p> : null}
-          {deployOut ? <TechnicalDetails value={deployOut} /> : null}
-        </StepCard>
+            ) : null}
+            {deployOut ? <TechnicalDetails className="mt-3" value={deployOut} /> : null}
+          </Step>
+        </div>
 
         {/* GitHub (optional) */}
-        <StepCard
-          title="GitHub (optional)"
-          description="Connect GitHub so Ship can see your repositories and add a deploy workflow. Folder and zip deploys work without it."
+        <section
+          data-glass
+          aria-labelledby="ship-github"
+          className="rounded-2xl border border-border bg-card p-5 sm:p-6"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {ghLoading ? (
-              <span className="inline-flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                Checking GitHub…
-              </span>
-            ) : gh?.connected ? (
-              <Pill tone="success">Connected as {gh.login || "your account"}</Pill>
-            ) : ghSealed ? (
-              <Pill tone="warning">Vault locked</Pill>
-            ) : (
-              <Pill tone="muted">Not connected yet</Pill>
-            )}
-            <Button variant="outline" size="sm" disabled={ghBusy || ghLoading} onClick={() => void loadGitHub()}>
-              Check again
-            </Button>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h2 id="ship-github" className="text-sm font-semibold text-foreground">
+                GitHub
+              </h2>
+              <p className="mt-0.5 text-sm text-muted-foreground">
+                Optional. Lets Ship add a deploy workflow to your repos.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2" aria-live="polite">
+              {ghLoading ? (
+                <StatusBadge tone="muted">Checking...</StatusBadge>
+              ) : gh?.connected ? (
+                <StatusBadge tone="success">Connected as {gh.login || "your account"}</StatusBadge>
+              ) : ghSealed ? (
+                <StatusBadge tone="warning">Locked</StatusBadge>
+              ) : (
+                <StatusBadge tone="muted">Not connected</StatusBadge>
+              )}
+              <Button variant="ghost" size="sm" disabled={ghBusy || ghLoading} onClick={() => void loadGitHub()}>
+                {ghLoading ? "Checking..." : "Check again"}
+              </Button>
+            </div>
           </div>
 
           {!ghLoading && gh?.connected ? (
             gh.mode === "pat" ? (
-              <div className="mt-3 flex flex-wrap items-center gap-2">
-                <p className="text-sm text-muted-foreground">Connected with a saved access token.</p>
-                <Button variant="ghost" size="sm" disabled={ghBusy} onClick={() => void clearGhPat()}>
-                  Remove saved token
-                </Button>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <p className="text-sm text-muted-foreground">Uses a saved token.</p>
+                {confirmRemove ? (
+                  <>
+                    <span className="text-sm text-foreground">Remove the saved token?</span>
+                    <Button variant="destructive" size="sm" disabled={ghBusy} onClick={() => void clearGhPat()}>
+                      Remove
+                    </Button>
+                    <Button variant="ghost" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(false)}>
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <Button variant="outline" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(true)}>
+                    {ghTask === "remove" ? <Spin /> : null}
+                    {ghTask === "remove" ? "Removing..." : "Remove token"}
+                  </Button>
+                )}
               </div>
             ) : gh.mode === "env" ? (
-              <p className="mt-3 text-sm text-muted-foreground">
-                Connected with a GitHub token set in this computer&apos;s environment settings. To
-                disconnect, remove it there and restart OpenVault. The technical details name it.
+              <p className="mt-4 text-sm text-muted-foreground">
+                Uses a token from this computer&apos;s settings. Remove it there and restart OpenVault
+                to disconnect.
               </p>
             ) : gh.mode === "gh_cli" ? (
-              <p className="mt-3 text-sm text-muted-foreground">
-                Signed in with the GitHub CLI on this computer. To sign out, run{" "}
-                <code className="rounded bg-muted px-1 text-foreground">gh auth logout</code> in a
-                terminal.
+              <p className="mt-4 text-sm text-muted-foreground">
+                Signed in with the GitHub CLI. To sign out, run{" "}
+                <code className="rounded bg-muted px-1 text-foreground">gh auth logout</code>.
               </p>
-            ) : (
-              <p className="mt-3 text-sm text-muted-foreground">Connected to GitHub.</p>
-            )
+            ) : null
           ) : null}
 
           {!ghLoading && ghSealed ? (
             <WarningCallout
               className="mt-4"
-              title="Unlock the vault to use your saved GitHub token"
-              description="Your GitHub token is saved in the vault, and the vault is locked. Unlock it on the Keys page, then press Check again. Signing in with the GitHub CLI below works while the vault is locked."
+              title="Unlock to use your saved token"
+              description="The vault is locked. GitHub CLI sign-in still works."
               actions={
                 <Button asChild variant="outline" size="sm">
                   <Link href="/keys">Open Keys</Link>
@@ -1088,11 +1078,11 @@ export default function ShipPage() {
             <div className="mt-4 space-y-4">
               <div>
                 <Button disabled={ghBusy} onClick={() => void connectGhCli()}>
-                  {ghBusy ? <Loader2 className="animate-spin" aria-hidden /> : null}
-                  Connect with GitHub CLI
+                  {ghTask === "connect" ? <Spin /> : null}
+                  {ghTask === "connect" ? "Starting..." : "Sign in with GitHub CLI"}
                 </Button>
                 {ghCommand ? (
-                  <div className="mt-3 flex items-start gap-2 rounded-xl border border-border bg-background p-3">
+                  <div className="mt-3 flex items-start gap-2 rounded-xl bg-muted/50 p-3">
                     <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">
                       {ghCommand}
                     </code>
@@ -1105,7 +1095,7 @@ export default function ShipPage() {
               </div>
 
               <div className="space-y-2">
-                <Label htmlFor="gh-pat">Or paste a GitHub access token</Label>
+                <Label htmlFor="gh-pat">Or paste a GitHub token</Label>
                 <div className="flex flex-wrap gap-2 sm:flex-nowrap">
                   <Input
                     id="gh-pat"
@@ -1113,46 +1103,48 @@ export default function ShipPage() {
                     autoComplete="off"
                     value={pat}
                     onChange={(e) => setPat(e.target.value)}
-                    placeholder="github_pat_…"
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && pat.trim() && !ghBusy) void saveGhPat();
+                    }}
+                    placeholder="github_pat_..."
                     disabled={ghBusy}
+                    aria-describedby="gh-pat-hint"
                     className="min-w-0"
                   />
                   <Button variant="outline" disabled={ghBusy || !pat.trim()} onClick={() => void saveGhPat()}>
-                    Save token
+                    {ghTask === "save" ? <Spin /> : null}
+                    {ghTask === "save" ? "Saving..." : "Save token"}
                   </Button>
                 </div>
-                <p className="text-xs text-muted-foreground">
+                <p id="gh-pat-hint" className="text-xs text-muted-foreground">
                   Create one at{" "}
                   <a
-                    className="text-primary underline-offset-4 hover:underline"
+                    className="rounded text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                     href="https://github.com/settings/tokens?type=beta"
                     target="_blank"
                     rel="noreferrer"
                   >
                     github.com/settings/tokens
                   </a>{" "}
-                  with access to your repositories and workflows.
+                  with repo and workflow access.
                 </p>
               </div>
             </div>
           ) : null}
 
           {ghNeedsAdmin ? (
-            <WarningCallout
+            <AdminRequiredNotice
               className="mt-4"
-              title="Saving a GitHub token needs this browser signed in"
-              description="Sign this browser in once on the Settings page, then come back and try again. Signing in with the GitHub CLI does not need it."
-              actions={
-                <Button asChild variant="outline" size="sm">
-                  <Link href="/settings">Open Settings</Link>
-                </Button>
-              }
+              title="Sign in to change your GitHub token"
+              message="Saving or removing a token needs a signed-in browser. GitHub CLI sign-in does not."
+              onSignedIn={afterGhSignIn}
             />
           ) : null}
           <NoticeLine notice={ghNotice} />
 
           {gh ? (
             <TechnicalDetails
+              className="mt-4"
               value={{
                 mode: gh.mode,
                 login: gh.login,
@@ -1163,7 +1155,7 @@ export default function ShipPage() {
               }}
             />
           ) : null}
-        </StepCard>
+        </section>
       </div>
     </PageContainer>
   );

@@ -7,14 +7,15 @@
  * register_url in a new tab, then sends them to Keys to save the key.
  */
 
-import { Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft, ExternalLink, RefreshCw } from "lucide-react";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { apiGet, isApiError, isNotFound } from "@/lib/api/client";
 import { rememberRegisterIntent } from "@/lib/vault/registerIntent";
@@ -38,48 +39,33 @@ type OneResponse = RegisterRow & { ok?: boolean };
 
 const RECOMMENDED = "groq";
 
-/** Catalog names carry "(loopback)" or "(local)"; the tier pill already says that. */
+/** Catalog names carry "(loopback)" or "(local)"; the tier badge already says that. */
 function displayName(name: string): string {
   return name.replace(/\s*\((?:loopback|local)\)\s*$/i, "");
 }
 
 function tierLabel(tier: string | undefined): string {
-  if (tier === "freemium") return "Free tier";
-  if (tier === "local") return "Runs on this computer";
+  if (tier === "freemium") return "Free";
+  if (tier === "local") return "On this computer";
   if (tier === "paid") return "Paid";
   return "";
 }
 
-function routingLine(row: RegisterRow): string {
-  if (row.tier === "local") {
-    return row.spendable
-      ? "No account needed. FreeRoute can use it to answer requests."
-      : "No account needed. FreeRoute cannot use it for answers yet.";
-  }
-  return row.spendable
-    ? "FreeRoute can use this key to answer requests."
-    : "You can save this key, but FreeRoute cannot use it for answers yet.";
-}
-
 function describeLoadError(e: unknown): string {
   if (isApiError(e) && (e.kind === "network" || e.kind === "timeout" || e.status >= 500)) {
-    return "Could not reach OpenVault on this computer. Check that it is running, then try again.";
+    return "OpenVault is not answering. Check it is running, then try again.";
   }
-  return "Could not load the provider list. Try again in a moment.";
+  return "Could not load providers. Try again in a moment.";
 }
 
-function Pill({ children, accent = false }: { children: ReactNode; accent?: boolean }) {
+function Badges({ row, recommended = false }: { row: RegisterRow; recommended?: boolean }) {
+  const tier = tierLabel(row.tier);
   return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        accent
-          ? "border-primary/30 bg-primary/10 text-primary"
-          : "border-border bg-muted/40 text-muted-foreground",
-      )}
-    >
-      {children}
-    </span>
+    <>
+      {recommended ? <StatusBadge tone="info">Start here</StatusBadge> : null}
+      {tier ? <StatusBadge tone="neutral" dot={false}>{tier}</StatusBadge> : null}
+      {row.spendable ? null : <StatusBadge tone="neutral">Not used for answers</StatusBadge>}
+    </>
   );
 }
 
@@ -143,14 +129,14 @@ function RegisterInner() {
     [row],
   );
 
-  function openSignup() {
+  // A real link opens the tab, so a pop-up blocker cannot swallow the click.
+  function noteSignupOpened() {
     if (!row?.register_url) return;
     rememberRegisterIntent({
       providerId: row.provider,
       providerName: row.name,
       registerUrl: row.register_url,
     });
-    window.open(row.register_url, "_blank", "noopener,noreferrer");
     setOpened(true);
   }
 
@@ -161,72 +147,75 @@ function RegisterInner() {
     <PageContainer>
       <PageHeader
         title="Get a free key"
-        description="Pick a provider and create a free account on their site. Copy your key there, then come back and save it in OpenVault. Start with Groq."
+        description="Make a free account with a provider, then save its key here."
       />
 
-      {loading ? <p className="mb-4 text-sm text-muted-foreground">Loading providers...</p> : null}
+      <div aria-live="polite">
+        {loading ? <p className="mb-4 text-sm text-muted-foreground">Loading…</p> : null}
 
-      {err ? (
-        <WarningCallout
-          tone="danger"
-          className="mb-6"
-          title="Something went wrong"
-          description={err}
-          actions={
-            <Button size="sm" variant="outline" onClick={() => setReloadKey((k) => k + 1)}>
-              Try again
-            </Button>
-          }
-        />
-      ) : null}
+        {err ? (
+          <WarningCallout
+            tone="danger"
+            className="mb-6"
+            title="Could not load providers"
+            description={err}
+            actions={
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={loading}
+                onClick={() => setReloadKey((k) => k + 1)}
+              >
+                <RefreshCw aria-hidden className={cn(loading && "animate-spin")} />
+                {loading ? "Checking…" : "Try again"}
+              </Button>
+            }
+          />
+        ) : null}
 
-      {notFound && !loading ? (
-        <WarningCallout
-          className="mb-6"
-          title="We could not find that provider"
-          description="Pick one from the list below."
-        />
-      ) : null}
+        {notFound && !loading ? (
+          <p className="mb-4 text-sm text-warning">That provider is not listed. Pick one below.</p>
+        ) : null}
+      </div>
 
       {showList && !loading && !err && catalog.length === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No providers are listed right now. You can still{" "}
-          <Link href="/keys#byok" className="font-medium text-primary underline underline-offset-4">
-            save a key you already have
-          </Link>
-          .
-        </p>
+        <div className="space-y-3">
+          <p className="text-sm text-muted-foreground">No free providers are listed right now.</p>
+          <Button asChild variant="outline">
+            <Link href="/keys#byok">Save a key you have</Link>
+          </Button>
+        </div>
       ) : null}
 
       {showList && catalog.length > 0 ? (
-        <ul className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3">
+        <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
           {catalog.map((p) => {
             const recommended = p.provider === RECOMMENDED;
-            const tier = tierLabel(p.tier);
+            const name = displayName(p.name);
+            const local = p.tier === "local";
             return (
-              <li key={p.provider}>
-                <Card className="flex h-full flex-col p-5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <p className="min-w-0 flex-1 text-sm font-semibold text-foreground">
-                      {displayName(p.name)}
-                    </p>
-                    {recommended ? <Pill accent>Start here</Pill> : null}
-                    {tier ? <Pill>{tier}</Pill> : null}
-                  </div>
-                  <p className="mt-2 flex-1 text-xs text-muted-foreground">{routingLine(p)}</p>
-                  <Button
-                    asChild
-                    className="mt-4 self-start"
-                    size="sm"
-                    variant={recommended ? "default" : "outline"}
+              <li
+                key={p.provider}
+                data-glass
+                className="flex h-full flex-col gap-3 rounded-2xl border border-border bg-card p-4"
+              >
+                <p className="text-sm font-semibold text-foreground">{name}</p>
+                <div className="flex flex-1 flex-wrap content-start gap-1.5">
+                  <Badges row={p} recommended={recommended} />
+                </div>
+                <Button
+                  asChild
+                  className="self-start"
+                  size="sm"
+                  variant={recommended ? "default" : "outline"}
+                >
+                  <Link
+                    href={`/tool/register?provider=${encodeURIComponent(p.provider)}`}
+                    aria-label={local ? `Set up ${name}` : `Get key for ${name}`}
                   >
-                    <Link href={`/tool/register?provider=${encodeURIComponent(p.provider)}`}>
-                      {p.tier === "local"
-                        ? `Set up ${displayName(p.name)}`
-                        : `Get ${displayName(p.name)} key`}
-                    </Link>
-                  </Button>
-                </Card>
+                    {local ? "Set up" : "Get key"}
+                  </Link>
+                </Button>
               </li>
             );
           })}
@@ -234,84 +223,82 @@ function RegisterInner() {
       ) : null}
 
       {row ? (
-        <div className="max-w-xl space-y-4">
+        <div className="max-w-xl">
           <Link
             href="/tool/register"
-            className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
+            className="mb-4 inline-flex items-center gap-1.5 rounded text-sm text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
           >
             <ArrowLeft className="size-4" aria-hidden />
-            See all free providers
+            All providers
           </Link>
-          <Card className="space-y-4 p-6">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="min-w-0 flex-1 text-lg font-semibold text-foreground">
-                {displayName(row.name)}
-              </h2>
-              {tierLabel(row.tier) ? <Pill>{tierLabel(row.tier)}</Pill> : null}
+          <section data-glass className="space-y-4 rounded-2xl border border-border bg-card p-6">
+            <div className="space-y-2">
+              <h2 className="text-lg font-semibold text-foreground">{displayName(row.name)}</h2>
+              <div className="flex flex-wrap gap-1.5">
+                <Badges row={row} />
+              </div>
             </div>
             <p className="text-sm text-muted-foreground">
               {isLocal
-                ? "This runs on this computer, so you do not need an account. Open the download page to install it."
-                : "Create an account, copy your key, then save it in OpenVault."}
+                ? "No account needed. Install it, then come back."
+                : "Make an account, copy your key, then save it here."}
             </p>
-            <p className="text-xs text-muted-foreground">{routingLine(row)}</p>
             <div className="flex flex-wrap gap-2">
-              <Button onClick={openSignup} disabled={!row.register_url}>
-                {isLocal
-                  ? `Open ${displayName(row.name)} download page`
-                  : `Open ${displayName(row.name)} sign-up page`}
-                <ExternalLink aria-hidden />
-              </Button>
+              {row.register_url ? (
+                <Button asChild>
+                  <a
+                    href={row.register_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={noteSignupOpened}
+                    onAuxClick={(event) => {
+                      if (event.button === 1) noteSignupOpened();
+                    }}
+                  >
+                    {isLocal ? "Open download" : "Open sign-up"}
+                    <ExternalLink aria-hidden />
+                  </a>
+                </Button>
+              ) : (
+                <Button disabled aria-describedby="register-no-link">
+                  {isLocal ? "Open download" : "Open sign-up"}
+                </Button>
+              )}
               <Button asChild variant="outline">
-                <Link href={installHref}>{isLocal ? "Go to Keys" : "I have my key, save it"}</Link>
+                <Link href={installHref}>{isLocal ? "Go to Keys" : "Save key"}</Link>
               </Button>
             </div>
-            {opened ? (
-              <p className="text-sm text-muted-foreground" aria-live="polite">
-                {isLocal
-                  ? "The download page opened in a new tab."
-                  : "The sign-up page opened in a new tab. Copy your key there, then press “I have my key, save it”."}
-              </p>
-            ) : null}
-            <details className="rounded-xl border border-border bg-background/40 px-4 py-3 text-xs text-muted-foreground">
-              <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-                Technical details
-              </summary>
-              <dl className="mt-3 grid gap-x-6 gap-y-1.5 sm:grid-cols-[max-content_1fr]">
-                <dt>Provider id</dt>
-                <dd className="break-all font-mono text-foreground">{row.provider}</dd>
-                {row.free_notes ? (
-                  <>
-                    <dt>Catalog note</dt>
-                    <dd className="text-foreground">{row.free_notes}</dd>
-                  </>
-                ) : null}
-                {row.chat_models?.length ? (
-                  <>
-                    <dt>Models</dt>
-                    <dd className="break-all font-mono text-foreground">
-                      {row.chat_models.join(", ")}
-                    </dd>
-                  </>
-                ) : null}
-                {row.docs_url ? (
-                  <>
-                    <dt>Docs</dt>
-                    <dd>
-                      <a
-                        href={row.docs_url}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="break-all text-primary underline underline-offset-4"
-                      >
-                        {row.docs_url}
-                      </a>
-                    </dd>
-                  </>
-                ) : null}
-              </dl>
-            </details>
-          </Card>
+            <p className="text-sm text-muted-foreground" aria-live="polite">
+              {!row.register_url ? (
+                <span id="register-no-link">This provider has no sign-up link.</span>
+              ) : opened ? (
+                isLocal ? (
+                  "Opened in a new tab."
+                ) : (
+                  "Opened in a new tab. Copy your key, then press Save key."
+                )
+              ) : null}
+            </p>
+            <TechnicalDetails
+              rows={[
+                ["Provider id", row.provider],
+                ["Note", row.free_notes],
+                ["Models", row.chat_models?.length ? row.chat_models.join(", ") : ""],
+              ]}
+            >
+              {row.docs_url ? (
+                <a
+                  href={row.docs_url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 break-all text-primary underline underline-offset-4"
+                >
+                  Provider docs
+                  <ExternalLink aria-hidden className="size-3" />
+                </a>
+              ) : null}
+            </TechnicalDetails>
+          </section>
         </div>
       ) : null}
     </PageContainer>
@@ -323,7 +310,7 @@ export default function RegisterToolPage() {
     <Suspense
       fallback={
         <PageContainer>
-          <p className="text-sm text-muted-foreground">Loading providers...</p>
+          <p className="text-sm text-muted-foreground">Loading…</p>
         </PageContainer>
       }
     >

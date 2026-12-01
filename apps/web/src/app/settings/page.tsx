@@ -5,44 +5,28 @@
  * turns it on here (CLIPDROP_CONTRACT §3).
  */
 
-import { useEffect, useState, type ReactNode } from "react";
-import { Check, Copy, ExternalLink, LogOut } from "lucide-react";
+import { useEffect, useState } from "react";
+import Link from "next/link";
+import { Check, Copy, ExternalLink, LogOut, RefreshCw } from "lucide-react";
 import { ConsoleSignIn } from "@/components/shared/ConsoleSignIn";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { Switch } from "@/components/ui/Switch";
 import { LOCAL_CONSOLE_URL } from "@/keys/copy";
 import { apiGet, isApiError } from "@/lib/api/client";
-import { signInHostUrl, signOutConsole } from "@/lib/api/consoleSession";
-import { useConsoleSession } from "@/lib/api/useConsoleSession";
-import { cn } from "@/lib/utils";
+import { fetchConsoleSession, signInHostUrl, signOutConsole } from "@/lib/api/consoleSession";
+import {
+  useConsoleSession,
+  type ConsoleSessionStatus,
+  type ConsoleSessionView,
+} from "@/lib/api/useConsoleSession";
 
 const CLIPBOARD_PREF_KEY = "openvault.clipboard_watch";
 
 type Bind = { default_host?: string; custody_port?: number };
-
-type Tone = "success" | "danger" | "neutral";
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
 
 function storePref(enabled: boolean): void {
   try {
@@ -68,23 +52,181 @@ function gatewayAddress(bind: Bind): string {
   return `http://${host}:${port}/v1`;
 }
 
+function sessionBadge(session: ConsoleSessionView): { tone: StatusTone; label: string } {
+  switch (session.status) {
+    case "checking":
+      return { tone: "neutral", label: "Checking..." };
+    case "signed-in":
+      return { tone: "success", label: "Signed in" };
+    case "unavailable":
+      return { tone: "warning", label: "Unknown" };
+    case "signed-out":
+      return session.ready
+        ? { tone: "neutral", label: "Not signed in" }
+        : { tone: "warning", label: "Not ready" };
+    default:
+      return { tone: "neutral", label: "Not signed in" };
+  }
+}
+
+function SectionHead({
+  id,
+  title,
+  tone,
+  label,
+}: {
+  id: string;
+  title: string;
+  tone: StatusTone;
+  label: string;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 id={id} className="text-sm font-semibold text-foreground">
+        {title}
+      </h2>
+      <StatusBadge tone={tone}>{label}</StatusBadge>
+    </div>
+  );
+}
+
+type Note = { text: string; on: string; tone: "success" | "danger" };
+
+function noteKey(status: ConsoleSessionStatus, ready: boolean): string {
+  return `${status}:${ready}`;
+}
+
+function BrowserSection({ session }: { session: ConsoleSessionView }) {
+  const [hereUrl, setHereUrl] = useState("");
+  const [rechecking, setRechecking] = useState(false);
+  // Tied to the state it was written in, so it disappears once the state moves on.
+  const [note, setNote] = useState<Note | null>(null);
+
+  useEffect(() => {
+    setHereUrl(signInHostUrl());
+  }, []);
+
+  // session.refresh gives no busy signal, so ask once here to show one.
+  async function recheck() {
+    if (rechecking) return;
+    setRechecking(true);
+    setNote(null);
+    const state = await fetchConsoleSession();
+    setRechecking(false);
+    session.refresh();
+    if (!state) {
+      setNote({ text: "Still no answer.", on: noteKey("unavailable", session.ready), tone: "danger" });
+    } else if (!state.signedIn && !state.ready) {
+      setNote({ text: "Still not ready.", on: noteKey("signed-out", false), tone: "danger" });
+    }
+  }
+
+  function signOut() {
+    signOutConsole();
+    setNote({ text: "Signed out.", on: noteKey("signed-out", session.ready), tone: "success" });
+  }
+
+  const status = session.status;
+  const badge = sessionBadge(session);
+  const shownNote =
+    note && note.on === noteKey(status, session.ready) ? (
+      <p className={note.tone === "success" ? "mt-2 text-sm text-success" : "mt-2 text-sm text-danger"}>
+        {note.text}
+      </p>
+    ) : null;
+  const recheckButton = (
+    <Button size="sm" variant="outline" className="mt-3" onClick={() => void recheck()} disabled={rechecking}>
+      <RefreshCw aria-hidden="true" className={rechecking ? "animate-spin" : undefined} />
+      {rechecking ? "Checking..." : "Check again"}
+    </Button>
+  );
+
+  return (
+    <section aria-labelledby="browser-title" className="py-5">
+      <SectionHead id="browser-title" title="This browser" tone={badge.tone} label={badge.label} />
+      <div aria-live="polite">
+        {status === "signed-in" ? (
+          <>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Can change keys, passwords and cards for 30 days.
+            </p>
+            <Button size="sm" variant="outline" className="mt-3" onClick={signOut}>
+              <LogOut aria-hidden="true" />
+              Sign out
+            </Button>
+          </>
+        ) : null}
+
+        {status === "signed-out" && session.ready ? (
+          <>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Sign in once to change keys, passwords and cards.
+            </p>
+            {shownNote}
+            <ConsoleSignIn className="mt-3" onSignedIn={session.refresh} />
+          </>
+        ) : null}
+
+        {status === "signed-out" && !session.ready ? (
+          <>
+            <p className="mt-1 text-sm text-muted-foreground">
+              OpenVault is still setting up. Start it once, then check again.
+            </p>
+            {shownNote}
+            {recheckButton}
+          </>
+        ) : null}
+
+        {status === "unavailable" ? (
+          <>
+            <p className="mt-1 text-sm text-danger">Could not check sign-in. Make sure OpenVault is running.</p>
+            {shownNote}
+            {recheckButton}
+          </>
+        ) : null}
+
+        {status === "other-local" ? (
+          <>
+            <p className="mt-1 text-sm text-muted-foreground">Sign-in only works at 127.0.0.1.</p>
+            <Button asChild size="sm" className="mt-3">
+              <a href={hereUrl}>
+                <ExternalLink aria-hidden="true" />
+                Open on 127.0.0.1
+              </a>
+            </Button>
+          </>
+        ) : null}
+
+        {status === "remote" ? (
+          <p className="mt-1 text-sm text-muted-foreground">
+            Sign in on the computer that runs OpenVault, at{" "}
+            <code className="break-all font-mono text-foreground">{LOCAL_CONSOLE_URL}</code>.
+          </p>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
 export default function SettingsPage() {
   // Read the desktop bridge after mount, so the server and client render the same first frame.
   const [isDesktop, setIsDesktop] = useState(false);
   const [watchClipboard, setWatchClipboard] = useState(false);
   const [ready, setReady] = useState(false);
+  const [toggling, setToggling] = useState(false);
   const [toggleErr, setToggleErr] = useState("");
 
   const [running, setRunning] = useState<"checking" | "yes" | "no">("checking");
   const [address, setAddress] = useState<string | null>(null);
   const [addressErr, setAddressErr] = useState("");
+  // False when a retry cannot help: the address is only shown on this computer.
+  const [addressRetry, setAddressRetry] = useState(true);
   const [copied, setCopied] = useState<"" | "ok" | "fail">("");
   const [origin, setOrigin] = useState("");
   const [round, setRound] = useState(0);
+  const [retrying, setRetrying] = useState(false);
 
-  // This browser's sign-in.
   const session = useConsoleSession();
-  const [hereUrl, setHereUrl] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -117,32 +259,32 @@ export default function SettingsPage() {
       apiGet<Bind>("/api/system/bind", { signal }),
     ]).then(([health, bind]) => {
       if (signal.aborted) return;
+      setRetrying(false);
       setRunning(health.status === "fulfilled" ? "yes" : "no");
       if (bind.status === "fulfilled") {
         setAddress(gatewayAddress(bind.value ?? {}));
         setAddressErr("");
+        setAddressRetry(true);
       } else {
         setAddress(null);
         const err = bind.reason;
+        const elsewhere = isApiError(err) && (err.status === 401 || err.status === 403);
+        setAddressRetry(!elsewhere);
         setAddressErr(
-          isApiError(err) && (err.status === 401 || err.status === 403)
+          elsewhere
             ? "Open this page on the computer running OpenVault to see the address."
-            : "Could not load the address. Check that OpenVault is running, then click Check again.",
+            : "Could not load the address. Start OpenVault, then check again.",
         );
       }
     });
     return () => ctrl.abort();
   }, [round]);
 
-  useEffect(() => {
-    setHereUrl(signInHostUrl());
-  }, []);
-
-  const signedIn = session.status === "signed-in";
-
   async function onToggle(next: boolean) {
+    if (toggling) return;
     const previous = watchClipboard;
     setToggleErr("");
+    setToggling(true);
     setWatchClipboard(next);
     try {
       let enabled = next;
@@ -156,6 +298,8 @@ export default function SettingsPage() {
     } catch {
       setWatchClipboard(previous);
       setToggleErr("Could not change this setting. Try again.");
+    } finally {
+      setToggling(false);
     }
   }
 
@@ -170,168 +314,114 @@ export default function SettingsPage() {
     }
   }
 
+  function checkAgain() {
+    setRetrying(true);
+    setRunning("checking");
+    setRound((n) => n + 1);
+  }
+
+  const problem = retrying
+    ? ""
+    : running === "no"
+      ? "OpenVault is not answering. Start it, then check again."
+      : !address && addressErr
+        ? addressErr
+        : "";
+  const canRetry = running === "no" || (!address && Boolean(addressErr) && addressRetry);
+  const runBadge: { tone: StatusTone; label: string } =
+    running === "checking"
+      ? { tone: "neutral", label: "Checking..." }
+      : running === "yes"
+        ? { tone: "success", label: "Running" }
+        : { tone: "danger", label: "Not running" };
+
   return (
     <PageContainer>
-      <PageHeader
-        title="Settings"
-        description="Choices for this computer. Change the color theme with the button at the top right."
-      />
+      <PageHeader title="Settings" description="Sign-in, clipboard and app address for this computer." />
 
-      <div className="space-y-6">
-        <section data-glass aria-labelledby="browser-title" className="rounded-2xl border border-border bg-card p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="browser-title" className="text-sm font-semibold text-foreground">
-              This browser
-            </h2>
-            {session.status === "checking" ? (
-              <StatusBadge tone="neutral">Checking...</StatusBadge>
-            ) : signedIn ? (
-              <StatusBadge tone="success">Signed in</StatusBadge>
-            ) : (
-              <StatusBadge tone="neutral">Not signed in</StatusBadge>
-            )}
-          </div>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {signedIn
-              ? "This browser can save, test, show and remove keys, passwords and cards. The sign-in lasts 30 days."
-              : "Sign in once so this browser can save, test, show and remove keys, passwords and cards."}
-          </p>
+      <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card px-5">
+        <BrowserSection session={session} />
 
-          {session.status === "remote" ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              Sign-in only works on the computer that runs OpenVault. Open{" "}
-              <code className="font-mono text-foreground">{LOCAL_CONSOLE_URL}</code> there.
-            </p>
-          ) : session.status === "other-local" ? (
-            <div className="mt-3 space-y-2">
-              <p className="text-sm text-muted-foreground">
-                Sign-in works at http://127.0.0.1, not at localhost.
-              </p>
-              <Button asChild size="sm">
-                <a href={hereUrl}>
-                  <ExternalLink aria-hidden="true" />
-                  Open this page on 127.0.0.1
-                </a>
-              </Button>
-            </div>
-          ) : session.status === "unavailable" ? (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <p className="text-sm text-danger">Could not check this browser&apos;s sign-in.</p>
-              <Button size="sm" variant="outline" onClick={session.refresh}>
-                Check again
-              </Button>
-            </div>
-          ) : signedIn ? (
-            <div className="mt-3">
-              <Button size="sm" variant="outline" onClick={signOutConsole}>
-                <LogOut aria-hidden="true" />
-                Sign out this browser
-              </Button>
-            </div>
-          ) : session.status === "signed-out" && !session.ready ? (
-            <p className="mt-3 text-sm text-muted-foreground">
-              OpenVault has not made its admin token yet. Start OpenVault once, then reload this page.
-            </p>
-          ) : session.status === "signed-out" ? (
-            <ConsoleSignIn className="mt-4" onSignedIn={session.refresh} />
-          ) : null}
-        </section>
-
-        <section data-glass aria-labelledby="clip-title" className="rounded-2xl border border-border bg-card p-5">
+        <section aria-labelledby="clip-title" className="py-5">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">
               <h2 id="clip-title" className="text-sm font-semibold text-foreground">
-                Watch the clipboard for API keys
+                Watch clipboard for keys
               </h2>
               <p className="mt-1 text-sm text-muted-foreground">
-                {isDesktop
-                  ? "When on, OpenVault notices when you copy an API key, even while it runs in the background. Off until you turn it on."
-                  : "Only works in the OpenVault desktop app. In a browser, paste the key on the Keys page instead."}
+                {isDesktop ? (
+                  "Notices when you copy an API key. Off until you turn it on."
+                ) : (
+                  <>
+                    Desktop app only. In a browser, paste keys on the{" "}
+                    <Link href="/keys" className="font-medium text-foreground underline-offset-4 hover:underline">
+                      Keys
+                    </Link>{" "}
+                    page.
+                  </>
+                )}
               </p>
-              {toggleErr ? <p className="mt-2 text-sm text-danger">{toggleErr}</p> : null}
+              <div aria-live="polite">
+                {toggleErr ? <p className="mt-2 text-sm text-danger">{toggleErr}</p> : null}
+              </div>
             </div>
             <Switch
               checked={watchClipboard}
               onChange={(next) => void onToggle(next)}
-              disabled={!ready || !isDesktop}
-              ariaLabel="Watch the clipboard for API keys"
+              disabled={!ready || !isDesktop || toggling}
+              ariaLabel="Watch clipboard for keys"
             />
           </div>
         </section>
 
-        <section data-glass aria-labelledby="connect-title" className="rounded-2xl border border-border bg-card p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 id="connect-title" className="text-sm font-semibold text-foreground">
-              Connect your apps
-            </h2>
-            {running === "checking" ? (
-              <StatusBadge tone="neutral">Checking...</StatusBadge>
-            ) : running === "yes" ? (
-              <StatusBadge tone="success">OpenVault is running</StatusBadge>
-            ) : (
-              <StatusBadge tone="danger">OpenVault is not answering</StatusBadge>
-            )}
-          </div>
+        <section aria-labelledby="connect-title" className="py-5">
+          <SectionHead id="connect-title" title="Connect apps" tone={runBadge.tone} label={runBadge.label} />
           <p className="mt-1 text-sm text-muted-foreground">
-            Point your apps at this address. They use your saved keys without ever seeing them.
+            Point your apps at this address. They never see your keys.
           </p>
 
           {address ? (
-            <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
               <code className="min-w-0 flex-1 break-all rounded-lg border border-border bg-background/60 px-3 py-2 font-mono text-sm text-foreground">
                 {address}
               </code>
               <Button size="sm" onClick={() => void copyAddress()} className="shrink-0 self-start sm:self-auto">
-                {copied === "ok" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                {copied === "ok" ? "Copied" : "Copy address"}
+                {copied === "ok" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+                {copied === "ok" ? "Copied" : "Copy"}
               </Button>
             </div>
-          ) : (
-            <p className="mt-4 text-sm text-muted-foreground">{addressErr || "Loading the address..."}</p>
-          )}
-          {copied === "fail" ? (
-            <p className="mt-2 text-sm text-danger">
-              Could not copy. Select the address and copy it yourself.
-            </p>
-          ) : null}
-          {running === "no" || (running === "yes" && !address && addressErr) ? (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              {running === "no" ? (
-                <p className="text-sm text-danger">Start OpenVault on this computer, then check again.</p>
-              ) : null}
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  setRunning("checking");
-                  setRound((n) => n + 1);
-                }}
-              >
-                Check again
-              </Button>
-            </div>
+          ) : !problem ? (
+            <p className="mt-3 text-sm text-muted-foreground">Loading the address...</p>
           ) : null}
 
-          <details className="mt-4 text-xs text-muted-foreground">
-            <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-              Technical details
-            </summary>
-            <ul className="mt-2 space-y-1.5">
+          <div aria-live="polite">
+            {copied === "fail" ? (
+              <p className="mt-2 text-sm text-danger">Could not copy. Select the address and copy it.</p>
+            ) : null}
+            {problem ? <p className="mt-3 text-sm text-danger">{problem}</p> : null}
+          </div>
+
+          {canRetry || retrying ? (
+            <Button size="sm" variant="outline" className="mt-3" onClick={checkAgain} disabled={retrying}>
+              <RefreshCw aria-hidden="true" className={retrying ? "animate-spin" : undefined} />
+              {retrying ? "Checking..." : "Check again"}
+            </Button>
+          ) : null}
+
+          <TechnicalDetails className="mt-4">
+            <ul className="space-y-1.5">
               <li>
-                Apps send OpenAI-style requests to the <code className="font-mono text-foreground">/v1</code> path
-                of the OpenVault API.
+                Apps send OpenAI-style requests to the <code className="font-mono text-foreground">/v1</code> path.
               </li>
-              <li>
-                If you started OpenVault on a different port, use that port in the address instead.
-              </li>
+              <li>Started OpenVault on another port? Use that port instead.</li>
               {origin ? (
                 <li>
-                  This console: <code className="break-all font-mono text-foreground">{origin}</code>. Apps do
+                  This console is <code className="break-all font-mono text-foreground">{origin}</code>. Apps do
                   not connect here.
                 </li>
               ) : null}
             </ul>
-          </details>
+          </TechnicalDetails>
         </section>
       </div>
     </PageContainer>

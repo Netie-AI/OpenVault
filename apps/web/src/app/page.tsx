@@ -24,6 +24,7 @@ import {
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { apiGet, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage } from "@/keys/errors";
@@ -31,106 +32,36 @@ import { listKeys, type KeyRow } from "@/lib/api/keys";
 import { fetchVaultStatus, type VaultStatus } from "@/lib/api/secrets";
 import { cn } from "@/lib/utils";
 
-type LinkCard = { href: string; title: string; body: string; icon: LucideIcon };
+type LinkItem = { href: string; title: string; hint: string; icon: LucideIcon };
 
-const SECTIONS: ReadonlyArray<{ title: string; links: ReadonlyArray<LinkCard> }> = [
+const SECTIONS: ReadonlyArray<{ title: string; links: ReadonlyArray<LinkItem> }> = [
   {
-    title: "Your keys",
+    title: "Keys",
     links: [
-      {
-        href: "/vault",
-        title: "Vault",
-        body: "See every key you have saved and whether it still works.",
-        icon: Vault,
-      },
-      {
-        href: "/keys",
-        title: "Add keys",
-        body: "Get a Cortex API key, or add a key you already have.",
-        icon: KeyRound,
-      },
-      {
-        href: "/keys#free",
-        title: "Get free keys",
-        body: "Sign up for free AI keys step by step and save them here.",
-        icon: Gift,
-      },
-      {
-        href: "/providers",
-        title: "Providers",
-        body: "Paste a key once. OpenVault tests it, then saves it.",
-        icon: Boxes,
-      },
-      {
-        href: "/freeroute",
-        title: "FreeRoute",
-        body: "See which saved keys your apps can use right now.",
-        icon: Waypoints,
-      },
+      { href: "/vault", title: "Vault", hint: "Your saved keys", icon: Vault },
+      { href: "/keys", title: "Add keys", hint: "Add a key you have", icon: KeyRound },
+      { href: "/keys#free", title: "Get free keys", hint: "Free AI keys", icon: Gift },
+      { href: "/providers", title: "Providers", hint: "Test and save a key", icon: Boxes },
+      { href: "/freeroute", title: "FreeRoute", hint: "Keys your apps can use", icon: Waypoints },
     ],
   },
   {
-    title: "Your apps",
+    title: "Apps",
     links: [
-      {
-        href: "/grant",
-        title: "App requests",
-        body: "An app on this computer asked for a key. Check that the code matches, then allow it.",
-        icon: UserCheck,
-      },
-      {
-        href: "/gate",
-        title: "Gate",
-        body: "Check whether OpenVault would let an app use your keys for a task.",
-        icon: Shield,
-      },
-      {
-        href: "/engine",
-        title: "Engine",
-        body: "Choose the AI model your apps use.",
-        icon: Server,
-      },
-      {
-        href: "/peers",
-        title: "Peers",
-        body: "See which OpenVault apps on this computer are running and connected.",
-        icon: Network,
-      },
-      {
-        href: "/ship",
-        title: "Ship",
-        body: "Pick a folder or GitHub project and put it online.",
-        icon: Rocket,
-      },
-      {
-        href: "/ship/cicd",
-        title: "Builds",
-        body: "Build and test your projects, on this computer first.",
-        icon: GitBranch,
-      },
+      { href: "/grant", title: "App requests", hint: "Allow an app", icon: UserCheck },
+      { href: "/gate", title: "Gate", hint: "Test what apps may do", icon: Shield },
+      { href: "/engine", title: "Engine", hint: "Choose the AI model", icon: Server },
+      { href: "/peers", title: "Peers", hint: "Connected apps", icon: Network },
+      { href: "/ship", title: "Ship", hint: "Put a project online", icon: Rocket },
+      { href: "/ship/cicd", title: "Builds", hint: "Build and test projects", icon: GitBranch },
     ],
   },
   {
     title: "This computer",
     links: [
-      {
-        href: "/detect",
-        title: "Device health",
-        body: "Check the health of this computer's disk, graphics card and processor.",
-        icon: HardDrive,
-      },
-      {
-        href: "/system",
-        title: "System",
-        body: "Check the hardware, see who can connect, and see your plans.",
-        icon: SlidersHorizontal,
-      },
-      {
-        href: "/settings",
-        title: "Settings",
-        body: "Choices for this computer, and the address your apps connect to.",
-        icon: Settings,
-      },
+      { href: "/detect", title: "Device health", hint: "Disk, graphics, processor", icon: HardDrive },
+      { href: "/system", title: "System", hint: "Hardware and access", icon: SlidersHorizontal },
+      { href: "/settings", title: "Settings", hint: "Choices for this computer", icon: Settings },
     ],
   },
 ];
@@ -156,18 +87,16 @@ function wasCancelled(err: unknown): boolean {
   return isApiError(err) && err.kind === "aborted";
 }
 
-/** One sentence that says what went wrong and what to do next. */
+/** One sentence: what went wrong and what to do. */
 function checkFailedText(err: unknown): string {
   if (isApiError(err)) {
     if (err.kind === "network" || err.kind === "timeout") {
-      return "Could not reach OpenVault. Check that it is running, then click Check again.";
+      return "Could not reach OpenVault. Start it, then check again.";
     }
     if (err.status === 401) return adminRequiredMessage();
-    if (err.status === 403) {
-      return "OpenVault only shows this on the computer it runs on. Open the console there.";
-    }
+    if (err.status === 403) return "Open this page on the computer running OpenVault.";
   }
-  return "Could not check this. Click Check again.";
+  return "Could not check. Try again.";
 }
 
 function plural(n: number, one: string, many: string): string {
@@ -181,92 +110,87 @@ type StepAction = { href: string; label: string };
 type StepView = {
   title: string;
   state: StepState;
-  body: string;
-  action?: StepAction;
+  badge: { tone: StatusTone; label: string };
+  body?: string;
+  actions?: ReadonlyArray<StepAction>;
 };
 
-const STEP_BADGE: Record<StepState, { label: string; box: string; dot: string }> = {
-  loading: {
-    label: "Checking...",
-    box: "border-border bg-muted/40 text-muted-foreground",
-    dot: "bg-muted-foreground/60",
-  },
-  done: {
-    label: "Done",
-    box: "border-success-border bg-success-bg text-success",
-    dot: "bg-success",
-  },
-  todo: {
-    label: "To do",
-    box: "border-warning-border bg-warning-bg text-warning",
-    dot: "bg-warning",
-  },
-  waiting: {
-    label: "Not yet",
-    box: "border-border bg-muted/40 text-muted-foreground",
-    dot: "bg-muted-foreground/60",
-  },
-  unknown: {
-    label: "Could not check",
-    box: "border-border bg-muted/40 text-muted-foreground",
-    dot: "bg-muted-foreground/60",
-  },
-};
+const CHECKING = { tone: "neutral", label: "Checking..." } as const;
+const COULD_NOT_CHECK = { tone: "warning", label: "Could not check" } as const;
+const WAITING = { tone: "neutral", label: "Not yet" } as const;
+const AFTER_UNLOCK = "Unlock your vault first.";
 
 function vaultStep(vault: Settled<VaultStatus>): StepView {
   const title = "Unlock your vault";
-  if (vault.state === "loading") return { title, state: "loading", body: "Checking your vault..." };
-  if (vault.state === "error") return { title, state: "unknown", body: checkFailedText(vault.error) };
-  if (!vault.value) return { title, state: "unknown", body: checkFailedText(null) };
+  if (vault.state === "loading") return { title, state: "loading", badge: CHECKING };
+  if (vault.state === "error" || !vault.value) {
+    const err = vault.state === "error" ? vault.error : null;
+    return { title, state: "unknown", badge: COULD_NOT_CHECK, body: checkFailedText(err) };
+  }
   if (vault.value.sealed) {
+    // The Unlock button is in the bar directly above, so no second button here.
     return {
       title,
       state: "todo",
-      body: "Your vault is locked. Unlock it with your passphrase to add or use keys.",
-      action: { href: "#vault-lock", label: "Unlock vault" },
+      badge: { tone: "warning", label: "Locked" },
+      body: "Use the Unlock button above.",
     };
   }
-  return {
-    title,
-    state: "done",
-    body: "Your vault is unlocked.",
-  };
+  return { title, state: "done", badge: { tone: "success", label: "Unlocked" } };
 }
 
 function isActive(key: KeyRow): boolean {
   return key.enabled && (key.lifecycle ?? "active") === "active";
 }
 
-function keysStep(sealed: boolean, keys: Settled<KeyRow[]>): StepView {
+function keysStep(sealed: boolean, keys: Settled<KeyRow[]>, freeKeysHref: string): StepView {
   const title = "Add a key";
-  if (sealed) return { title, state: "waiting", body: "Unlock your vault first." };
-  if (keys.state === "loading") return { title, state: "loading", body: "Checking your keys..." };
-  if (keys.state === "error") return { title, state: "unknown", body: checkFailedText(keys.error) };
+  if (sealed) return { title, state: "waiting", badge: WAITING, body: AFTER_UNLOCK };
+  if (keys.state === "loading") return { title, state: "loading", badge: CHECKING };
+  if (keys.state === "error") {
+    return { title, state: "unknown", badge: COULD_NOT_CHECK, body: checkFailedText(keys.error) };
+  }
   const active = keys.value.filter(isActive);
   if (active.length === 0) {
     return {
       title,
       state: "todo",
-      body: "Paste a key you already have, or get a free one.",
-      action: { href: "/keys", label: "Add a key" },
+      badge: { tone: "warning", label: "To do" },
+      body: "Paste a key you have, or get a free one.",
+      actions: [
+        { href: "/keys", label: "Add key" },
+        { href: freeKeysHref, label: "Get free keys" },
+      ],
     };
   }
   const working = active.filter((k) => k.precheck_status === "ok").length;
-  let health: string;
-  if (active.length === 1) {
-    health = working === 1 ? "It works." : "It does not work right now. Open the vault to test it.";
-  } else if (working === active.length) {
-    health = "All of them work.";
-  } else if (working === 0) {
-    health = "None of them work right now. Open the vault to test them.";
-  } else {
-    health = `${working} of them work right now. Open the vault to test the others.`;
+  const untested = active.filter((k) => k.precheck_status === "unknown").length;
+  const failing = active.length - working - untested;
+  const saved = plural(active.length, "key saved", "keys saved");
+  if (failing > 0) {
+    return {
+      title,
+      state: "todo",
+      badge: { tone: "warning", label: "Needs attention" },
+      body: `${working} of ${plural(active.length, "key", "keys")} working.`,
+      actions: [{ href: "/vault", label: "Fix keys" }],
+    };
+  }
+  if (untested > 0) {
+    return {
+      title,
+      state: "todo",
+      badge: { tone: "neutral", label: "Not tested" },
+      body: `${saved}, ${untested} not tested yet.`,
+      actions: [{ href: "/vault", label: "Test keys" }],
+    };
   }
   return {
     title,
     state: "done",
-    body: `You have ${plural(active.length, "saved key", "saved keys")}. ${health}`,
-    action: { href: "/vault", label: working === active.length ? "See your keys" : "Test your keys" },
+    badge: { tone: "success", label: "Working" },
+    body: `${saved}.`,
+    actions: [{ href: "/vault", label: "See keys" }],
   };
 }
 
@@ -275,72 +199,52 @@ function routeStep(
   keys: Settled<KeyRow[]>,
   route: Settled<FreeRouteStatus>,
 ): StepView {
-  const title = "Check FreeRoute";
-  if (sealed) return { title, state: "waiting", body: "Unlock your vault first." };
-  if (route.state === "loading") {
-    return { title, state: "loading", body: "Checking which keys your apps can use..." };
+  const title = "Ready for your apps";
+  if (sealed) return { title, state: "waiting", badge: WAITING, body: AFTER_UNLOCK };
+  if (route.state === "loading") return { title, state: "loading", badge: CHECKING };
+  if (route.state === "error") {
+    return { title, state: "unknown", badge: COULD_NOT_CHECK, body: checkFailedText(route.error) };
   }
-  if (route.state === "error") return { title, state: "unknown", body: checkFailedText(route.error) };
   const status = route.value ?? {};
-  if (status.sealed) return { title, state: "waiting", body: "Unlock your vault first." };
+  if (status.sealed) return { title, state: "waiting", badge: WAITING, body: AFTER_UNLOCK };
   const usable = status.usable_provider_count ?? 0;
   if (usable > 0) {
     return {
       title,
       state: "done",
-      body: `Your apps can use keys from ${plural(usable, "provider", "providers")} right now.`,
-      action: { href: "/freeroute", label: "Open FreeRoute" },
+      badge: { tone: "success", label: "Working" },
+      body: `${plural(usable, "provider", "providers")} ready.`,
+      actions: [{ href: "/freeroute", label: "Open FreeRoute" }],
     };
   }
   const noKeys = keys.state === "ok" && keys.value.filter(isActive).length === 0;
-  if (noKeys) {
-    return {
-      title,
-      state: "waiting",
-      body: "Add a key first. FreeRoute then hands it to your apps.",
-      action: { href: status.onboard_path || "/keys#free", label: "Get free keys" },
-    };
-  }
+  if (noKeys) return { title, state: "waiting", badge: WAITING, body: "Add a key first." };
   return {
     title,
     state: "todo",
-    body: "None of your saved keys work for your apps right now. Open FreeRoute to see why.",
-    action: { href: "/freeroute", label: "Check FreeRoute" },
+    badge: { tone: "warning", label: "Needs attention" },
+    body: "No saved key works for apps yet.",
+    actions: [{ href: "/freeroute", label: "See why" }],
   };
 }
 
-function StepBadge({ state }: { state: StepState }) {
-  const badge = STEP_BADGE[state];
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        badge.box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 rounded-full", badge.dot)} />
-      {badge.label}
-    </span>
-  );
-}
-
 function StepLink({ action, primary }: { action: StepAction; primary: boolean }) {
-  const variant = primary ? "default" : "outline";
-  if (action.href.startsWith("#")) {
-    return (
-      <Button asChild size="sm" variant={variant}>
-        <a href={action.href}>{action.label}</a>
-      </Button>
-    );
-  }
   return (
-    <Button asChild size="sm" variant={variant}>
+    <Button asChild size="sm" variant={primary ? "default" : "outline"}>
       <Link href={action.href}>{action.label}</Link>
     </Button>
   );
 }
 
-function GetStarted() {
+function summaryText(steps: ReadonlyArray<StepView>): string {
+  // The Check again button already says "Checking..." while this loads.
+  if (steps.some((s) => s.state === "loading")) return "";
+  const done = steps.filter((s) => s.state === "done").length;
+  if (done === steps.length) return "All set. Your apps can use your keys.";
+  return `${done} of ${steps.length} done.`;
+}
+
+function Setup() {
   const [vault, setVault] = useState<Settled<VaultStatus>>({ state: "loading" });
   const [keys, setKeys] = useState<Settled<KeyRow[]>>({ state: "loading" });
   const [route, setRoute] = useState<Settled<FreeRouteStatus>>({ state: "loading" });
@@ -373,8 +277,8 @@ function GetStarted() {
 
   const sealed = vault.state === "ok" && vault.value?.sealed === true;
 
-  // The unlock control lives in the bar above this card. While the vault is
-  // locked, look again every few seconds so the steps update after unlocking.
+  // Unlocking happens in the bar above. While locked, poll so the steps
+  // update on their own once the vault opens.
   useEffect(() => {
     if (!sealed) return;
     const ctrl = new AbortController();
@@ -391,29 +295,28 @@ function GetStarted() {
     };
   }, [sealed]);
 
+  const freeKeysHref =
+    (route.state === "ok" && route.value?.onboard_path) || "/keys#free";
   const steps: StepView[] = [
     vaultStep(vault),
-    keysStep(sealed, keys),
+    keysStep(sealed, keys, freeKeysHref),
     routeStep(sealed, keys, route),
   ];
-  const done = steps.filter((s) => s.state === "done").length;
   const firstTodo = steps.findIndex((s) => s.state === "todo");
 
   return (
     <section
       data-glass
-      aria-labelledby="get-started-title"
-      className="mb-8 rounded-2xl border border-border bg-card p-5"
+      aria-labelledby="setup-title"
+      className="mb-10 rounded-2xl border border-border bg-card p-5"
     >
-      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <h2 id="get-started-title" className="text-base font-semibold text-foreground">
-            Get started
+          <h2 id="setup-title" className="text-base font-semibold text-foreground">
+            Setup
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            {done === steps.length
-              ? "You are all set. Your apps can use your keys."
-              : `${done} of ${steps.length} done. Follow the steps in order.`}
+          <p aria-live="polite" className="mt-0.5 min-h-5 text-sm text-muted-foreground">
+            {summaryText(steps)}
           </p>
         </div>
         <Button
@@ -430,11 +333,11 @@ function GetStarted() {
         </Button>
       </div>
 
-      <ol className="space-y-3">
+      <ol className="divide-y divide-border">
         {steps.map((step, i) => (
           <li
             key={step.title}
-            className="flex flex-col gap-3 rounded-xl border border-border bg-background/40 p-4 sm:flex-row sm:items-center"
+            className="flex flex-col gap-3 py-4 last:pb-0 sm:flex-row sm:items-center"
           >
             <div className="flex min-w-0 flex-1 items-start gap-3">
               <span
@@ -451,14 +354,22 @@ function GetStarted() {
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-sm font-medium text-foreground">{step.title}</h3>
-                  <StepBadge state={step.state} />
+                  <StatusBadge tone={step.badge.tone}>{step.badge.label}</StatusBadge>
                 </div>
-                <p className="mt-1 text-sm text-muted-foreground">{step.body}</p>
+                {step.body ? (
+                  <p className="mt-1 text-sm text-muted-foreground">{step.body}</p>
+                ) : null}
               </div>
             </div>
-            {step.action ? (
-              <div className="shrink-0 pl-10 sm:pl-0">
-                <StepLink action={step.action} primary={i === firstTodo} />
+            {step.actions && step.actions.length > 0 ? (
+              <div className="flex shrink-0 flex-wrap gap-2 pl-10 sm:pl-0">
+                {step.actions.map((action, j) => (
+                  <StepLink
+                    key={action.href + action.label}
+                    action={action}
+                    primary={i === firstTodo && j === 0}
+                  />
+                ))}
               </div>
             ) : null}
           </li>
@@ -468,38 +379,35 @@ function GetStarted() {
   );
 }
 
-function SectionCards({ title, links }: { title: string; links: ReadonlyArray<LinkCard> }) {
+function LinkGroup({ title, links }: { title: string; links: ReadonlyArray<LinkItem> }) {
   return (
-    <section className="mb-8" aria-label={title}>
-      <h2 className="mb-3 text-sm font-semibold text-foreground">{title}</h2>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+    <section aria-label={title}>
+      <h2 className="mb-2 text-sm font-semibold text-foreground">{title}</h2>
+      <ul className="grid gap-1 sm:grid-cols-2 xl:grid-cols-3">
         {links.map((item) => {
           const Icon = item.icon;
           return (
-            <Link
-              key={item.href}
-              href={item.href}
-              data-glass
-              className={cn(
-                "group flex items-start gap-3 rounded-2xl border border-border bg-card p-4 transition-colors",
-                "hover:border-foreground/20 hover:bg-accent/40",
-              )}
-            >
-              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border bg-background/60">
-                <Icon className="size-4 text-muted-foreground transition-colors group-hover:text-foreground" />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-sm font-semibold tracking-tight text-foreground">
-                  {item.title}
+            <li key={item.href}>
+              <Link
+                href={item.href}
+                className={cn(
+                  "group flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors",
+                  "hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                )}
+              >
+                <Icon
+                  aria-hidden
+                  className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
+                />
+                <span className="min-w-0">
+                  <span className="block text-sm font-medium text-foreground">{item.title}</span>
+                  <span className="block truncate text-xs text-muted-foreground">{item.hint}</span>
                 </span>
-                <span className="mt-1 block text-sm leading-relaxed text-muted-foreground">
-                  {item.body}
-                </span>
-              </span>
-            </Link>
+              </Link>
+            </li>
           );
         })}
-      </div>
+      </ul>
     </section>
   );
 }
@@ -511,19 +419,18 @@ function VaultAnchor({ children }: { children: ReactNode }) {
 export default function HomePage() {
   return (
     <PageContainer>
-      <PageHeader
-        title="OpenVault"
-        description="Keep your API keys in one safe place on this computer. Your apps use them through OpenVault and never see the keys themselves."
-      />
+      <PageHeader title="Overview" description="Your keys, kept safe on this computer." />
       <VaultAnchor>
         <VaultSealBar />
       </VaultAnchor>
 
-      <GetStarted />
+      <Setup />
 
-      {SECTIONS.map((section) => (
-        <SectionCards key={section.title} title={section.title} links={section.links} />
-      ))}
+      <div className="space-y-6">
+        {SECTIONS.map((section) => (
+          <LinkGroup key={section.title} title={section.title} links={section.links} />
+        ))}
+      </div>
     </PageContainer>
   );
 }

@@ -40,6 +40,8 @@ export function EnvTextImport({
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [outcomes, setOutcomes] = useState<EnvAddOutcome[]>([]);
+  // Masked value per env name at save time, so two keys from one provider stay distinct.
+  const [outcomeMasks, setOutcomeMasks] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [notice, setNotice] = useState("");
   const fileInput = useRef<HTMLInputElement | null>(null);
 
@@ -78,7 +80,7 @@ export function EnvTextImport({
       setNotice("");
     };
     reader.onerror = () => {
-      setNotice("Could not read that file. Open it in a text editor and paste its contents here.");
+      setNotice("Could not read that file. Paste its contents instead.");
     };
     reader.readAsText(file);
   }
@@ -87,6 +89,7 @@ export function EnvTextImport({
     if (disabled || busy) return;
     setBusy(true);
     setNotice("");
+    setOutcomeMasks(new Map(preview.map((row) => [row.envKey, row.masked])));
     try {
       const rows = await runEnvAdds(
         text,
@@ -102,23 +105,13 @@ export function EnvTextImport({
       const failed = rows.filter((row) => !row.ok).length;
       const saved = rows.length - skipped - failed;
       if (rows.length === 0) {
-        setNotice(
-          "We did not find any keys we recognise. Lines should look like OPENAI_API_KEY=your-key.",
-        );
+        setNotice("No known keys found in that text.");
         return;
       }
       const parts: string[] = [];
       if (saved > 0) parts.push(`Saved ${plural(saved, "key", "keys")}.`);
-      if (skipped > 0) {
-        parts.push(
-          `${plural(skipped, "key was", "keys were")} already in your vault, so ${
-            skipped === 1 ? "it was" : "they were"
-          } skipped.`,
-        );
-      }
-      if (failed > 0) {
-        parts.push(`${plural(failed, "key", "keys")} could not be saved. The list shows why.`);
-      }
+      if (skipped > 0) parts.push(`Skipped ${plural(skipped, "key", "keys")} already saved.`);
+      if (failed > 0) parts.push(`${plural(failed, "key", "keys")} not saved. See the list.`);
       setNotice(parts.join(" "));
       if (failed === 0) setText("");
       if (saved > 0) onImported?.();
@@ -130,12 +123,13 @@ export function EnvTextImport({
   return (
     <div className="space-y-3" data-testid="env-text-import">
       <div className="space-y-1.5">
-        <Label htmlFor="env-import-text">Paste the contents of your .env file</Label>
+        <Label htmlFor="env-import-text">Paste your .env file</Label>
         <Textarea
           id="env-import-text"
           rows={5}
           spellCheck={false}
           autoComplete="off"
+          aria-describedby="env-import-help"
           className="font-mono text-xs"
           placeholder={"GROQ_API_KEY=your-key\nOPENROUTER_API_KEY=your-key\nGOOGLE_API_KEY=your-key"}
           value={text}
@@ -145,8 +139,8 @@ export function EnvTextImport({
             setNotice("");
           }}
         />
-        <p className="text-xs text-muted-foreground">
-          Keys stay hidden in the list below. Lines we do not recognise are skipped.
+        <p id="env-import-help" className="text-xs text-muted-foreground">
+          Keys stay hidden. Unknown lines are skipped.
         </p>
       </div>
 
@@ -163,10 +157,6 @@ export function EnvTextImport({
             e.target.value = "";
           }}
         />
-        <Button type="button" variant="outline" onClick={() => fileInput.current?.click()}>
-          <FileUp aria-hidden />
-          Open a .env file
-        </Button>
         <Button
           type="button"
           onClick={() => void onAdd()}
@@ -174,17 +164,26 @@ export function EnvTextImport({
         >
           {busy ? "Saving…" : toSave > 0 ? `Save ${plural(toSave, "key", "keys")}` : "Save keys"}
         </Button>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={busy}
+          onClick={() => fileInput.current?.click()}
+        >
+          <FileUp aria-hidden />
+          Open file
+        </Button>
         {disabled ? (
           <span className="text-xs text-muted-foreground">
-            {disabledHint ?? "Unlock the vault above to save keys."}
+            {disabledHint ?? "Unlock the vault to save keys."}
           </span>
+        ) : !busy && preview.length > 0 && toSave === 0 && outcomes.length === 0 ? (
+          <span className="text-xs text-muted-foreground">These keys are already saved.</span>
         ) : null}
       </div>
 
       {text.trim() && preview.length === 0 && outcomes.length === 0 ? (
-        <p className="text-xs text-muted-foreground">
-          We did not find any keys we recognise yet. Lines should look like GROQ_API_KEY=your-key.
-        </p>
+        <p className="text-xs text-muted-foreground">No known keys found yet.</p>
       ) : null}
 
       {preview.length > 0 && outcomes.length === 0 ? (
@@ -200,17 +199,14 @@ export function EnvTextImport({
                   aria-hidden
                   className={`size-1.5 shrink-0 rounded-full ${skip ? "bg-muted-foreground/40" : "bg-success"}`}
                 />
-                <span className="font-medium text-foreground">{providerDisplayName(row.provider)}</span>
-                <span className="text-muted-foreground">({row.envKey})</span>
+                <span className="font-medium text-foreground" title={row.envKey}>
+                  {providerDisplayName(row.provider)}
+                </span>
                 <span className="break-all font-mono text-muted-foreground">{row.masked}</span>
                 {skip ? (
-                  <span className="w-full pl-3.5 text-muted-foreground">
-                    Already in your vault. It will be skipped.
-                  </span>
+                  <span className="ml-auto text-muted-foreground">Already saved</span>
                 ) : row.noAddress ? (
-                  <span className="w-full pl-3.5 text-muted-foreground">
-                    Will be saved as a custom key with no web address, so it cannot be tested.
-                  </span>
+                  <span className="ml-auto text-muted-foreground">Cannot be tested</span>
                 ) : null}
               </li>
             );
@@ -231,9 +227,15 @@ export function EnvTextImport({
                   row.skipped ? "bg-muted-foreground/40" : row.ok ? "bg-success" : "bg-destructive"
                 }`}
               />
-              <span className="font-medium text-foreground">{providerDisplayName(row.provider)}</span>
-              <span className="text-muted-foreground">({row.envKey})</span>
-              <span className={row.ok ? "text-muted-foreground" : "text-destructive"}>
+              <span className="font-medium text-foreground" title={row.envKey}>
+                {providerDisplayName(row.provider)}
+              </span>
+              {outcomeMasks.get(row.envKey) ? (
+                <span className="break-all font-mono text-muted-foreground">
+                  {outcomeMasks.get(row.envKey)}
+                </span>
+              ) : null}
+              <span className={`ml-auto ${row.ok ? "text-muted-foreground" : "text-destructive"}`}>
                 {row.skipped ? "Already saved" : row.ok ? "Saved" : "Not saved"}
               </span>
               {row.error ? (
@@ -244,7 +246,9 @@ export function EnvTextImport({
         </ul>
       ) : null}
 
-      {notice ? <p className="text-sm text-muted-foreground">{notice}</p> : null}
+      <p role="status" aria-live="polite" className="text-sm text-muted-foreground empty:hidden">
+        {notice}
+      </p>
     </div>
   );
 }
