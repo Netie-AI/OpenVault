@@ -40,6 +40,7 @@ the columns on open. None of them hold a key or a secret.
 from __future__ import annotations
 
 import contextlib
+import os
 import sqlite3
 import time
 import uuid
@@ -229,6 +230,10 @@ class UsageStore:
         self._db_path = db_path if db_path is not None else keys_db_path()
         self._ensure_schema()
 
+    @property
+    def db_path(self) -> Path:
+        return self._db_path
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self._db_path))
         conn.row_factory = sqlite3.Row
@@ -391,8 +396,24 @@ class UsageStore:
                     _ledger_text(event.route_tier),
                 ),
             )
+            # Flag off does not touch the counter tables, so the ledger write
+            # stays the two inserts above. Flag on, a counter error rolls back
+            # only its own SAVEPOINT, never the two ledger rows.
+            if (os.environ.get("OV_SEAT_PLANE") or "").strip() == "1":
+                from openmw.openvault.vault.seat_plane import note_recorded_safely
+
+                note_recorded_safely(conn, event, self._db_path)
             conn.commit()
         return event
+
+    def counter_billable(self, api_key_id: str) -> int:
+        """Billable tokens from the incremental counter, not an all-time scan.
+
+        A deferred read. It takes a write lock only when the counter must fill.
+        """
+        from openmw.openvault.vault.seat_plane import counter_billable_at
+
+        return counter_billable_at(self._db_path, api_key_id)
 
     def spend_usd(
         self,
