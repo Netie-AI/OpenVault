@@ -379,31 +379,23 @@ class UsageStore:
                 ),
             )
             # Flag off does not touch the counter tables, so the ledger write
-            # stays the two inserts above.
+            # stays the two inserts above. Flag on, a counter error rolls back
+            # only its own SAVEPOINT, never the two ledger rows.
             if (os.environ.get("OV_SEAT_PLANE") or "").strip() == "1":
-                from openmw.openvault.vault.seat_plane import note_recorded
+                from openmw.openvault.vault.seat_plane import note_recorded_safely
 
-                note_recorded(conn, event)
+                note_recorded_safely(conn, event, self._db_path)
             conn.commit()
         return event
 
     def counter_billable(self, api_key_id: str) -> int:
-        """Billable tokens from the incremental counter, not an all-time scan."""
-        from openmw.openvault.vault.seat_plane import read_billable
+        """Billable tokens from the incremental counter, not an all-time scan.
 
-        conn = self._connect()
-        conn.isolation_level = None
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                value = read_billable(conn, api_key_id)
-                conn.execute("COMMIT")
-            except Exception:
-                conn.execute("ROLLBACK")
-                raise
-        finally:
-            conn.close()
-        return value
+        A deferred read. It takes a write lock only when the counter must fill.
+        """
+        from openmw.openvault.vault.seat_plane import counter_billable_at
+
+        return counter_billable_at(self._db_path, api_key_id)
 
     def spend_usd(
         self,

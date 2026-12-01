@@ -1,8 +1,10 @@
 """Manager and operator routes for the seat plane. Flag off is 404.
 
-Loopback without a manager token is the operator. A manager token sees only
-its tenant. Question text is manager-only. The token is returned once and is
-not written to the audit row.
+Loopback without a manager token is the operator. An operator mutation (any
+method but GET and HEAD) also needs ``X-OpenVault-Admin``, the same token the
+``/api/vault`` routes check. A manager token sees only its tenant. Allowance,
+ceiling and markup are operator-only. Question text is manager-only. The token
+is returned once and is not written to the audit row.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from openmw.openvault.vault.accounts import AccountStore
+from openmw.openvault.vault.admin_token import ADMIN_HEADER, admin_token_matches
 from openmw.openvault.vault.seat_plane import (
     MANAGER_HEADER,
     Actor,
@@ -94,6 +97,10 @@ def build_seat_router(
                 raise HTTPException(status_code=401, detail="unauthorized")
             return Actor("manager", manager.tenant_id, manager.manager_id)
         require_loopback(request, "seat plane")
+        if request.method not in {"GET", "HEAD"}:
+            admin = (request.headers.get(ADMIN_HEADER) or "").strip()
+            if not admin or not admin_token_matches(admin):
+                raise HTTPException(status_code=401, detail="unauthorized")
         return Actor("operator", None, "operator")
 
     def _call(fn: Any) -> Any:

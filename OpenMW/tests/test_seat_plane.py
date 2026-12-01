@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -17,12 +18,15 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from openmw.openvault.app import create_app
+from openmw.openvault.vault import seat_plane
+from openmw.openvault.vault.admin_token import admin_headers
 from openmw.openvault.vault.crypto import Seal
 from openmw.openvault.vault.seat_plane import (
     DEFAULT_MARKUP,
     MANAGER_HEADER,
     overage_usd,
     reset_seat_policy_cache,
+    seat_block,
     seat_plane_enabled,
 )
 from openmw.openvault.vault.store import KeyVault
@@ -81,6 +85,7 @@ def _tenant(client: TestClient, account_id: str, label: str) -> dict[str, Any]:
     res = client.post(
         "/api/system/tenant/tenants",
         json={"account_id": account_id, "label": label},
+        headers=admin_headers(),
     )
     assert res.status_code == 200, res.text
     return res.json()["tenant"]
@@ -90,6 +95,7 @@ def _seat(client: TestClient, tenant_id: str, label: str) -> dict[str, Any]:
     res = client.post(
         "/api/system/tenant/seats",
         json={"tenant_id": tenant_id, "label": label},
+        headers=admin_headers(),
     )
     assert res.status_code == 200, res.text
     return res.json()["seat"]
@@ -99,6 +105,7 @@ def _manager(client: TestClient, tenant_id: str) -> tuple[str, dict[str, str]]:
     res = client.post(
         "/api/system/tenant/managers",
         json={"tenant_id": tenant_id, "label": "desk"},
+        headers=admin_headers(),
     )
     assert res.status_code == 200, res.text
     body = res.json()
@@ -109,6 +116,7 @@ def _bind(client: TestClient, seat_id: str, api_key_id: str) -> None:
     res = client.post(
         "/api/system/tenant/bind",
         json={"seat_id": seat_id, "api_key_id": api_key_id},
+        headers=admin_headers(),
     )
     assert res.status_code == 200, res.text
 
@@ -364,9 +372,17 @@ def test_caps_audit_allowance_and_bad_policy(
     key_id, _key_headers = issue_key(client, label="bill-key")
     _bind(client, seat["seat_id"], key_id)
     manager_id, manager_headers = _manager(client, tenant["tenant_id"])
+    # Allowance, ceiling and markup are the operator's. The manager sets daily
+    # and monthly only, at most the operator ceiling.
+    priced = client.post(
+        f"/api/system/tenant/seats/{seat['seat_id']}/caps",
+        json={"allowance_usd": 4, "ceiling_usd": 50},
+        headers=admin_headers(),
+    )
+    assert priced.status_code == 200, priced.text
     raised = client.post(
         f"/api/system/tenant/seats/{seat['seat_id']}/caps",
-        json={"allowance_usd": 4, "ceiling_usd": 50, "daily_usd": 3},
+        json={"daily_usd": 3},
         headers=manager_headers,
     )
     assert raised.status_code == 200, raised.text
@@ -379,7 +395,7 @@ def test_caps_audit_allowance_and_bad_policy(
     markup = client.post(
         "/api/system/tenant/markup",
         json={"tenant_id": tenant["tenant_id"], "markup": 1.5},
-        headers=manager_headers,
+        headers=admin_headers(),
     )
     assert markup.status_code == 200
     audit = client.get(
@@ -577,3 +593,296 @@ def test_routes_are_404_when_the_flag_is_off(client: TestClient) -> None:
         json={"account_id": account["id"], "label": "Off"},
     )
     assert missing.status_code == 404
+
+
+def _seated(
+    client: TestClient, name: str
+) -> tuple[dict[str, Any], dict[str, Any], str, dict[str, str], dict[str, str]]:
+    account = _account(client, name)
+    tenant = _tenant(client, account["id"], name)
+    seat = _seat(client, tenant["tenant_id"], f"{name}-seat")
+    key_id, key_headers = issue_key(client, label=f"{name}-key")
+    _bind(client, seat["seat_id"], key_id)
+    _manager_id, manager_headers = _manager(client, tenant["tenant_id"])
+    return tenant, seat, key_id, key_headers, manager_headers
+
+
+def _operator_caps(client: TestClient, seat_id: str, **caps: float) -> None:
+    res = client.post(
+        f"/api/system/tenant/seats/{seat_id}/caps",
+        json=caps,
+        headers=admin_headers(),
+    )
+    assert res.status_code == 200, res.text
+
+
+def test_manager_cannot_set_price_or_limits(
+    client: TestClient,
+    home: Path,
+    vault: KeyVault,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _healthy(vault)
+    tenant, seat, key_id, key_headers, manager = _seated(client, "priceco")
+    seat_id = seat["seat_id"]
+    tenant_id = tenant["tenant_id"]
+    url = f"/api/system/tenant/seats/{seat_id}/caps"
+    for body in (
+        {"allowance_usd": 1000},
+        {"ceiling_usd": None},
+        {"ceiling_usd": 1_000_000},
+        {"daily_usd": 1, "allowance_usd": 5},
+    ):
+        res = client.post(url, json=body, headers=manager)
+        assert res.status_code == 403, body
+        assert "operator-only" in res.json()["detail"]
+    own_price = client.post(
+        "/api/system/tenant/markup",
+        json={"tenant_id": tenant_id, "markup": 0.01},
+        headers=manager,
+    )
+    assert own_price.status_code == 404
+    _operator_caps(client, seat_id, ceiling_usd=20, allowance_usd=5)
+    above = client.post(url, json={"monthly_usd": 21}, headers=manager)
+    assert above.status_code == 400
+    assert "operator ceiling" in above.json()["detail"]
+    unset = client.post(url, json={"daily_usd": None}, headers=manager)
+    assert unset.status_code == 400
+    within = client.post(url, json={"daily_usd": 20, "monthly_usd": 15}, headers=manager)
+    assert within.status_code == 200, within.text
+    audit = client.get(
+        "/api/system/tenant/audit", params={"tenant_id": tenant_id}, headers=manager
+    ).json()["audit"]
+    by_manager = [row for row in audit if row["actor"] != "operator"]
+    assert [row["action"] for row in by_manager] == ["seat_caps"]
+    assert by_manager[0]["new"]["allowance_usd"] == 5
+    assert by_manager[0]["new"]["ceiling_usd"] == 20
+
+    # A DB price a manager wrote before this rule does not beat the operator's file.
+    conn = sqlite3.connect(home / "keys.db")
+    try:
+        conn.execute(
+            "UPDATE seats SET allowance_usd=1000, ceiling_usd=NULL WHERE seat_id=?", (seat_id,)
+        )
+        conn.execute(
+            "UPDATE seat_tenants SET markup=0.01, markup_set=1 WHERE tenant_id=?", (tenant_id,)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    policy = tmp_path / "seat-policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "seats": {seat_id: {"allowance_usd": 2, "ceiling_usd": 0}},
+                "tenants": {tenant_id: {"markup": 1.5}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OV_SEAT_POLICY", str(policy))
+    reset_seat_policy_cache()
+    store = UsageStore(db_path=home / "keys.db")
+    _record(store, key_id, created_at=1_794_744_000.0, cost=10.0, total=5)
+    bill = client.get(
+        "/api/system/tenant/billing",
+        params={"tenant_id": tenant_id, "month": "2026-11"},
+        headers=manager,
+    )
+    assert bill.status_code == 200, bill.text
+    row = bill.json()["seats"][0]
+    assert row["allowance_usd"] == 2
+    assert row["ceiling_usd"] == 0
+    assert row["markup"] == 1.5
+    assert row["overage_usd"] == pytest.approx(12.0)
+    mock = _mock_ok()
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        blocked = client.post("/v1/chat/completions", json=_CHAT, headers=key_headers)
+    assert blocked.status_code == 402
+    assert blocked.json()["error"]["type"] == "openvault_seat_ceiling"
+    assert mock.post.await_count == 0
+
+
+def test_bad_cap_markup_and_allowlist_values_are_400(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    tenant, seat, _key_id, _key_headers, manager = _seated(client, "badco")
+    url = f"/api/system/tenant/seats/{seat['seat_id']}/caps"
+    raw_json = {**admin_headers(), "content-type": "application/json"}
+    for raw in (
+        '{"daily_usd": -1}',
+        '{"daily_usd": NaN}',
+        '{"monthly_usd": Infinity}',
+        '{"ceiling_usd": -Infinity}',
+        '{"allowance_usd": 2000000000}',
+    ):
+        res = client.post(url, content=raw, headers=raw_json)
+        assert res.status_code == 400, raw
+    for raw in ("0", "-1", "NaN", "Infinity", "1000"):
+        body = '{"tenant_id": "' + tenant["tenant_id"] + '", "markup": ' + raw + "}"
+        res = client.post("/api/system/tenant/markup", content=body, headers=raw_json)
+        assert res.status_code == 400, raw
+    allow = f"/api/system/tenant/seats/{seat['seat_id']}/allowlist"
+    for allow_body in (
+        {"models": [], "roles": ["not-a-role"]},
+        {"models": [""], "roles": []},
+        {"models": ["m", "m"], "roles": []},
+        {"models": ["x" * 200], "roles": []},
+    ):
+        res = client.put(allow, json=allow_body, headers=manager)
+        assert res.status_code == 400, allow_body
+    other = _account(client, "badmarkupco")
+    made = client.post(
+        "/api/system/tenant/tenants",
+        content='{"account_id": "' + other["id"] + '", "label": "x", "markup": -1}',
+        headers=raw_json,
+    )
+    assert made.status_code == 400
+
+
+def test_gate_error_is_503_and_never_goes_upstream(
+    client: TestClient, vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _healthy(vault)
+    _tenant_row, _seat_row, _key_id, key_headers, _manager_headers = _seated(client, "lockco")
+
+    def _locked(self: Any, *args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(seat_plane.SeatStore, "gate", _locked)
+    mock = _mock_ok()
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        refused = client.post("/v1/chat/completions", json=_CHAT, headers=key_headers)
+    assert refused.status_code == 503
+    error = refused.json()["error"]
+    assert error["type"] == "openvault_seat_unavailable"
+    assert error["reason"] == "seat_gate_error"
+    assert mock.post.await_count == 0
+
+
+def test_gate_reads_while_a_writer_holds_the_lock(
+    client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _tenant_row, seat, key_id, _key_headers, _manager_headers = _seated(client, "busyco")
+    _operator_caps(client, seat["seat_id"], ceiling_usd=0)
+    db = home / "keys.db"
+    store = UsageStore(db_path=db)
+    first = seat_block(key_id, "auto", None, db_path=db)
+    assert first is not None and first.status == 402
+    assert store.counter_billable(key_id) == 0
+    writer = sqlite3.connect(db, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        held = seat_block(key_id, "auto", None, db_path=db)
+        billable = store.counter_billable(key_id)
+        elapsed = time.monotonic() - started
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+    assert held is not None
+    assert held.status == 402
+    assert held.error_type == "openvault_seat_ceiling"
+    assert billable == 0
+    assert elapsed < 2.0
+
+
+def test_counters_rebuild_after_the_flag_goes_off_and_on(
+    client: TestClient, home: Path, vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _tenant_row, seat, key_id, _key_headers, manager = _seated(client, "toggleco")
+    _operator_caps(client, seat["seat_id"], ceiling_usd=100)
+    capped = client.post(
+        f"/api/system/tenant/seats/{seat['seat_id']}/caps",
+        json={"daily_usd": 5},
+        headers=manager,
+    )
+    assert capped.status_code == 200, capped.text
+    db = home / "keys.db"
+    store = UsageStore(db_path=db)
+    now = time.time()
+    _record(store, key_id, created_at=now, cost=1.0, total=10)
+    assert seat_block(key_id, "auto", None, db_path=db) is None
+    assert store.counter_billable(key_id) == 10
+
+    monkeypatch.setenv("OV_SEAT_PLANE", "0")
+    _record(store, key_id, created_at=now, cost=10.0, total=20)
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    # Restart with the flag on: counts are rebuilt from the ledger.
+    create_app(
+        vault=vault,
+        mock_health=True,
+        enable_precheck_loop=False,
+        cortex_url="http://127.0.0.1:9",
+    )
+    blocked = seat_block(key_id, "auto", None, db_path=db)
+    assert blocked is not None
+    assert blocked.cap == "daily_usd"
+    assert store.counter_billable(key_id) == 30
+    assert store.summary(api_key_id=key_id)["billable_tokens"] == 30
+
+
+def test_counter_error_keeps_the_ledger_row_and_fails_closed(
+    client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _tenant_row, seat, key_id, _key_headers, _manager_headers = _seated(client, "spco")
+    _operator_caps(client, seat["seat_id"], ceiling_usd=100, daily_usd=5)
+    db = home / "keys.db"
+    store = UsageStore(db_path=db)
+    now = time.time()
+    _record(store, key_id, created_at=now, cost=1.0)
+    assert seat_block(key_id, "auto", None, db_path=db) is None
+
+    real_note = seat_plane.note_recorded
+
+    def _broken(conn: sqlite3.Connection, event: UsageEvent) -> None:
+        conn.execute("UPDATE usage_counters SET billable_tokens = billable_tokens + 999")
+        raise RuntimeError("counter bug")
+
+    monkeypatch.setattr(seat_plane, "note_recorded", _broken)
+    _record(store, key_id, created_at=now, cost=10.0)
+    monkeypatch.setattr(seat_plane, "note_recorded", real_note)
+    assert store.summary(api_key_id=key_id)["requests"] == 2
+    conn = sqlite3.connect(db)
+    try:
+        spend_rows = conn.execute(
+            "SELECT COUNT(*) FROM route_spend WHERE service_id=?", (key_id,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    assert spend_rows == 2
+
+    def _no_reset(conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    real_reset = seat_plane._reset_counters
+    monkeypatch.setattr(seat_plane, "_reset_counters", _no_reset)
+    refused = seat_block(key_id, "auto", None, db_path=db)
+    assert refused is not None
+    assert refused.status == 503
+    monkeypatch.setattr(seat_plane, "_reset_counters", real_reset)
+    rebuilt = seat_block(key_id, "auto", None, db_path=db)
+    assert rebuilt is not None
+    assert rebuilt.cap == "daily_usd"
+    assert store.counter_billable(key_id) == store.summary(api_key_id=key_id)["billable_tokens"]
+
+
+def test_operator_mutations_need_the_admin_header(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    account = _account(client, "adminco")
+    body = {"account_id": account["id"], "label": "Admin"}
+    url = "/api/system/tenant/tenants"
+    assert client.post(url, json=body).status_code == 401
+    assert client.post(url, json=body, headers={"X-OpenVault-Admin": "wrong"}).status_code == 401
+    made = client.post(url, json=body, headers=admin_headers())
+    assert made.status_code == 200, made.text
+    assert client.get("/api/system/tenant/policy").status_code == 200

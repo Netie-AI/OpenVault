@@ -9,7 +9,13 @@ is ``ovm_`` and is stored only as SHA-256. It is not an issued ``ov_`` key.
 
 ``OV_SEAT_POLICY`` is an optional JSON file. A bad file does not fail the
 gateway: the last good parse for that path stays in effect and the error is
-reported on the policy route. Chat traffic is not turned into 503.
+reported on the policy route. A bad file does not turn chat into 503.
+
+Allowance, ceiling and markup are operator-only, and the file wins over a DB
+value for them. A manager sets daily and monthly caps, at most the ceiling.
+With the flag on, a seat gate that cannot read its caps is a 503 SeatBlock and
+nothing goes upstream. Counters are rebuilt from the ledger at startup and after
+a counter write fails.
 """
 
 from __future__ import annotations
@@ -64,6 +70,15 @@ _LAST_GOOD: dict[str, dict[str, Any]] = {}
 
 _MANAGER_EXACT = frozenset({"/api/system/metering", "/api/usage"})
 _MANAGER_PREFIX = "/api/system/tenant/"
+_CAP_FIELDS = frozenset({"daily_usd", "monthly_usd", "allowance_usd", "ceiling_usd"})
+# Price and limit fields. Only the operator writes them, and the operator's
+# OV_SEAT_POLICY file wins over a DB value for them.
+_OPERATOR_CAP_FIELDS = frozenset({"allowance_usd", "ceiling_usd"})
+# Counters a failed note_recorded left behind. The next gate rebuilds them from
+# the ledger, or refuses with 503 when it cannot.
+_STALE_COUNTERS: set[str] = set()
+# Returned by a deferred read that found counters to fill.
+_NEEDS_FILL = object()
 
 
 class _BillableStore(Protocol):
@@ -261,6 +276,16 @@ def _require_usd(value: object, where: str) -> float:
     if number < 0 or number > 1_000_000_000:
         raise ValueError(f"{where} must be a finite number from 0 to 1000000000")
     return number
+
+
+def _checked(check: Any, value: object, where: str) -> Any:
+    """Run a validator. A bad value is a 400 SeatError, never a 500."""
+    try:
+        return check(value, where)
+    except SeatError:
+        raise
+    except ValueError as exc:
+        raise SeatError(str(exc)) from exc
 
 
 def _finite(value: object, where: str) -> float:
@@ -498,17 +523,64 @@ def note_recorded(conn: sqlite3.Connection, event: UsageEvent) -> None:
         _backfill_seat(conn, seat_id)
 
 
-def read_billable(conn: sqlite3.Connection, api_key_id: str) -> int:
-    """O(1) after the first fill. Does not call ``UsageStore.summary``."""
+def note_recorded_safely(conn: sqlite3.Connection, event: UsageEvent, db_path: Path) -> None:
+    """``note_recorded`` inside a SAVEPOINT. A counter error never costs the ledger row.
+
+    The usage_events and route_spend inserts are already in this transaction.
+    On failure only the counter writes roll back, the error is logged, and the
+    counters for this keys.db are marked stale: the next gate rebuilds them from
+    the ledger, or refuses with 503 when it cannot. It never serves uncounted.
+    """
+    conn.execute("SAVEPOINT seat_counters")
+    try:
+        note_recorded(conn, event)
+    except Exception as exc:
+        mark_counters_stale(db_path)
+        log.warning("seat_counter_update_failed", error_type=type(exc).__name__)
+        conn.execute("ROLLBACK TO seat_counters")
+        conn.execute("RELEASE seat_counters")
+        return
+    conn.execute("RELEASE seat_counters")
+
+
+def _path_key(db_path: Path) -> str:
+    return os.path.normcase(os.path.abspath(str(db_path)))
+
+
+def mark_counters_stale(db_path: Path) -> None:
+    with _LOCK:
+        _STALE_COUNTERS.add(_path_key(db_path))
+
+
+def _reset_counters(conn: sqlite3.Connection) -> None:
+    """Drop counter readiness. Each key and seat refills from the ledger on next use."""
     ensure_schema(conn)
-    _ensure_key_ready(conn, api_key_id)
-    row = conn.execute(
-        "SELECT billable_tokens FROM usage_counters WHERE api_key_id=?",
-        (api_key_id,),
-    ).fetchone()
-    if row is None:
-        return 0
-    return int(row["billable_tokens"])
+    conn.execute("UPDATE usage_counters SET ready=0")
+    conn.execute("DELETE FROM seat_spend WHERE bucket=?", (_READY_BUCKET,))
+
+
+def reset_counters_at_startup(db_path: Path) -> None:
+    """Flag on: counts written while the flag was off are rebuilt from the ledger.
+
+    usage_store increments only while the flag is on, so on, off, on would
+    otherwise leave ``ready=1`` rows that count low. Flag off does nothing and
+    creates no table. A failure marks the counters stale, so the first gate
+    retries the rebuild or refuses with 503.
+    """
+    if not seat_plane_enabled():
+        return
+    try:
+        SeatStore(db_path).reset_counters()
+    except Exception as exc:
+        mark_counters_stale(db_path)
+        log.warning("seat_counter_reset_failed", error_type=type(exc).__name__)
+
+
+def counter_billable_at(db_path: Path, api_key_id: str) -> int:
+    """O(1) after the first fill. Does not call ``UsageStore.summary``."""
+    store = SeatStore(db_path)
+    store.heal_if_stale()
+    return store.billable(api_key_id)
 
 
 def billable_for_gate(store: _BillableStore, api_key_id: str) -> int:
@@ -535,10 +607,19 @@ def seat_block(
     if not seat_plane_enabled():
         return None
     try:
-        return SeatStore(db_path).gate(api_key_id, model, role)
+        store = SeatStore(db_path)
+        store.heal_if_stale()
+        return store.gate(api_key_id, model, role)
     except Exception as exc:
+        # Fail closed. A cap that cannot be read is not a cap that passed.
         log.warning("seat_gate_failed", error_type=type(exc).__name__)
-        return None
+        return SeatBlock(
+            status=503,
+            error_type="openvault_seat_unavailable",
+            message="seat caps could not be checked; the request was not sent upstream",
+            reason="seat_gate_error",
+            seat_id="",
+        )
 
 
 def maybe_capture_question(
@@ -883,6 +964,69 @@ class SeatStore:
         finally:
             conn.close()
 
+    def _read(self, fn: Any) -> Any:
+        """Deferred transaction: a shared read lock, no write lock.
+
+        A writer holding RESERVED (BEGIN IMMEDIATE) does not block this. Use
+        ``_run`` only when the read finds something to write.
+        """
+        conn = self._connect()
+        conn.isolation_level = None
+        try:
+            conn.execute("BEGIN")
+            try:
+                result = fn(conn)
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+            return result
+        finally:
+            conn.close()
+
+    def _read_then_write(self, fn: Any) -> Any:
+        """``fn(conn, fill)``: a deferred read first; ``_run`` only on ``_NEEDS_FILL``."""
+        try:
+            result = self._read(lambda conn: fn(conn, False))
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc):
+                raise
+            result = _NEEDS_FILL
+        if result is _NEEDS_FILL:
+            result = self._run(lambda conn: fn(conn, True))
+        return result
+
+    def reset_counters(self) -> None:
+        self._run(_reset_counters)
+
+    def heal_if_stale(self) -> None:
+        """Rebuild counters a failed ``note_recorded`` left behind. Raises if it cannot."""
+        key = _path_key(self._db_path)
+        with _LOCK:
+            if key not in _STALE_COUNTERS:
+                return
+            _STALE_COUNTERS.discard(key)
+        try:
+            self._run(_reset_counters)
+        except Exception:
+            mark_counters_stale(self._db_path)
+            raise
+        log.info("seat_counters_rebuilt")
+
+    def billable(self, api_key_id: str) -> int:
+        def _check(conn: sqlite3.Connection, fill: bool) -> Any:
+            if not _key_ready(conn, api_key_id):
+                if not fill:
+                    return _NEEDS_FILL
+                _backfill_key(conn, api_key_id)
+            row = conn.execute(
+                "SELECT billable_tokens FROM usage_counters WHERE api_key_id=?",
+                (api_key_id,),
+            ).fetchone()
+            return 0 if row is None else int(row["billable_tokens"])
+
+        return int(self._read_then_write(_check))
+
     def authenticate(self, token: str) -> Manager | None:
         cleaned = (token or "").strip()
         digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
@@ -932,7 +1076,7 @@ class SeatStore:
         markup_set = 0
         markup_value = DEFAULT_MARKUP
         if markup is not None:
-            markup_value = _require_markup(markup, "markup")
+            markup_value = _checked(_require_markup, markup, "markup")
             markup_set = 1
 
         def _insert(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1092,13 +1236,23 @@ class SeatStore:
         if not updates:
             raise SeatError("no cap fields")
         for key, value in updates.items():
-            if key not in {"daily_usd", "monthly_usd", "allowance_usd", "ceiling_usd"}:
+            if key not in _CAP_FIELDS:
                 raise SeatError("unknown cap field")
+            if actor.kind != "operator" and key in _OPERATOR_CAP_FIELDS:
+                raise SeatError(f"{key} is operator-only", 403)
             if value is not None:
-                _require_usd(value, key)
+                _checked(_require_usd, value, key)
 
         def _update(conn: sqlite3.Connection) -> dict[str, Any]:
             seat = _seat_for_actor(conn, actor, seat_id)
+            if actor.kind != "operator":
+                # A manager cap may not exceed the operator's ceiling. Refused,
+                # not clamped, so the stored number is the number that binds.
+                tenant = _tenant_row(conn, str(seat["tenant_id"]))
+                ceiling = _effective(seat, tenant, current_policy().body).ceiling_usd
+                for key, value in updates.items():
+                    if ceiling is not None and (value is None or value > ceiling):
+                        raise SeatError(f"{key} may not exceed the operator ceiling {ceiling} USD")
             old = _cap_view(seat)
             new = dict(old)
             assignments: list[str] = []
@@ -1128,8 +1282,8 @@ class SeatStore:
     def set_allowlist(
         self, actor: Actor, seat_id: str, models: list[str], roles: list[str]
     ) -> dict[str, Any]:
-        model_list = _name_list(models, "allowlist")
-        role_list = _role_list(roles, "allowlist")
+        model_list = _checked(_name_list, models, "allowlist")
+        role_list = _checked(_role_list, roles, "allowlist")
 
         def _update(conn: sqlite3.Connection) -> dict[str, Any]:
             seat = _seat_for_actor(conn, actor, seat_id)
@@ -1153,7 +1307,8 @@ class SeatStore:
         return self._run(_update)
 
     def set_markup(self, actor: Actor, tenant_id: str, markup: float) -> dict[str, Any]:
-        value = _require_markup(markup, "markup")
+        _operator_only(actor)
+        value = _checked(_require_markup, markup, "markup")
 
         def _update(conn: sqlite3.Connection) -> dict[str, Any]:
             row = _tenant_row(conn, _owned_tenant(conn, actor, tenant_id))
@@ -1421,7 +1576,9 @@ class SeatStore:
         return self._run(_sum)
 
     def gate(self, api_key_id: str, model: str, role: object) -> SeatBlock | None:
-        def _gate(conn: sqlite3.Connection) -> SeatBlock | None:
+        """Deferred read on every keyed request. A write only when the seat must refill."""
+
+        def _gate(conn: sqlite3.Connection, fill: bool) -> Any:
             seat_id = _seat_id_for_key(conn, api_key_id)
             if not seat_id:
                 return None
@@ -1448,6 +1605,8 @@ class SeatStore:
                     seat_id=seat_id,
                 )
             if not _seat_ready(conn, seat_id):
+                if not fill:
+                    return _NEEDS_FILL
                 _backfill_seat(conn, seat_id)
             now = time.time()
             month, day = buckets_for(now)
@@ -1473,7 +1632,10 @@ class SeatStore:
                     )
             return None
 
-        return self._run(_gate)
+        verdict = self._read_then_write(_gate)
+        if verdict is _NEEDS_FILL:
+            raise RuntimeError("seat counters did not fill")
+        return verdict  # type: ignore[no-any-return]
 
     def maybe_capture(self, api_key_id: str, messages: object) -> None:
         text = question_text(messages)
@@ -1601,11 +1763,13 @@ def _file_tenant(policy: dict[str, Any], tenant_id: str) -> dict[str, Any]:
 
 
 def _markup_for(row: sqlite3.Row, policy: dict[str, Any]) -> float:
-    if int(row["markup_set"]):
-        return float(row["markup"])
+    # Operator-only. The tenant's file entry wins over a DB value, then the DB
+    # per-tenant value, then the file default, then DEFAULT_MARKUP.
     file_tenant = _file_tenant(policy, str(row["tenant_id"]))
     if "markup" in file_tenant:
         return float(file_tenant["markup"])
+    if int(row["markup_set"]):
+        return float(row["markup"])
     if "markup" in policy:
         return float(policy["markup"])
     return DEFAULT_MARKUP
@@ -1637,6 +1801,15 @@ def _optional_number(db_value: object, file_seat: dict[str, Any], key: str) -> f
     return None
 
 
+def _file_first(db_value: object, file_seat: dict[str, Any], key: str) -> float | None:
+    """Operator-only fields: the OV_SEAT_POLICY file wins over a DB value."""
+    if key in file_seat:
+        return float(file_seat[key])
+    if db_value is not None:
+        return float(db_value)  # type: ignore[arg-type]
+    return None
+
+
 def _json_list(raw: object) -> list[str] | None:
     if raw is None:
         return None
@@ -1648,7 +1821,7 @@ def _json_list(raw: object) -> list[str] | None:
 
 def _effective(seat: sqlite3.Row, tenant: sqlite3.Row, policy: dict[str, Any]) -> Effective:
     file_seat = _file_seat(policy, str(seat["seat_id"]))
-    allowance = _optional_number(seat["allowance_usd"], file_seat, "allowance_usd")
+    allowance = _file_first(seat["allowance_usd"], file_seat, "allowance_usd")
     models = _json_list(seat["models_json"])
     if models is None and "models" in file_seat:
         models = list(file_seat["models"])
@@ -1657,7 +1830,7 @@ def _effective(seat: sqlite3.Row, tenant: sqlite3.Row, policy: dict[str, Any]) -
         roles = list(file_seat["roles"])
     return Effective(
         allowance_usd=0.0 if allowance is None else allowance,
-        ceiling_usd=_optional_number(seat["ceiling_usd"], file_seat, "ceiling_usd"),
+        ceiling_usd=_file_first(seat["ceiling_usd"], file_seat, "ceiling_usd"),
         daily_usd=_optional_number(seat["daily_usd"], file_seat, "daily_usd"),
         monthly_usd=_optional_number(seat["monthly_usd"], file_seat, "monthly_usd"),
         models=models,

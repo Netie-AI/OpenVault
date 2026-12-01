@@ -199,6 +199,7 @@ from openmw.openvault.vault.seat_plane import (
     billable_for_gate,
     manager_usage,
     maybe_capture_question,
+    reset_counters_at_startup,
     seat_block,
     seat_plane_enabled,
 )
@@ -1297,6 +1298,8 @@ def create_app(
     # same keys.db as the vault - one backup surface, no second store.
     state_api_keys = ApiKeyStore()
     state_usage = UsageStore()
+    # Flag on: rebuild seat counters from the ledger. Flag off: no-op, no table.
+    reset_counters_at_startup(state_usage.db_path)
     # Verify cap is not the chat limiter. One bucket per admitted caller.
     verify_limiter = TokenBudgetLimiter(
         tiers={"verify": TierLimits("verify", requests_per_min=60, tokens_per_min=60)},

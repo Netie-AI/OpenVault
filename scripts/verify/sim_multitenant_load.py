@@ -128,6 +128,7 @@ def main() -> int:
                     client.post(
                         "/api/system/tenant/tenants",
                         json={"account_id": account["id"], "label": f"t{index}"},
+                        headers=admin,
                     ),
                     200,
                 )["tenant"]
@@ -136,6 +137,7 @@ def main() -> int:
                     client.post(
                         "/api/system/tenant/managers",
                         json={"tenant_id": tenant["tenant_id"], "label": "desk"},
+                        headers=admin,
                     ),
                     200,
                 )
@@ -147,6 +149,7 @@ def main() -> int:
                         client.post(
                             "/api/system/tenant/seats",
                             json={"tenant_id": tenant["tenant_id"], "label": f"s{seat_index}"},
+                            headers=admin,
                         ),
                         200,
                     )["seat"]
@@ -167,6 +170,7 @@ def main() -> int:
                                 "seat_id": seat["seat_id"],
                                 "api_key_id": issued["key"]["key_id"],
                             },
+                            headers=admin,
                         ),
                         200,
                     )
@@ -233,7 +237,7 @@ def main() -> int:
                 client.post(
                     f"/api/system/tenant/seats/{left['seats'][0]}/caps",
                     json={"ceiling_usd": 0},
-                    headers=left["manager"],
+                    headers=admin,
                 ),
                 200,
             )
@@ -254,7 +258,7 @@ def main() -> int:
                 client.post(
                     f"/api/system/tenant/seats/{left['seats'][0]}/caps",
                     json={"ceiling_usd": 25},
-                    headers=left["manager"],
+                    headers=admin,
                 ),
                 200,
             )
