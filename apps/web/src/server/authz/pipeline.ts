@@ -12,6 +12,7 @@ import {
 } from "./headers";
 import {
   applyLoopbackAdminHeader,
+  consoleOriginMatches,
   loopbackAdminAllowed,
   readLocalAdminToken,
 } from "./loopbackVaultAdmin";
@@ -27,20 +28,15 @@ function generateRequestId(): string {
   return randomUUID();
 }
 
-function isSameOriginOrLoopbackOrigin(origin: string | null, request: NextRequest): boolean {
-  if (!origin) return false;
-  if (origin === request.nextUrl.origin) return true;
-  try {
-    const { hostname } = new URL(origin);
-    return ["localhost", "127.0.0.1", "::1"].includes(hostname);
-  } catch {
-    return false;
-  }
-}
-
+/**
+ * CORS is echoed only for the console's own origin (the loopback Host this
+ * request was sent to). Another local port is a different origin and gets no
+ * Access-Control-Allow-Origin, so a page there cannot read a console response,
+ * including a bootstrap read that carried the local admin header.
+ */
 function applyCorsHeaders(response: NextResponse, request: NextRequest): void {
   const origin = request.headers.get("origin");
-  if (!isSameOriginOrLoopbackOrigin(origin, request)) return;
+  if (!consoleOriginMatches(origin, null, request.headers.get("host"))) return;
 
   response.headers.set("Access-Control-Allow-Origin", origin!);
   response.headers.set("Vary", "Origin");

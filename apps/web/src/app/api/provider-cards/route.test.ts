@@ -137,3 +137,28 @@ test("presented admin header is forwarded and never echoed or logged", async () 
     }
   }
 });
+
+test("a token OpenVault rejects returns the unauthorized envelope, not probe failed", async () => {
+  await withFetch(async () => {
+    return new Response(JSON.stringify({ error: "unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    });
+  }, async () => {
+    const res = await POST(
+      post(
+        "http://127.0.0.1:3010/api/provider-cards",
+        {
+          origin: "http://127.0.0.1:3010",
+          "content-type": "application/json",
+          "x-openvault-admin": "stale-token-from-an-old-session",
+        },
+        JSON.stringify({ provider: "groq", secret: SECRET }),
+      ),
+    );
+    assert.equal(res.status, 401);
+    const body = (await res.json()) as { outcome?: string };
+    assert.equal(body.outcome, "unauthorized");
+    assert.equal(JSON.stringify(body).includes(SECRET), false);
+  });
+});
