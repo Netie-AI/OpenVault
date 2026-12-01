@@ -337,7 +337,7 @@ export default function SettingsPage() {
 
   return (
     <PageContainer>
-      <PageHeader title="Settings" description="Sign-in, clipboard and app address for this computer." />
+      <PageHeader title="Settings" />
 
       <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card px-5">
         <BrowserSection session={session} />
@@ -353,11 +353,11 @@ export default function SettingsPage() {
                   "Notices when you copy an API key. Off until you turn it on."
                 ) : (
                   <>
-                    Desktop app only. In a browser, paste keys on the{" "}
-                    <Link href="/keys" className="font-medium text-foreground underline-offset-4 hover:underline">
-                      Keys
-                    </Link>{" "}
-                    page.
+                    Desktop app only. In a browser, use{" "}
+                    <Link href="/keys" className="font-medium text-foreground underline underline-offset-4">
+                      Add keys
+                    </Link>
+                    .
                   </>
                 )}
               </p>
@@ -377,15 +377,20 @@ export default function SettingsPage() {
         <section aria-labelledby="connect-title" className="py-5">
           <SectionHead id="connect-title" title="Connect apps" tone={runBadge.tone} label={runBadge.label} />
           <p className="mt-1 text-sm text-muted-foreground">
-            Point your apps at this address. They never see your keys.
+            Point your apps here. They never see your keys.
           </p>
 
           {address ? (
-            <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+            <div className="mt-3 flex items-center gap-2">
               <code className="min-w-0 flex-1 break-all rounded-lg border border-border bg-background/60 px-3 py-2 font-mono text-sm text-foreground">
                 {address}
               </code>
-              <Button size="sm" onClick={() => void copyAddress()} className="shrink-0 self-start sm:self-auto">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void copyAddress()}
+                className="shrink-0"
+              >
                 {copied === "ok" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
                 {copied === "ok" ? "Copied" : "Copy"}
               </Button>

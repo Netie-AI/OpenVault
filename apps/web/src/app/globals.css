@@ -34,6 +34,10 @@
  */
 :root {
   --ov-topbar-h: 56px;
+  /* Phone and tablet bottom bar (BottomBar). Fixed things at the bottom edge
+     (toasts, notices) and PageContainer's bottom padding add this, so the bar
+     never covers a button. It is gone from lg up. */
+  --ov-bottombar-h: calc(56px + env(safe-area-inset-bottom));
   /* ClipDrop / interface motion — docs/CLIPDROP_CONTRACT.md §5 */
   --ov-dur-fast: 140ms;
   --ov-dur-enter: 220ms;
@@ -215,4 +219,33 @@ button {
 }
 .animate-slide-in-right {
   animation: slideInRight 0.25s ease-out;
+}
+
+@media (min-width: 64rem) {
+  :root {
+    --ov-bottombar-h: 0px;
+  }
+}
+
+/*
+ * Touch screens: every control in a page is at least 44px, the size a thumb
+ * hits without missing. Mouse and trackpad keep the compact sizes. Switches
+ * keep their own shape; their label row is the target.
+ */
+@media (pointer: coarse) {
+  main :is(button:not([role="switch"]), summary, [role="button"], select),
+  main input:not([type="checkbox"], [type="radio"], [type="range"], [type="hidden"]) {
+    min-height: 44px;
+  }
+  main button:not([role="switch"]),
+  main a[href]:has(> svg:only-child) {
+    min-width: 44px;
+  }
+  /* Icon-only links (open the provider's site) get the same target. */
+  main a[href]:has(> svg:only-child) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+  }
 }

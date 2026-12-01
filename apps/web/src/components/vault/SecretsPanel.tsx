@@ -71,6 +71,10 @@ export function AdminTokenNotice({
   return <AdminRequiredNotice title={title} message={body} onSignedIn={onSignedIn} />;
 }
 
+function countOf(n: number, one: string, many: string): string {
+  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
 function digitsOnly(value: string): string {
   return value.replace(/[\s-]/g, "");
 }
@@ -120,6 +124,8 @@ export function SecretsPanel({
   const [confirm, setConfirm] = useState<ConfirmTarget>(null);
   const [formError, setFormError] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
+  // null until the user toggles it: the section then follows forceOpen below.
+  const [sectionOpen, setSectionOpen] = useState<boolean | null>(null);
   const timers = useRef<Map<string, number>>(new Map());
 
   // Password form
@@ -472,18 +478,45 @@ export function SecretsPanel({
     if (!rotateBusy) setRotateTarget(null);
   };
 
-  return (
-    <section className="mt-10 space-y-4" aria-labelledby="vault-secrets-title">
-      <div className="min-w-0">
-        <h2 id="vault-secrets-title" className="text-base font-semibold text-foreground">
-          Passwords and cards
-        </h2>
-        <p className="mt-0.5 text-sm text-muted-foreground">Hidden until you click Show.</p>
-      </div>
+  // A load failure or a sign-in box must never hide behind a closed section.
+  const forceOpen = Boolean(loadError) || (adminNeeded && !adminNoticeAbove);
+  const isOpen = sectionOpen ?? forceOpen;
+  const countText = adminNeeded
+    ? "Sign in to see them"
+    : loadError
+      ? "Could not load"
+      : secrets === null
+        ? null
+        : `${countOf(passwords.length, "password", "passwords")}, ${countOf(cards.length, "card", "cards")}`;
 
-      {sealState === true ? (
-        <p className="text-sm text-muted-foreground">Unlock the vault to add or show items.</p>
-      ) : null}
+  return (
+    <section
+      data-glass
+      className="mt-4 rounded-2xl border border-border bg-card"
+      aria-labelledby="vault-secrets-title"
+    >
+      <h2 id="vault-secrets-title">
+        <button
+          type="button"
+          aria-expanded={isOpen}
+          aria-controls="vault-secrets-body"
+          onClick={() => setSectionOpen(!isOpen)}
+          className={`flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
+            isOpen ? "rounded-t-2xl" : "rounded-2xl"
+          }`}
+        >
+          <span
+            aria-hidden
+            className={`text-muted-foreground transition-transform ${isOpen ? "rotate-90" : ""}`}
+          >
+            ›
+          </span>
+          <span className="text-sm font-semibold text-foreground">Passwords and cards</span>
+          {countText ? (
+            <span className="ml-auto text-xs font-normal text-muted-foreground">{countText}</span>
+          ) : null}
+        </button>
+      </h2>
 
       {(secrets?.length ?? 0) > 8 ? (
         <Input
@@ -496,25 +529,31 @@ export function SecretsPanel({
       ) : null}
 
       {notice ? (
-        <p role="status" aria-live="polite" className={`text-sm ${TONE_CLASS[notice.tone]}`}>
+        <p
+          role="status"
+          aria-live="polite"
+          className={`border-t border-border px-4 py-2 text-sm ${TONE_CLASS[notice.tone]}`}
+        >
           {notice.text}
         </p>
       ) : null}
 
-      {adminNeeded && adminNoticeAbove ? (
-        <p role="status" className="text-sm text-muted-foreground">
+      {!isOpen ? null : adminNeeded && adminNoticeAbove ? (
+        <p id="vault-secrets-body" role="status" className="border-t border-border px-4 py-3 text-sm text-muted-foreground">
           Sign in at the top of this page to see them.
         </p>
       ) : adminNeeded ? (
-        <AdminTokenNotice
-          title="Sign in to see passwords and cards"
-          body="They stay hidden until this browser is signed in. You sign in once."
-          onSignedIn={() => setReloadTick((n) => n + 1)}
-        />
+        <div id="vault-secrets-body" className="border-t border-border p-4">
+          <AdminTokenNotice
+            title="Sign in to see passwords and cards"
+            body="They stay hidden until this browser is signed in. You sign in once."
+            onSignedIn={() => setReloadTick((n) => n + 1)}
+          />
+        </div>
       ) : loadError ? (
         <div
-          data-glass
-          className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-destructive/40 bg-destructive/10 p-4"
+          id="vault-secrets-body"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-destructive/40 bg-destructive/10 p-4"
         >
           <p role="alert" className="min-w-0 flex-1 text-sm text-destructive">
             {loadError}
@@ -524,13 +563,18 @@ export function SecretsPanel({
           </Button>
         </div>
       ) : secrets === null ? (
-        <div data-glass aria-busy className="space-y-3 rounded-2xl border border-border bg-card p-4">
+        <div id="vault-secrets-body" aria-busy className="space-y-3 border-t border-border p-4">
           <p className="text-sm text-muted-foreground">Loading…</p>
           <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
           <div className="h-3 w-1/2 animate-pulse rounded bg-muted" />
         </div>
       ) : (
-        <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card">
+        <div id="vault-secrets-body" className="divide-y divide-border border-t border-border">
+          {sealState === true ? (
+            <p className="px-4 py-2 text-xs text-muted-foreground">
+              Unlock the vault to add or show items.
+            </p>
+          ) : null}
           <SecretGroup
             title="Passwords"
             addLabel="Add password"
@@ -898,9 +942,8 @@ function SecretGroup({
 }) {
   return (
     <div>
-      <div className="flex items-center gap-2 px-4 py-3">
+      <div className="flex items-center gap-2 px-4 py-2.5">
         <h3 className="text-sm font-semibold text-foreground">{title}</h3>
-        <span className="text-xs text-muted-foreground">{rows.length}</span>
         <Button variant="outline" size="sm" className="ml-auto" disabled={addDisabled} onClick={onAdd}>
           {addLabel}
         </Button>
@@ -959,6 +1002,7 @@ function SecretGroup({
                     {rowFacts(row).map((fact, i) => (
                       <span key={i}>{fact}</span>
                     ))}
+                    {shown ? null : <span className="font-mono">{row.masked || "••••••••"}</span>}
                   </p>
                   {shown ? (
                     <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
@@ -970,9 +1014,7 @@ function SecretGroup({
                         {isTotp ? "Current code. " : ""}Hides in {REVEAL_TTL_MS / 1000} s
                       </span>
                     </div>
-                  ) : (
-                    <p className="mt-0.5 font-mono text-xs text-muted-foreground">{row.masked || "••••••••"}</p>
-                  )}
+                  ) : null}
                   {note ? (
                     <p role="status" aria-live="polite" className={`mt-1.5 text-xs ${TONE_CLASS[note.tone]}`}>
                       {note.text}

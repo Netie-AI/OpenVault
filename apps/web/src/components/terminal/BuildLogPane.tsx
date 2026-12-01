@@ -26,7 +26,7 @@ interface BuildLogPaneProps {
   onSuccess?: (message?: BuildMessage) => void;
   onFailure?: (message?: string, errorCode?: string) => void;
   className?: string;
-  /** CSS height for the terminal box. */
+  /** CSS height for the terminal box. Capped at 60% of a short (phone) screen. */
   height?: string;
 }
 
@@ -286,7 +286,7 @@ export default function BuildLogPane({
   const warn = status === "cancelled" || status === "offline";
 
   return (
-    <div className={`flex flex-col gap-3 ${className}`}>
+    <div className={`flex min-w-0 flex-col gap-3 ${className}`}>
       {/* Step rail */}
       <ol className="grid grid-cols-5 gap-2" aria-label="Deploy steps">
         {BUILD_PHASES.map((phase) => {
@@ -336,7 +336,7 @@ export default function BuildLogPane({
         })}
       </ol>
 
-      <div className="flex items-center justify-between text-xs">
+      <div className="flex items-center justify-between gap-2 text-xs">
         <span aria-live="polite">
           <StatusBadge tone={STATUS_TONE[status]} className={live ? "animate-pulse" : undefined}>
             {STATUS_LABEL[status]}
@@ -371,9 +371,13 @@ export default function BuildLogPane({
         <p className="text-xs text-muted-foreground">No log lines for this deploy.</p>
       ) : null}
 
+      {/*
+        The terminal fits its columns to this box, so long lines wrap inside it
+        and the page never scrolls sideways. Scrolling stays inside the box.
+      */}
       <div
-        className="rounded-2xl border border-border overflow-hidden bg-background"
-        style={{ height }}
+        className="w-full min-w-0 max-w-full overflow-hidden overscroll-contain rounded-2xl border border-border bg-background"
+        style={{ height: `min(${height}, 60svh)` }}
       >
         <TerminalSurface
           terminalRef={terminalRef}

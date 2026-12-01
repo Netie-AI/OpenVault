@@ -2,15 +2,17 @@
 
 /**
  * Deploy plans + CI/CD: thin UI over the existing /api/freebuild*,
- * /api/ship/cicd/plan and /api/ship/aws-plan routes. Everything here is a plan
- * or a simulated run; nothing on this page puts a site online.
+ * /api/ship/cicd/plan, /api/ship/aws-plan and /api/ship/github/* routes.
+ * Everything here is a plan or a simulated run; nothing on this page puts a
+ * site online.
  */
 
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { ArrowLeft, Check, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
-import { LONG_TIMEOUT_MS, apiGet, apiPost, isApiError } from "@/lib/api/client";
+import { Check, Copy, ExternalLink, Loader2, RefreshCw } from "lucide-react";
+import { LONG_TIMEOUT_MS, apiFetch, apiGet, apiPost, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage, isSignInRefusal } from "@/keys/errors";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -63,6 +65,18 @@ type AwsPlan = {
 
 type Notice = { tone: "success" | "danger"; text: string } | null;
 
+type GitHubStatus = {
+  connected?: boolean;
+  mode?: string;
+  login?: string | null;
+  scopes?: string[];
+  detail?: string;
+};
+
+type GhTask = "connect" | "save" | "remove";
+
+type GhNotice = { tone: "info" | "success" | "danger"; text: string } | null;
+
 const DEFAULT_WORKFLOW_PATH = ".github/workflows/openvault-ship.yml";
 
 function Section({
@@ -95,14 +109,18 @@ function Section({
 }
 
 /** Always mounted so screen readers hear the change. */
-function NoticeLine({ notice }: { notice: Notice }) {
+function NoticeLine({ notice }: { notice: Notice | GhNotice }) {
   return (
     <p
       aria-live="polite"
       className={cn(
         "text-sm empty:hidden",
         notice && "mt-3",
-        notice?.tone === "danger" ? "text-danger" : "text-success",
+        notice?.tone === "danger"
+          ? "text-danger"
+          : notice?.tone === "info"
+            ? "text-muted-foreground"
+            : "text-success",
       )}
     >
       {notice?.text ?? ""}
@@ -200,13 +218,12 @@ function when(epochSeconds?: number): string {
   }
 }
 
-function planBadges(p: PlanRow): Array<{ tone: StatusTone; label: string }> {
+/** The one badge a plan row shows. Tried / not tried goes in the detail line. */
+function planBadge(p: PlanRow): { tone: StatusTone; label: string } | null {
   const failing = failingCount(p.steps);
-  const out: Array<{ tone: StatusTone; label: string }> = [];
-  if (failing > 0) out.push({ tone: "danger", label: stepsNeedWork(failing) });
-  else if (p.ready) out.push({ tone: "success", label: "Ready" });
-  out.push(p.executed ? { tone: "info", label: "Tried" } : { tone: "muted", label: "Not tried" });
-  return out;
+  if (failing > 0) return { tone: "danger", label: stepsNeedWork(failing) };
+  if (p.ready) return { tone: "success", label: "Ready" };
+  return null;
 }
 
 function CopyButton({ text }: { text: string }) {
@@ -230,6 +247,334 @@ function CopyButton({ text }: { text: string }) {
         {state === "copied" ? "Copied" : state === "failed" ? "Copy blocked" : "Copy"}
       </span>
     </Button>
+  );
+}
+
+function describeError(e: unknown): string {
+  if (isApiError(e)) {
+    if (e.kind === "network") return "OpenVault is not answering. Check it is running, then try again.";
+    if (e.kind === "timeout") return "This took too long. Try again.";
+    if (e.status >= 500) return "Something went wrong in OpenVault. Try again.";
+    return e.message;
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+const linkClass =
+  "rounded text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40";
+
+/** GitHub sign-in, so OpenVault can add deploy workflows to your repos. Moved here from the Deploy page. */
+function GitHubAccount() {
+  const [gh, setGh] = useState<GitHubStatus | null>(null);
+  const [ghLoading, setGhLoading] = useState(true);
+  const [ghTask, setGhTask] = useState<GhTask | null>(null);
+  const [ghNotice, setGhNotice] = useState<GhNotice>(null);
+  const [ghNeedsAdmin, setGhNeedsAdmin] = useState(false);
+  const [ghCommand, setGhCommand] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [pat, setPat] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [formOpen, setFormOpen] = useState(false);
+  const ghBusy = ghTask !== null;
+  /** The token action a sign-in should retry. */
+  const ghRetryRef = useRef<GhTask | null>(null);
+
+  const loadGitHub = useCallback(async () => {
+    setGhLoading(true);
+    setGhNotice(null);
+    setGhNeedsAdmin(false);
+    setConfirmRemove(false);
+    try {
+      const data = await apiGet<GitHubStatus>("/api/ship/github/status", { timeoutMs: 30_000 });
+      setGh(data);
+    } catch (e) {
+      setGh(null);
+      setGhNotice({ tone: "danger", text: `Couldn't check GitHub. ${describeError(e)}` });
+    } finally {
+      setGhLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGitHub();
+  }, [loadGitHub]);
+
+  async function connectGhCli() {
+    setGhTask("connect");
+    setGhNotice(null);
+    setGhNeedsAdmin(false);
+    try {
+      const out = await apiPost<{ ok?: boolean; command?: string; error?: string }>(
+        "/api/ship/github/connect",
+        {},
+        { timeoutMs: 60_000 },
+      );
+      if (out.ok && out.command) {
+        setGhCommand(out.command);
+        setGhNotice({
+          tone: "info",
+          text: "Run this in a terminal, sign in to GitHub in the browser, then press Check again.",
+        });
+      } else {
+        setGhCommand("");
+        const missing = (out.error || "").toLowerCase().includes("not found");
+        setGhNotice({
+          tone: "danger",
+          text: missing
+            ? "The GitHub CLI is not installed. Install it from cli.github.com, or paste a token below."
+            : `Couldn't start GitHub sign-in. ${out.error || "Try again."}`,
+        });
+      }
+    } catch (e) {
+      setGhNotice({ tone: "danger", text: describeError(e) });
+    } finally {
+      setGhTask(null);
+    }
+  }
+
+  async function copyCommand() {
+    try {
+      await navigator.clipboard.writeText(ghCommand);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      setCopied(false);
+      setGhNotice({ tone: "danger", text: "Couldn't copy. Select the command and copy it by hand." });
+    }
+  }
+
+  function ghActionError(e: unknown, task: GhTask, action: string) {
+    if (isApiError(e) && e.status === 401) {
+      ghRetryRef.current = task;
+      setGhNeedsAdmin(true);
+      return;
+    }
+    if (isApiError(e) && e.status === 403) {
+      setGhNotice({
+        tone: "danger",
+        text: `Couldn't ${action}: the vault is locked. Unlock it in Keys, then try again.`,
+      });
+      return;
+    }
+    if (isApiError(e) && e.status === 400) {
+      setGhNotice({ tone: "danger", text: `GitHub rejected that token: ${e.message}` });
+      return;
+    }
+    setGhNotice({ tone: "danger", text: `Couldn't ${action}. ${describeError(e)}` });
+  }
+
+  async function saveGhPat() {
+    if (!pat.trim()) {
+      setGhNotice({ tone: "danger", text: "Paste a GitHub token first." });
+      return;
+    }
+    setGhTask("save");
+    setGhNotice(null);
+    setGhNeedsAdmin(false);
+    try {
+      const out = await apiPost<GitHubStatus>("/api/ship/github/pat", {
+        token: pat.trim(),
+        note: "openvault-ui",
+      });
+      setPat("");
+      setGh(out);
+      setGhCommand("");
+      setGhNotice(
+        out.connected
+          ? { tone: "success", text: `Saved. Connected as ${out.login || "your account"}.` }
+          : { tone: "danger", text: "Saved, but GitHub rejected the token. Check it and try again." },
+      );
+    } catch (e) {
+      ghActionError(e, "save", "save the token");
+    } finally {
+      setGhTask(null);
+    }
+  }
+
+  async function clearGhPat() {
+    setConfirmRemove(false);
+    setGhTask("remove");
+    setGhNotice(null);
+    setGhNeedsAdmin(false);
+    try {
+      const out = await apiFetch<GitHubStatus>("/api/ship/github/pat", { method: "DELETE" });
+      setGh(out);
+      setGhNotice({ tone: "success", text: "Token removed." });
+    } catch (e) {
+      ghActionError(e, "remove", "remove the token");
+    } finally {
+      setGhTask(null);
+    }
+  }
+
+  function afterGhSignIn() {
+    setGhNeedsAdmin(false);
+    const retry = ghRetryRef.current;
+    ghRetryRef.current = null;
+    if (retry === "save") void saveGhPat();
+    else if (retry === "remove") void clearGhPat();
+  }
+
+  const connected = !ghLoading && Boolean(gh?.connected);
+  const ghSealed = !gh?.connected && /sealed/i.test(gh?.detail || "");
+  const showForm = !ghLoading && !gh?.connected && formOpen;
+  const usesPat = connected && gh?.mode === "pat";
+
+  return (
+    <div className="mt-5 border-t border-border pt-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2" aria-live="polite">
+          <h3 className="shrink-0 text-sm font-medium text-foreground">GitHub account</h3>
+          {ghLoading ? (
+            <StatusBadge tone="muted">Checking...</StatusBadge>
+          ) : gh?.connected ? (
+            <StatusBadge tone="success" className="min-w-0 truncate">
+              Connected as {gh.login || "your account"}
+            </StatusBadge>
+          ) : ghSealed ? (
+            <StatusBadge tone="warning">Locked</StatusBadge>
+          ) : (
+            <StatusBadge tone="muted">Not connected</StatusBadge>
+          )}
+        </div>
+        <div className="flex shrink-0 flex-wrap gap-2">
+          {!ghLoading && !gh?.connected ? (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-expanded={formOpen}
+              aria-controls="gh-connect"
+              onClick={() => setFormOpen((o) => !o)}
+            >
+              {formOpen ? "Hide" : "Connect"}
+            </Button>
+          ) : null}
+          {usesPat && !confirmRemove ? (
+            <Button variant="outline" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(true)}>
+              {ghTask === "remove" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+              {ghTask === "remove" ? "Removing..." : "Remove token"}
+            </Button>
+          ) : null}
+          <Button variant="ghost" size="sm" disabled={ghBusy || ghLoading} onClick={() => void loadGitHub()}>
+            Check again
+          </Button>
+        </div>
+      </div>
+
+      {connected ? (
+        <p className="mt-1 text-xs text-muted-foreground">
+          {gh?.mode === "pat" ? (
+            "Uses a saved token."
+          ) : gh?.mode === "env" ? (
+            "Uses a token from this computer's settings. Remove it there and restart OpenVault to disconnect."
+          ) : gh?.mode === "gh_cli" ? (
+            <>
+              Signed in with the GitHub CLI. To sign out, run{" "}
+              <code className="rounded bg-muted px-1 text-foreground">gh auth logout</code>.
+            </>
+          ) : null}
+        </p>
+      ) : null}
+
+      {usesPat && confirmRemove ? (
+        <div role="group" aria-label="Confirm remove token" className="mt-3 flex flex-wrap items-center gap-2">
+          <span className="text-sm text-foreground">Remove the saved token?</span>
+          <Button variant="destructive" size="sm" disabled={ghBusy} onClick={() => void clearGhPat()}>
+            Remove
+          </Button>
+          <Button variant="ghost" size="sm" disabled={ghBusy} onClick={() => setConfirmRemove(false)}>
+            Cancel
+          </Button>
+        </div>
+      ) : null}
+
+      {!ghLoading && ghSealed ? (
+        <p className="mt-2 text-sm text-warning">
+          The vault is locked, so the saved token can&apos;t be used. GitHub CLI sign-in still works.{" "}
+          <Link href="/vault" className={linkClass}>
+            Unlock vault
+          </Link>
+        </p>
+      ) : null}
+
+      {showForm ? (
+        <div id="gh-connect" className="mt-4 space-y-4">
+          <div>
+            <Button variant="outline" disabled={ghBusy} onClick={() => void connectGhCli()}>
+              {ghTask === "connect" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+              {ghTask === "connect" ? "Starting..." : "Sign in with GitHub CLI"}
+            </Button>
+            {ghCommand ? (
+              <div className="mt-3 flex items-start gap-2 rounded-xl bg-muted/50 p-3">
+                <code className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{ghCommand}</code>
+                <Button variant="ghost" size="sm" onClick={() => void copyCommand()}>
+                  {copied ? <Check /> : <Copy />}
+                  {copied ? "Copied" : "Copy"}
+                </Button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="gh-pat">Or paste a GitHub token</Label>
+            <div className="flex flex-wrap gap-2 sm:flex-nowrap">
+              <Input
+                id="gh-pat"
+                type="password"
+                autoComplete="off"
+                value={pat}
+                onChange={(e) => setPat(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && pat.trim() && !ghBusy) void saveGhPat();
+                }}
+                placeholder="github_pat_..."
+                disabled={ghBusy}
+                aria-describedby="gh-pat-hint"
+                className="min-w-0"
+              />
+              <Button variant="outline" disabled={ghBusy || !pat.trim()} onClick={() => void saveGhPat()}>
+                {ghTask === "save" ? <Loader2 className="animate-spin" aria-hidden /> : null}
+                {ghTask === "save" ? "Saving..." : "Save token"}
+              </Button>
+            </div>
+            <p id="gh-pat-hint" className="text-xs text-muted-foreground">
+              Needs repo and workflow access.{" "}
+              <a
+                className={linkClass}
+                href="https://github.com/settings/tokens?type=beta"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Create a token
+              </a>
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {ghNeedsAdmin ? (
+        <AdminRequiredNotice
+          className="mt-4"
+          title="Sign in to change your GitHub token"
+          message="Saving or removing a token needs a signed-in browser. GitHub CLI sign-in does not."
+          onSignedIn={afterGhSignIn}
+        />
+      ) : null}
+      <NoticeLine notice={ghNotice} />
+
+      {gh ? (
+        <TechnicalDetails
+          className="mt-3"
+          value={{
+            mode: gh.mode,
+            login: gh.login,
+            scopes: gh.scopes,
+            detail: gh.detail,
+            token_from: gh.mode === "env" ? "GITHUB_TOKEN, GH_TOKEN or OPENVAULT_GITHUB_TOKEN" : undefined,
+          }}
+        />
+      ) : null}
+    </div>
   );
 }
 
@@ -413,13 +758,6 @@ export default function ShipCicdPage() {
 
   return (
     <PageContainer>
-      <Link
-        href="/ship"
-        className="mb-4 inline-flex items-center gap-1.5 rounded text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-      >
-        <ArrowLeft className="size-3.5" aria-hidden />
-        Ship
-      </Link>
       <PageHeader
         title="Deploy plans"
         description="Plan a deploy and try it without going online."
@@ -502,7 +840,7 @@ export default function ShipCicdPage() {
               Loading...
             </p>
           ) : plans.length === 0 && !plansErr ? (
-            <p className="text-sm text-muted-foreground">No plans yet. Make one above.</p>
+            <p className="text-sm text-muted-foreground">No plans yet.</p>
           ) : (
             <ul className="divide-y divide-border rounded-xl border border-border">
               {plans.map((p) => {
@@ -511,26 +849,24 @@ export default function ShipCicdPage() {
                 const running = busy === `run:${id}`;
                 const created = when(p.created_at);
                 const folder = folderName(p.project_path);
-                const sub = [folder, created].filter(Boolean).join(", ");
+                const sub = [folder, created, p.executed ? "Tried" : "Not tried"].filter(Boolean).join(" · ");
+                const badge = planBadge(p);
                 const stepsId = `plan-steps-${id}`;
                 return (
-                  <li key={id || JSON.stringify(p)} className="p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="break-all text-sm font-medium text-foreground">
+                  <li key={id || JSON.stringify(p)} className="p-3 sm:p-4">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <p className="min-w-0 truncate text-sm font-medium text-foreground">
                           {p.subdomain || folder || "Untitled plan"}
                         </p>
-                        {sub ? <p className="mt-0.5 break-all text-xs text-muted-foreground">{sub}</p> : null}
-                        <div className="mt-2 flex flex-wrap gap-1.5">
-                          {planBadges(p).map((b) => (
-                            <StatusBadge key={b.label} tone={b.tone}>
-                              {b.label}
-                            </StatusBadge>
-                          ))}
-                        </div>
+                        {badge ? (
+                          <StatusBadge tone={badge.tone} className="shrink-0">
+                            {badge.label}
+                          </StatusBadge>
+                        ) : null}
                       </div>
                       {id ? (
-                        <div className="flex flex-wrap gap-2">
+                        <div className="flex shrink-0 flex-wrap gap-2">
                           <Button
                             variant="ghost"
                             size="sm"
@@ -546,8 +882,9 @@ export default function ShipCicdPage() {
                         </div>
                       ) : null}
                     </div>
+                    <p className="mt-0.5 truncate text-xs text-muted-foreground">{sub}</p>
 
-                    <p aria-live="polite" className="text-sm text-foreground empty:hidden [&:not(:empty)]:mt-3">
+                    <p aria-live="polite" className="text-sm text-foreground empty:hidden [&:not(:empty)]:mt-2">
                       {rowNotice?.id === id ? rowNotice.text : ""}
                     </p>
 
@@ -590,8 +927,8 @@ export default function ShipCicdPage() {
           )}
         </Section>
 
-        <Section id="cicd-github" title="GitHub deploys" line="Preview a workflow file, then add it to your project.">
-          <Button disabled={anyBusy} onClick={() => void loadWorkflow(false)}>
+        <Section id="cicd-github" title="GitHub deploys" line="Get a workflow file that deploys on each push.">
+          <Button variant="outline" disabled={anyBusy} onClick={() => void loadWorkflow(false)}>
             <Busy on={busy === "workflow"} idle={cicd ? "Reload file" : "Get file"} busy="Loading..." />
           </Button>
           <NoticeLine notice={cicdNotice} />
@@ -651,11 +988,12 @@ export default function ShipCicdPage() {
               />
             </div>
           ) : null}
+          <GitHubAccount />
         </Section>
 
-        <Section id="cicd-aws" title="AWS hosting" line="A setup guide for your web address. Nothing is created.">
+        <Section id="cicd-aws" title="AWS hosting" line="A setup guide only. Nothing is created.">
           <Button
-            variant={aws ? "outline" : "default"}
+            variant="outline"
             disabled={anyBusy}
             onClick={() => (aws ? setAws(null) : void loadAws())}
             aria-expanded={aws !== null}
@@ -683,9 +1021,12 @@ export default function ShipCicdPage() {
                     <li key={`${r.service}-${i}`} className="flex flex-wrap items-start justify-between gap-2 px-4 py-3">
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-foreground">{r.service}</p>
-                        {r.role ? <p className="mt-0.5 text-xs text-muted-foreground">{r.role}</p> : null}
-                        {r.estimated_usd_hint ? (
-                          <p className="mt-0.5 text-xs text-muted-foreground">Cost: {r.estimated_usd_hint}</p>
+                        {r.role || r.estimated_usd_hint ? (
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {[r.role, r.estimated_usd_hint ? `Cost: ${r.estimated_usd_hint}` : ""]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </p>
                         ) : null}
                       </div>
                       {r.register_or_console ? (

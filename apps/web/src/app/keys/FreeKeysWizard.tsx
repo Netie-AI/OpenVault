@@ -1,11 +1,13 @@
 "use client";
 
 /**
- * Free keys tab: connect free AI providers one row at a time.
+ * Free keys: connect free AI providers one row at a time.
  *
- * One row per provider in the locked order: name and status first, the two
- * steps (Register, Install) only when the row is open, wire details folded
- * away. The first provider not yet connected opens by default.
+ * Rendered inside the Free keys row on /keys, which carries the title. One row
+ * per provider in the locked order: name and one status first, the two steps
+ * (Register, Install) only when the row is open, wire details folded away. The
+ * first provider not yet connected opens by default. The .env import, local
+ * models and notes are rarely needed, so they sit in one collapsed section.
  *
  * Reuses POST /api/keys, /api/keys/{id}/precheck, and seed-essentials. .env
  * import is parsed here. Site passwords are not this tab; they live on
@@ -41,10 +43,7 @@ import {
   type FreeKeyOnboardRow,
 } from "@/lib/vault/freeKeysOnboard";
 
-const CARD = "rounded-2xl border border-border bg-card p-5 sm:p-6";
-const H2 = "text-lg font-semibold tracking-tight text-foreground";
 const H3 = "text-sm font-medium text-foreground";
-const LEAD = "mt-1 text-sm text-muted-foreground";
 const STEP_N =
   "flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary";
 const LINK = "font-medium text-foreground underline underline-offset-2 hover:no-underline";
@@ -259,21 +258,15 @@ export function FreeKeysWizard({
   }
 
   return (
-    <section id="keypath-free" data-testid="free-screen" className="max-w-3xl space-y-4">
-      <div className="flex flex-wrap items-end justify-between gap-3 px-1">
-        <div className="min-w-0">
-          <h2 className={H2}>Free keys</h2>
-          <p className={LEAD}>Connect free AI providers. About a minute each.</p>
-        </div>
-        <p
-          className="text-sm tabular-nums text-muted-foreground"
-          data-testid="free-progress"
-          aria-live="polite"
-        >
-          <span className="font-semibold text-foreground">{connected}</span> of {rows.length}{" "}
-          connected
-        </p>
-      </div>
+    <section data-testid="free-screen" className="space-y-3">
+      <p
+        className="px-1 text-sm tabular-nums text-muted-foreground"
+        data-testid="free-progress"
+        aria-live="polite"
+      >
+        <span className="font-semibold text-foreground">{connected}</span> of {rows.length}{" "}
+        connected
+      </p>
       <ol className="space-y-2" data-testid="free-keys-checklist">
         {rows.map((row) => {
           const draft = drafts[row.id] ?? emptyDraft();
@@ -294,7 +287,7 @@ export function FreeKeysWizard({
             >
               <button
                 type="button"
-                className="flex w-full items-center gap-3 rounded-2xl px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                className="flex w-full items-center gap-3 rounded-2xl px-3 py-2.5 text-left sm:px-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                 aria-expanded={open}
                 aria-controls={panelId}
                 onClick={() => setOpenId(open ? null : row.id)}
@@ -308,15 +301,17 @@ export function FreeKeysWizard({
                 >
                   {done ? <Check className="size-4" /> : row.label.slice(0, 1)}
                 </span>
-                <span className="min-w-0 flex-1 font-medium text-foreground">{row.label}</span>
-                {row.required_first && !done ? (
+                <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+                  {row.label}
+                </span>
+                {done ? (
+                  <StatusBadge tone="success">Connected</StatusBadge>
+                ) : row.required_first ? (
                   <StatusBadge tone="info" dot={false}>
                     Start here
                   </StatusBadge>
                 ) : null}
-                <StatusBadge tone={done ? "success" : "neutral"}>
-                  {done ? "Connected" : "Not connected"}
-                </StatusBadge>
+                {done ? null : <span className="sr-only">Not connected</span>}
                 <ChevronDown
                   aria-hidden
                   className={cn(
@@ -327,7 +322,7 @@ export function FreeKeysWizard({
               </button>
 
               {open ? (
-                <div id={panelId} className="space-y-4 border-t border-border px-4 pb-4 pt-4">
+                <div id={panelId} className="space-y-4 border-t border-border px-3 pb-4 pt-4 sm:px-4">
                   {hint ? <p className="text-sm text-muted-foreground">{hint}</p> : null}
 
                   <div className="flex flex-wrap items-center gap-3">
@@ -472,73 +467,79 @@ export function FreeKeysWizard({
         })}
       </ol>
 
-      <div className={cn(CARD, "space-y-6")}>
-        <div>
-          <h3 className={H3}>Import a .env file</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            We save the AI keys we recognise. The file stays in this browser.
-          </p>
-          <div className="mt-3">
-            <EnvTextImport
-              disabled={writesOff}
-              disabledHint={lockedReason}
-              existingKeys={keys}
-              onImported={() => void refreshKeys()}
-            />
+      <details className="group rounded-2xl border border-border">
+        <summary className="flex cursor-pointer list-none items-center gap-2 rounded-2xl px-3 py-2.5 text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 sm:px-4 [&::-webkit-details-marker]:hidden">
+          <span className="min-w-0 flex-1">Import a .env file or add local models</span>
+          <ChevronDown
+            aria-hidden
+            className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180"
+          />
+        </summary>
+        <div className="space-y-5 border-t border-border px-3 pb-4 pt-4 sm:px-4">
+          <div>
+            <h3 className={H3}>Import a .env file</h3>
+            <p className="mt-1 text-sm text-muted-foreground">
+              We save the AI keys we recognise. The file stays in this browser.
+            </p>
+            <div className="mt-3">
+              <EnvTextImport
+                disabled={writesOff}
+                disabledHint={lockedReason}
+                existingKeys={keys}
+                onImported={() => void refreshKeys()}
+              />
+            </div>
           </div>
-        </div>
-        <div className="border-t border-border pt-5">
-          <h3 className={H3}>Local models</h3>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Use Ollama and Cortex on this computer. No key needed.
-          </p>
-          <div className="mt-3 flex flex-wrap items-center gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => void seedLocal()}
-              disabled={busy.has("seed") || writesOff}
+          <div className="border-t border-border pt-4">
+            <h3 className={H3}>Local models</h3>
+            <p className="mt-1 text-sm text-muted-foreground">
+              Use Ollama and Cortex on this computer. No key needed.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-3">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void seedLocal()}
+                disabled={busy.has("seed") || writesOff}
+              >
+                {busy.has("seed") ? "Adding…" : "Add local models"}
+              </Button>
+              {writesOff ? (
+                <p className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}>
+                  {lockedReason}
+                </p>
+              ) : null}
+            </div>
+            <p
+              role="status"
+              aria-live="polite"
+              className={cn(
+                "text-sm",
+                seedMsg ? ["mt-2", seedMsg.ok ? "text-success" : "text-destructive"] : "sr-only",
+              )}
             >
-              {busy.has("seed") ? "Adding…" : "Add local models"}
-            </Button>
-            {writesOff ? (
-              <p className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}>
-                {lockedReason}
-              </p>
-            ) : null}
+              {seedMsg?.text}
+            </p>
           </div>
-          <p
-            role="status"
-            aria-live="polite"
-            className={cn(
-              "text-sm",
-              seedMsg ? ["mt-2", seedMsg.ok ? "text-success" : "text-destructive"] : "sr-only",
-            )}
-          >
-            {seedMsg?.text}
-          </p>
+          <div className="space-y-2 border-t border-border pt-4 text-xs text-muted-foreground">
+            <p>
+              This page works best in the desktop app: run{" "}
+              <code className="text-foreground">openvault app</code>.
+            </p>
+            <p>
+              Website passwords are on the{" "}
+              <Link href="/vault" className={LINK}>
+                Vault page
+              </Link>
+              .
+            </p>
+            <p>
+              GitHub Models is retired, so it is not listed. Keyless providers (ones that need no
+              key) are paused, so they are not listed either.
+            </p>
+          </div>
         </div>
-      </div>
-
-      <TechnicalDetails className="px-1">
-        <div className="space-y-2 rounded-lg bg-muted/50 p-3">
-          <p>
-            This page works best in the desktop app: run{" "}
-            <code className="text-foreground">openvault app</code>.
-          </p>
-          <p>
-            Website passwords are on the{" "}
-            <Link href="/vault" className={LINK}>
-              Vault page
-            </Link>
-            .
-          </p>
-          <p>
-            GitHub Models is retired, so it is not listed. Keyless providers (ones that need no
-            key) are paused, so they are not listed either.
-          </p>
-        </div>
-      </TechnicalDetails>
+      </details>
     </section>
   );
 }

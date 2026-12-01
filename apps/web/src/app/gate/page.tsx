@@ -191,7 +191,7 @@ export default function GatePage() {
 
   return (
     <PageContainer>
-      <PageHeader title="Gate" description="Check what an app is allowed to do." />
+      <PageHeader title="Permissions" description="Check what an app may do. Nothing runs." />
 
       <div className="max-w-3xl space-y-6">
         {signIn ? (
@@ -208,7 +208,7 @@ export default function GatePage() {
         <section
           data-glass
           aria-labelledby="gate-check-title"
-          className="rounded-2xl border border-border bg-card p-5"
+          className="rounded-2xl border border-border bg-card p-4 sm:p-5"
         >
           <h2 id="gate-check-title" className="sr-only">
             Check access
@@ -233,7 +233,6 @@ export default function GatePage() {
               {busy ? "Checking..." : "Check"}
             </Button>
           </div>
-          <p className="mt-3 text-xs text-muted-foreground">Only a check. Nothing runs and no key is used.</p>
         </section>
 
         <div aria-live="polite" className="space-y-6">
@@ -244,9 +243,9 @@ export default function GatePage() {
             <section
               data-glass
               aria-labelledby="gate-result-title"
-              className="space-y-5 rounded-2xl border border-border bg-card p-5"
+              className="space-y-4 rounded-2xl border border-border bg-card p-4 sm:p-5"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start justify-between gap-3">
                 <h2 id="gate-result-title" className="text-base font-semibold text-foreground">
                   {ACTION_LABEL[checked.action]}
                 </h2>
@@ -259,7 +258,7 @@ export default function GatePage() {
                 )}
               </div>
 
-              <dl className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+              <dl className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
                 <div className="flex items-center gap-2">
                   <dt className="text-muted-foreground">Keys</dt>
                   <dd>
@@ -284,16 +283,10 @@ export default function GatePage() {
                     )}
                   </dd>
                 </div>
-                {typeof keyCount === "number" ? (
-                  <div className="flex items-center gap-2">
-                    <dt className="text-muted-foreground">Keys turned on</dt>
-                    <dd className="text-foreground">{keyCount}</dd>
-                  </div>
-                ) : null}
               </dl>
 
               <div>
-                <h3 className="mb-2 text-sm font-semibold text-foreground">Why</h3>
+                <h3 className="sr-only">Why</h3>
                 {reasons.length === 0 ? (
                   <p className="text-sm text-muted-foreground">No reason given.</p>
                 ) : (
@@ -309,31 +302,24 @@ export default function GatePage() {
                     ))}
                   </ul>
                 )}
-                {providers.length > 0 || showRequired ? (
-                  <dl className="mt-3 grid gap-x-6 gap-y-1.5 text-sm sm:grid-cols-[max-content_1fr]">
-                    {providers.length > 0 ? (
-                      <>
-                        <dt className="text-muted-foreground">Your providers</dt>
-                        <dd className="text-foreground">{providers.join(", ")}</dd>
-                      </>
-                    ) : null}
-                    {showRequired ? (
-                      <>
-                        <dt className="text-muted-foreground">Needs one of</dt>
-                        <dd className="text-foreground">{required.join(", ")}</dd>
-                      </>
-                    ) : null}
-                  </dl>
+                {showRequired && blocked ? (
+                  <p className="mt-2 text-sm text-foreground">
+                    <span className="text-muted-foreground">Needs one of: </span>
+                    {required.join(", ")}
+                  </p>
                 ) : null}
+                {/* The page's filled button is Check; this next step stays outline. */}
                 {blocked ? (
-                  <Button asChild size="sm" className="mt-4">
-                    <Link href="/keys">{checked.sealed ? "Unlock vault" : "Open Keys"}</Link>
+                  <Button asChild size="sm" variant="outline" className="mt-3">
+                    <Link href={checked.sealed ? "/vault" : "/keys"}>{checked.sealed ? "Unlock vault" : "Add keys"}</Link>
                   </Button>
                 ) : null}
               </div>
 
               <TechnicalDetails
                 rows={[
+                  ["Your providers", providers.join(", ")],
+                  ["Keys turned on", typeof keyCount === "number" ? keyCount : null],
                   ["Action sent", result.action ?? checked.action],
                   [
                     "Backup routes",

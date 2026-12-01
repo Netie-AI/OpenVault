@@ -66,7 +66,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           they're never hidden behind a modal. */}
       {toasts.length > 0 && (
         // Phones: full width inside the 16px gutters. From sm up: bottom-right.
-        <div className="fixed inset-x-4 bottom-4 z-[2147483647] flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:end-5">
+        <div className="fixed inset-x-4 bottom-[calc(1rem+var(--ov-bottombar-h))] z-[2147483647] flex flex-col gap-2 sm:inset-x-auto sm:end-5 lg:bottom-5">
           {toasts.map((t) => (
             <div
               key={t.id}

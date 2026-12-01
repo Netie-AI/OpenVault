@@ -1,7 +1,10 @@
 "use client";
 
 /**
- * Keys: get, save, or connect the AI keys OpenVault uses.
+ * Add keys: get, save, or connect the AI keys OpenVault uses.
+ *
+ * Three short choices, one row each. A row opens in place (one at a time) and
+ * the URL hash follows it, so #subscribe, #byok and #free deep links still work.
  *
  * Product lock:
  *  1. Subscribe shows a Cortex API key only. The issued `ov_` token is framed
@@ -10,8 +13,8 @@
  *  3. Free keys are two short steps: Register, then Install.
  *  4. Per-provider status stays on /vault, not here.
  *
- * The subscribe section is literal copy on purpose: OpenMW/tests/test_key_ui.py
- * reads this file's source between the subscribe and byok section ids and
+ * The subscribe row is literal copy on purpose: OpenMW/tests/test_key_ui.py
+ * reads this file's source between the subscribe and byok row ids and
  * requires "Cortex API key", "Safety:", "Powered by top-tier AI", "$10" and
  * "$8" there, with no hop vendor name.
  */
@@ -32,7 +35,6 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { StatusBadge } from "@/components/ui/StatusBadge";
-import { Tabs, type TabDef } from "@/components/ui/Tabs";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { cn } from "@/lib/utils";
 import { apiPost } from "@/lib/api/client";
@@ -54,21 +56,23 @@ import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { looksLikeSitePasswordKey } from "@/lib/vault/inferProvider";
 import { FreeKeysWizard } from "./FreeKeysWizard";
 
-type KeyPath = "subscribe" | "byok" | "free" | "operator";
+type KeyPath = "subscribe" | "byok" | "free";
 
-const PATHS: readonly KeyPath[] = ["subscribe", "byok", "free", "operator"];
+type HashView = { open: KeyPath | null; advanced: boolean };
 
-const TABS: TabDef<KeyPath>[] = [
-  { key: "subscribe", label: "Subscribe" },
-  { key: "byok", label: "Your own key" },
-  { key: "free", label: "Free keys" },
-  { key: "operator", label: "Advanced" },
-];
-
-/** `#keys` and `#vault` are the old webui deep links; both land on Subscribe. */
-function pathFromHash(hash: string): KeyPath {
+/**
+ * Which row the URL opens. `#keys` and `#vault` are the old webui deep links;
+ * both land on Subscribe. `#operator` (the old Advanced tab) opens Advanced.
+ * No hash opens nothing, unless `?provider=` asks for a free provider.
+ */
+function viewFromUrl(hash: string, hasProvider: boolean): HashView {
   const name = hash.replace(/^#/, "");
-  return (PATHS as readonly string[]).includes(name) ? (name as KeyPath) : "subscribe";
+  if (name === "subscribe" || name === "keys" || name === "vault") {
+    return { open: "subscribe", advanced: false };
+  }
+  if (name === "byok" || name === "free") return { open: name, advanced: false };
+  if (name === "operator") return { open: null, advanced: true };
+  return { open: hasProvider ? "free" : null, advanced: false };
 }
 
 /** Catalog id for a provider name the user typed. Unknown names stay "custom". */
@@ -132,9 +136,6 @@ const MSG_TONE = {
   info: "text-muted-foreground",
 } as const;
 
-const CARD = "rounded-2xl border border-border bg-card p-5 sm:p-6";
-const H2 = "text-lg font-semibold tracking-tight text-foreground";
-const LEAD = "mt-1 text-sm text-muted-foreground";
 const LINK = "font-medium text-foreground underline underline-offset-2 hover:no-underline";
 
 /**
@@ -162,9 +163,76 @@ function StatusLine({
   );
 }
 
+/** Why a write button is off: the vault is locked, or its state is still loading. */
+function LockedNote({ id, sealed, text }: { id: string; sealed: boolean; text: string }) {
+  return (
+    <p id={id} className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}>
+      {sealed ? text : "Checking the vault…"}
+    </p>
+  );
+}
+
+/**
+ * One way to add a key: name, one short line, one button. The button opens the
+ * row in place; the open row holds the form and its one main action.
+ */
+function ChoiceRow({
+  id,
+  testId,
+  title,
+  detail,
+  badge,
+  action,
+  open,
+  onToggle,
+  children,
+}: {
+  id: string;
+  testId: string;
+  title: string;
+  detail: string;
+  badge?: ReactNode;
+  action: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const panelId = `${id}-panel`;
+  return (
+    <li id={id} data-testid={testId} className="scroll-mt-24">
+      <div className="flex items-center gap-3 px-4 py-3 sm:px-5">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h2 className="text-sm font-semibold text-foreground sm:text-base">{title}</h2>
+            {badge}
+          </div>
+          <p className="mt-0.5 text-sm text-muted-foreground">{detail}</p>
+        </div>
+        <Button
+          size="sm"
+          variant={open ? "ghost" : "outline"}
+          className="shrink-0"
+          aria-expanded={open}
+          aria-controls={open ? panelId : undefined}
+          aria-label={open ? `Close ${title}` : undefined}
+          onClick={onToggle}
+        >
+          {open ? "Close" : action}
+        </Button>
+      </div>
+      {open ? (
+        <div id={panelId} className="space-y-4 border-t border-border px-3 py-4 sm:px-5">
+          {children}
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 export default function KeysPage() {
-  // null until the URL hash is read, so a #free link never flashes Subscribe first.
-  const [path, setPath] = useState<KeyPath | null>(null);
+  // Nothing opens until the URL is read, so a #free link never flashes another row first.
+  const [open, setOpen] = useState<KeyPath | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   // Separate flags: finishing one action must not re-enable the other mid-flight.
   const [issuing, setIssuing] = useState(false);
   const [savingByok, setSavingByok] = useState(false);
@@ -197,12 +265,21 @@ export default function KeysPage() {
   const sealed = vault === "sealed";
   const writesOff = vaultBlocksWrites(vault);
 
-  // Layout effect: pick the tab from the hash before paint, so the wrong tab never flashes.
+  // Layout effect: pick the view from the hash before paint, so the wrong one never flashes.
   useLayoutEffect(() => {
-    const sync = () => setPath(pathFromHash(window.location.hash));
-    sync();
     const q = new URLSearchParams(window.location.search).get("provider");
     if (q) setFocusProvider(q);
+    const sync = () => {
+      const view = viewFromUrl(window.location.hash, Boolean(q));
+      setOpen(view.open);
+      if (!view.advanced) return;
+      setAdvancedOpen(true);
+      // A second #operator visit after the user closed it: reopen and show it.
+      const box = document.getElementById("keypath-operator");
+      box?.querySelector("details")?.setAttribute("open", "");
+      box?.scrollIntoView({ block: "start" });
+    };
+    sync();
     window.addEventListener("hashchange", sync);
     window.addEventListener("popstate", sync);
     return () => {
@@ -213,7 +290,7 @@ export default function KeysPage() {
 
   useEffect(() => {
     const ac = new AbortController();
-    // Pack chips are extra; the price line stands on its own if this fails.
+    // Pack names are extra; the price line stands on its own if this fails.
     listRoutePacks(ac.signal)
       .then(setPacks)
       .catch(() => undefined);
@@ -225,7 +302,7 @@ export default function KeysPage() {
       const keys = await listKeys(signal);
       setCortexKeys(keys.filter(isIssuedCortexKey));
     } catch {
-      /* locked or unreachable: the tab shows "No key yet" */
+      /* locked or unreachable: the row shows no badge */
     }
   }, []);
 
@@ -237,13 +314,14 @@ export default function KeysPage() {
     return () => ac.abort();
   }, [vault, refreshCortexKeys]);
 
-  const activate = useCallback(
-    (next: KeyPath | "") => {
-      if (!next || next === path) return;
-      setPath(next);
-      window.history.pushState(null, "", `#${next}`);
+  const toggle = useCallback(
+    (next: KeyPath) => {
+      const target = open === next ? null : next;
+      setOpen(target);
+      const base = window.location.pathname + window.location.search;
+      window.history.pushState(null, "", target ? `${base}#${target}` : base);
     },
-    [path],
+    [open],
   );
 
   async function issueCortex() {
@@ -362,7 +440,6 @@ export default function KeysPage() {
 
   const hasCortex = cortexKeys.length > 0;
   const haveKey = hasCortex || issued !== "";
-  const checking = vault === "checking";
 
   // One line under the provider field: the saved name once a key is pasted, else the hint.
   const nameHint = !byokSecret.trim() ? (
@@ -375,11 +452,22 @@ export default function KeysPage() {
     <span className="text-warning">{BYOK.unknownProvider}</span>
   );
 
+  // Saved key endings and credit packs: useful, but not what most visits need.
+  const subscribeDetails: [string, string][] = [
+    ...cortexKeys
+      .slice(0, 3)
+      .map((key, i): [string, string] => [`Saved key ${i + 1}`, key.masked_secret || "saved"]),
+    ...packs.map((pack): [string, string] => [
+      `$${pack.price_usd} ${pack.title}`,
+      `about $${pack.api_credit_usd} of use`,
+    ]),
+  ];
+
   return (
     <PageContainer>
-      <PageHeader title="Keys" description="Add the AI keys OpenVault uses." />
+      <PageHeader title="Add keys" />
 
-      <VaultSealBar onState={setVault} pageShowsSignIn={showSignIn} />
+      <VaultSealBar onState={setVault} pageShowsSignIn={showSignIn} onlyWhenLocked />
 
       {showSignIn ? (
         <AdminRequiredNotice
@@ -396,124 +484,71 @@ export default function KeysPage() {
         />
       ) : null}
 
-      <Tabs<KeyPath | "">
-        tabs={TABS}
-        value={path ?? ""}
-        onChange={activate}
-        ariaLabel="Ways to add a key"
-        className="mb-6"
-      />
-
-      {path === null ? (
-        <div className="max-w-2xl" aria-hidden>
-          <div className={`${CARD} h-56 animate-pulse`} />
-        </div>
-      ) : null}
-
-      {path === "subscribe" && (
-        <section id="keypath-subscribe" data-testid="subscribe-screen" className="max-w-2xl">
-          <div className={CARD}>
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className={H2}>Cortex API key</h2>
-                <p className={LEAD}>Get a key for Cortex. OpenVault keeps it safe.</p>
-              </div>
-              {haveKey ? (
-                <StatusBadge tone="success">
-                  {cortexKeys.length > 1 ? `${cortexKeys.length} saved` : "Saved"}
-                </StatusBadge>
-              ) : sealed ? (
-                <StatusBadge tone="warning">Locked</StatusBadge>
-              ) : checking ? null : (
-                <StatusBadge tone="neutral">No key yet</StatusBadge>
-              )}
+      <ul
+        aria-label="Ways to add a key"
+        className="max-w-2xl divide-y divide-border rounded-2xl border border-border bg-card"
+      >
+        <ChoiceRow
+          id="keypath-subscribe"
+          testId="subscribe-screen"
+          title="Cortex API key"
+          detail="Get a key for Cortex. OpenVault keeps it safe."
+          badge={haveKey ? <StatusBadge tone="success">Saved</StatusBadge> : null}
+          action="Subscribe"
+          open={open === "subscribe"}
+          onToggle={() => toggle("subscribe")}
+        >
+          {issued ? (
+            <div className="rounded-xl border border-dashed border-border p-3">
+              <code className="block break-all text-xs text-foreground">{issued}</code>
+              <p className="mt-1.5 text-xs text-muted-foreground">
+                Copy it now. It will not be shown again.
+              </p>
             </div>
+          ) : hasCortex ? (
+            <p className="text-sm text-muted-foreground">
+              You have one. Get a new one only if you lost it.{" "}
+              <Link href="/vault" className={LINK}>
+                See all keys
+              </Link>
+            </p>
+          ) : null}
 
-            {issued ? (
-              <div className="mt-4 rounded-xl border border-dashed border-border p-4">
-                <p className="text-sm font-medium text-foreground">Your new Cortex API key</p>
-                <code className="mt-1.5 block break-all text-xs text-foreground">{issued}</code>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Copy it now. It will not be shown again.
-                </p>
-              </div>
-            ) : hasCortex ? (
-              <div className="mt-4">
-                <ul className="flex flex-wrap gap-2" aria-label="Saved Cortex API keys">
-                  {cortexKeys.slice(0, 3).map((key) => (
-                    <li key={key.id}>
-                      <code className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                        {key.masked_secret || "saved"}
-                      </code>
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-2 text-xs text-muted-foreground">
-                  Get a new one only if you lost yours.{" "}
-                  <Link href="/vault" className={LINK}>
-                    See all keys
-                  </Link>
-                </p>
-              </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {issued ? <Button onClick={() => void copyCortex()}>Copy key</Button> : null}
+            <Button
+              variant={haveKey ? "outline" : "default"}
+              onClick={() => void issueCortex()}
+              disabled={issuing || writesOff}
+              aria-describedby={writesOff ? "subscribe-locked" : undefined}
+            >
+              {issuing ? "Getting key…" : haveKey ? "Get new key" : "Get key"}
+            </Button>
+            {writesOff ? (
+              <LockedNote id="subscribe-locked" sealed={sealed} text="Unlock the vault to get a key." />
             ) : null}
+          </div>
+          <StatusLine msg={subscribeMsg} />
 
-            <div className="mt-4 flex flex-wrap items-center gap-2">
-              {issued ? <Button onClick={() => void copyCortex()}>Copy key</Button> : null}
-              <Button
-                variant={haveKey ? "outline" : "default"}
-                onClick={() => void issueCortex()}
-                disabled={issuing || writesOff}
-                aria-describedby={writesOff ? "subscribe-locked" : undefined}
-              >
-                {issuing ? "Getting key…" : haveKey ? "Get new key" : "Get key"}
-              </Button>
-              {writesOff ? (
-                <p
-                  id="subscribe-locked"
-                  className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}
-                >
-                  {sealed ? "Unlock the vault to get a key." : "Checking the vault…"}
-                </p>
-              ) : null}
-            </div>
-            <StatusLine msg={subscribeMsg} className="mt-3" />
-
-            <p className="mt-4 text-xs text-muted-foreground" data-testid="subscribe-disclosure">
+          <div className="space-y-1 text-xs text-muted-foreground">
+            <p data-testid="subscribe-disclosure">
               Safety: do not share this key. Powered by top-tier AI.
             </p>
-
-            <div className="mt-5 border-t border-border pt-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <h3 className="text-sm font-medium text-foreground">Prepaid credit</h3>
-                <StatusBadge tone="neutral">Coming soon</StatusBadge>
-              </div>
-              <p className="mt-1 text-sm text-muted-foreground">
-                $10 gets about $8 of AI use. Packs up to $500.
-              </p>
-              {packs.length > 0 && (
-                <ul className="mt-3 flex flex-wrap gap-2">
-                  {packs.map((pack) => (
-                    <li
-                      key={pack.id}
-                      className="rounded-full border border-border px-3 py-1 text-xs text-muted-foreground"
-                    >
-                      ${pack.price_usd} {pack.title}: about ${pack.api_credit_usd} of use
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            <p>Prepaid credit is coming soon: $10 gets about $8 of AI use. Packs up to $500.</p>
           </div>
-        </section>
-      )}
+          <TechnicalDetails rows={subscribeDetails} />
+        </ChoiceRow>
 
-      {path === "byok" && (
-        <section id="keypath-byok" data-testid="byok-screen" className="max-w-2xl">
-          <form className={`${CARD} space-y-4`} onSubmit={(e) => void storeByok(e)} noValidate>
-            <div>
-              <h2 className={H2}>{BYOK.title}</h2>
-              <p className={LEAD}>{BYOK.lead}</p>
-            </div>
+        <ChoiceRow
+          id="keypath-byok"
+          testId="byok-screen"
+          title={BYOK.title}
+          detail="Paste a key you already have."
+          action="Paste key"
+          open={open === "byok"}
+          onToggle={() => toggle("byok")}
+        >
+          <form className="space-y-4" onSubmit={(e) => void storeByok(e)} noValidate>
             <div className="space-y-1.5">
               <Label htmlFor="byokSecret">{BYOK.pasteLabel}</Label>
               <Input
@@ -575,14 +610,7 @@ export default function KeysPage() {
               >
                 {savingByok ? BYOK.busyButton : BYOK.storeButton}
               </Button>
-              {writesOff ? (
-                <p
-                  id="byok-locked"
-                  className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}
-                >
-                  {sealed ? BYOK.sealed : "Checking the vault…"}
-                </p>
-              ) : null}
+              {writesOff ? <LockedNote id="byok-locked" sealed={sealed} text={BYOK.sealed} /> : null}
             </div>
             <StatusLine
               msg={byokMsg}
@@ -593,62 +621,57 @@ export default function KeysPage() {
               }
             />
           </form>
-        </section>
-      )}
+        </ChoiceRow>
 
-      {path === "free" && (
-        <FreeKeysWizard
-          focusProvider={focusProvider}
-          sealed={sealed}
-          checking={vault === "checking"}
-          onAdminNeeded={() => setSignInFor("other")}
-        />
-      )}
+        <ChoiceRow
+          id="keypath-free"
+          testId="free-row"
+          title="Free keys"
+          detail="Connect free AI providers. About a minute each."
+          action="Connect"
+          open={open === "free"}
+          onToggle={() => toggle("free")}
+        >
+          <FreeKeysWizard
+            focusProvider={focusProvider}
+            sealed={sealed}
+            checking={vault === "checking"}
+            onAdminNeeded={() => setSignInFor("other")}
+          />
+        </ChoiceRow>
+      </ul>
 
-      {path === "operator" && (
-        <section id="keypath-operator" data-testid="operator-screen" className="max-w-2xl">
-          <div className={CARD}>
-            <h2 className={H2}>Advanced</h2>
-            <p className={LEAD}>Manage saved keys and the apps that use them.</p>
-            <ul className="mt-4 divide-y divide-border">
-              <li className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-foreground">Saved keys</p>
-                  <p className="text-xs text-muted-foreground">Test, show and reorder them.</p>
-                </div>
-                <Button asChild size="sm">
-                  <Link href="/vault">Open Vault</Link>
-                </Button>
-              </li>
-              <li className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-foreground">App requests</p>
-                  <p className="text-xs text-muted-foreground">
-                    Approve or deny apps that ask for a key.
-                  </p>
-                </div>
-                <Button asChild size="sm" variant="outline">
-                  <Link href="/grant">Review requests</Link>
-                </Button>
-              </li>
-            </ul>
-            <TechnicalDetails className="mt-4">
-              <div className="space-y-2 rounded-lg bg-muted/50 p-3">
-                <p>
-                  An app asks for its own key with{" "}
-                  <code className="text-foreground">openvault grant request --client Name</code>.
-                </p>
-                <p>
-                  Agents read keys and website passwords with{" "}
-                  <code className="text-foreground">openvault secret get</code>. Payment cards are
-                  never handed out this way.
-                </p>
-                <p>The Vault page shows which provider answers each request.</p>
-              </div>
-            </TechnicalDetails>
+      <div
+        id="keypath-operator"
+        data-testid="operator-screen"
+        className="mt-6 max-w-2xl scroll-mt-24 px-1"
+      >
+        <TechnicalDetails summary="Advanced" defaultOpen={advancedOpen}>
+          <div className="space-y-2 rounded-lg bg-muted/50 p-3">
+            <p>
+              Test, show and reorder saved keys on the{" "}
+              <Link href="/vault" className={LINK}>
+                Vault
+              </Link>{" "}
+              page. Approve apps that ask for a key in{" "}
+              <Link href="/grant" className={LINK}>
+                App requests
+              </Link>
+              .
+            </p>
+            <p>
+              An app asks for its own key with{" "}
+              <code className="text-foreground">openvault grant request --client Name</code>.
+            </p>
+            <p>
+              Agents read keys and website passwords with{" "}
+              <code className="text-foreground">openvault secret get</code>. Payment cards are
+              never handed out this way.
+            </p>
+            <p>The Vault page shows which provider answers each request.</p>
           </div>
-        </section>
-      )}
+        </TechnicalDetails>
+      </div>
     </PageContainer>
   );
 }

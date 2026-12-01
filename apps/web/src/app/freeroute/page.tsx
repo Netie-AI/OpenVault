@@ -8,9 +8,12 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { ChevronRight } from "lucide-react";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
+import DropdownMenu from "@/components/ui/DropdownMenu";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
@@ -19,6 +22,7 @@ import { WarningCallout } from "@/components/ui/WarningCallout";
 import { LONG_TIMEOUT_MS, apiGet, apiPost, isApiError } from "@/lib/api/client";
 import { adminRequiredMessage, isSignInRefusal } from "@/keys/errors";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
+import { cn } from "@/lib/utils";
 
 type Hop = {
   key_id?: string;
@@ -168,6 +172,7 @@ function describeChatError(e: unknown): ChatFailure {
 }
 
 export default function FreeRoutePage() {
+  const router = useRouter();
   const promptId = useId();
   const [status, setStatus] = useState<Status | null>(null);
   const [loading, setLoading] = useState(true);
@@ -293,17 +298,22 @@ export default function FreeRoutePage() {
         description="Sends AI requests through your keys, trying each in turn."
         actions={
           <>
-            <Button asChild size="sm" variant="ghost">
-              <Link href="/system">Open settings</Link>
-            </Button>
             <Button variant="outline" size="sm" disabled={loading} onClick={() => void load()}>
               {loading ? "Refreshing..." : "Refresh"}
             </Button>
+            <DropdownMenu
+              triggerAriaLabel="More FreeRoute actions"
+              triggerClassName={cn(buttonVariants({ variant: "outline", size: "sm" }), "w-8 px-0")}
+              actions={[
+                { id: "add-key", label: "Add key", onClick: () => router.push("/keys#free") },
+                { id: "settings", label: "Open settings", onClick: () => router.push("/system") },
+              ]}
+            />
           </>
         }
       />
 
-      <VaultSealBar onStatus={onVaultStatus} />
+      <VaultSealBar onStatus={onVaultStatus} onlyWhenLocked />
 
       <div aria-live="polite">
         {status === null && loading ? (
@@ -330,30 +340,32 @@ export default function FreeRoutePage() {
       </div>
 
       {status !== null ? (
-        <div className="mt-8 space-y-10">
+        <div className="mt-8 space-y-8">
           <section aria-labelledby="fr-keys">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 id="fr-keys" className="text-base font-semibold text-foreground">
-                  Your keys
-                </h2>
-                {hops.length ? (
-                  <StatusBadge tone={readyCount ? "success" : "warning"}>
-                    {readyCount} of {hops.length} ready
-                  </StatusBadge>
-                ) : null}
-              </div>
-              <Button asChild size="sm">
-                <Link href="/keys#free">Add key</Link>
-              </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="fr-keys" className="text-base font-semibold text-foreground">
+                Your keys
+              </h2>
+              {hops.length ? (
+                <StatusBadge tone={readyCount ? "success" : "warning"}>
+                  {readyCount} of {hops.length} ready
+                </StatusBadge>
+              ) : null}
             </div>
 
             {hops.length === 0 ? (
-              <p className="mt-4 text-sm text-muted-foreground">
-                {sealed ? "Unlock the vault to see your keys." : "No keys yet."}
-              </p>
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <p className="text-sm text-muted-foreground">
+                  {sealed ? "Unlock the vault to see your keys." : "No keys yet."}
+                </p>
+                {sealed ? null : (
+                  <Button asChild size="sm" variant="outline">
+                    <Link href="/keys#free">Add key</Link>
+                  </Button>
+                )}
+              </div>
             ) : (
-              <ul className="mt-4 divide-y divide-border rounded-xl border border-border">
+              <ul className="mt-3 divide-y divide-border rounded-xl border border-border">
                 {hops.map((h, i) => {
                   const view = views[i];
                   const label = h.label || h.provider || "Key";
@@ -367,48 +379,48 @@ export default function FreeRoutePage() {
                     : [role ? `${role} key` : "", showEnding ? `ending ${keyId.slice(-4)}` : ""]
                         .filter(Boolean)
                         .join(", ");
+                  const detail = [sub, view.hint].filter(Boolean).join(". ");
                   return (
-                    <li
-                      key={keyId || `${name}-${i}`}
-                      className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2 px-4 py-3"
-                    >
-                      <div className="min-w-0 flex-1 basis-48">
-                        <p className="text-sm font-medium text-foreground">{name}</p>
-                        {sub || view.hint ? (
-                          <p className="mt-0.5 text-xs text-muted-foreground">
-                            {[sub, view.hint].filter(Boolean).join(". ")}
-                          </p>
-                        ) : null}
+                    <li key={keyId || `${name}-${i}`} className="px-3 py-2.5 sm:px-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="min-w-0 break-words text-sm font-medium text-foreground">{name}</p>
+                        <StatusBadge tone={view.tone} className="shrink-0">
+                          {view.word}
+                        </StatusBadge>
                       </div>
-                      <StatusBadge tone={view.tone}>{view.word}</StatusBadge>
+                      {detail ? <p className="mt-0.5 text-xs text-muted-foreground">{detail}</p> : null}
                     </li>
                   );
                 })}
               </ul>
             )}
 
-            <details className="mt-4">
+            <details className="mt-3">
               <summary className="w-fit cursor-pointer select-none rounded text-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
-                Get more keys ({moreProviders.length})
+                Get more keys
               </summary>
-              <ul className="mt-2 divide-y divide-border">
+              <ul className="mt-2 divide-y divide-border rounded-xl border border-border">
                 {moreProviders.map((p) => {
                   const tier = TIER_WORDS[p.tier] ?? "";
                   const name = p.name.replace(LOCAL_SUFFIX, "");
                   return (
-                    <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="text-sm text-foreground">{name}</span>
-                        {tier ? <StatusBadge tone="neutral" dot={false}>{tier}</StatusBadge> : null}
-                      </div>
-                      <Button asChild size="sm" variant="outline">
-                        <Link
-                          href={`/tool/register?provider=${encodeURIComponent(p.id)}`}
-                          aria-label={`${p.tier === "local" ? "Set up" : "Get key for"} ${name}`}
-                        >
+                    <li key={p.id}>
+                      <Link
+                        href={`/tool/register?provider=${encodeURIComponent(p.id)}`}
+                        aria-label={`${p.tier === "local" ? "Set up" : "Get key for"} ${name}`}
+                        className="flex min-h-11 items-center gap-2 px-3 py-2 hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 sm:px-4"
+                      >
+                        <span className="min-w-0 flex-1 break-words text-sm text-foreground">{name}</span>
+                        {tier ? (
+                          <StatusBadge tone="neutral" dot={false}>
+                            {tier}
+                          </StatusBadge>
+                        ) : null}
+                        <span className="flex shrink-0 items-center text-xs font-medium text-muted-foreground">
                           {p.tier === "local" ? "Set up" : "Get key"}
-                        </Link>
-                      </Button>
+                          <ChevronRight aria-hidden className="size-4" />
+                        </span>
+                      </Link>
                     </li>
                   );
                 })}
@@ -420,7 +432,6 @@ export default function FreeRoutePage() {
             <h2 id="fr-test" className="text-base font-semibold text-foreground">
               Test
             </h2>
-            <p className="mt-1 text-sm text-muted-foreground">Send a short question through your keys.</p>
             <form onSubmit={onSubmit} className="mt-3 max-w-2xl">
               <label htmlFor={promptId} className="sr-only">
                 Question
@@ -431,19 +442,24 @@ export default function FreeRoutePage() {
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 onKeyDown={onPromptKey}
-                placeholder="Say hello"
+                placeholder="Send a short question through your keys"
                 disabled={chatBusy}
               />
-              <Button type="submit" size="sm" className="mt-3" disabled={chatBusy || !prompt.trim()}>
+              <Button
+                type="submit"
+                size="sm"
+                variant={sealed || loadErr?.signIn || chatErr?.signIn ? "outline" : "default"}
+                className="mt-2 max-sm:w-full"
+                disabled={chatBusy || !prompt.trim()}
+              >
                 {chatBusy ? "Sending..." : "Send"}
               </Button>
             </form>
             <div aria-live="polite" className="max-w-2xl">
               {reply ? (
                 <div className="mt-4">
-                  <StatusBadge tone="success">Answer received</StatusBadge>
                   {asked ? (
-                    <p className="mt-2 text-xs text-muted-foreground">You asked: {asked}</p>
+                    <p className="break-words text-xs text-muted-foreground">You asked: {asked}</p>
                   ) : null}
                   <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-background p-3 font-sans text-sm text-foreground">
                     {reply}
@@ -474,26 +490,25 @@ export default function FreeRoutePage() {
             </div>
           </section>
 
-          <section aria-labelledby="fr-signing">
+          <section aria-labelledby="fr-signing" className="border-t border-border pt-4">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 id="fr-signing" className="text-base font-semibold text-foreground">
+              <h2 id="fr-signing" className="text-sm font-semibold text-foreground">
                 Cortex signing keys
               </h2>
               <StatusBadge tone={kidCount ? "success" : "warning"}>
                 {kidCount ? `${kidCount} ready` : "None yet"}
               </StatusBadge>
             </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              {kidCount
-                ? "Public keys Cortex uses to trust this vault."
-                : sealed
-                  ? "Unlock the vault to create one."
-                  : "Press Refresh to create one."}
-            </p>
+            {kidCount ? null : (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {sealed ? "Unlock the vault to create one." : "Press Refresh to create one."}
+              </p>
+            )}
             <TechnicalDetails
-              className="mt-3"
+              className="mt-2"
               rows={[["Public address", status.jwks_uri || "/.well-known/jwks.json"]]}
             >
+              <p>Public keys Cortex uses to trust this vault.</p>
               {kids.length ? (
                 <ul className="space-y-1 break-all font-mono text-foreground">
                   {kids.map((kid) => (

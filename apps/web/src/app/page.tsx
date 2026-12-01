@@ -1,26 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
-import {
-  HardDrive,
-  UserCheck,
-  Boxes,
-  Check,
-  Gift,
-  GitBranch,
-  KeyRound,
-  Network,
-  RefreshCw,
-  Rocket,
-  Server,
-  Settings,
-  Shield,
-  SlidersHorizontal,
-  Vault,
-  Waypoints,
-  type LucideIcon,
-} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Check, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -31,40 +13,6 @@ import { adminRequiredMessage } from "@/keys/errors";
 import { listKeys, type KeyRow } from "@/lib/api/keys";
 import { fetchVaultStatus, type VaultStatus } from "@/lib/api/secrets";
 import { cn } from "@/lib/utils";
-
-type LinkItem = { href: string; title: string; hint: string; icon: LucideIcon };
-
-const SECTIONS: ReadonlyArray<{ title: string; links: ReadonlyArray<LinkItem> }> = [
-  {
-    title: "Keys",
-    links: [
-      { href: "/vault", title: "Vault", hint: "Your saved keys", icon: Vault },
-      { href: "/keys", title: "Add keys", hint: "Add a key you have", icon: KeyRound },
-      { href: "/keys#free", title: "Get free keys", hint: "Free AI keys", icon: Gift },
-      { href: "/providers", title: "Providers", hint: "Test and save a key", icon: Boxes },
-      { href: "/freeroute", title: "FreeRoute", hint: "Keys your apps can use", icon: Waypoints },
-    ],
-  },
-  {
-    title: "Apps",
-    links: [
-      { href: "/grant", title: "App requests", hint: "Allow an app", icon: UserCheck },
-      { href: "/gate", title: "Gate", hint: "Test what apps may do", icon: Shield },
-      { href: "/engine", title: "Engine", hint: "Choose the AI model", icon: Server },
-      { href: "/peers", title: "Peers", hint: "Connected apps", icon: Network },
-      { href: "/ship", title: "Ship", hint: "Put a project online", icon: Rocket },
-      { href: "/ship/cicd", title: "Builds", hint: "Build and test projects", icon: GitBranch },
-    ],
-  },
-  {
-    title: "This computer",
-    links: [
-      { href: "/detect", title: "Device health", hint: "Disk, graphics, processor", icon: HardDrive },
-      { href: "/system", title: "System", hint: "Hardware and access", icon: SlidersHorizontal },
-      { href: "/settings", title: "Settings", hint: "Choices for this computer", icon: Settings },
-    ],
-  },
-];
 
 type FreeRouteStatus = {
   sealed?: boolean;
@@ -190,7 +138,6 @@ function keysStep(sealed: boolean, keys: Settled<KeyRow[]>, freeKeysHref: string
     state: "done",
     badge: { tone: "success", label: "Working" },
     body: `${saved}.`,
-    actions: [{ href: "/vault", label: "See keys" }],
   };
 }
 
@@ -214,7 +161,6 @@ function routeStep(
       state: "done",
       badge: { tone: "success", label: "Working" },
       body: `${plural(usable, "provider", "providers")} ready.`,
-      actions: [{ href: "/freeroute", label: "Open FreeRoute" }],
     };
   }
   const noKeys = keys.state === "ok" && keys.value.filter(isActive).length === 0;
@@ -236,12 +182,12 @@ function StepLink({ action, primary }: { action: StepAction; primary: boolean })
   );
 }
 
-function summaryText(steps: ReadonlyArray<StepView>): string {
-  // The Check again button already says "Checking..." while this loads.
-  if (steps.some((s) => s.state === "loading")) return "";
+/** One badge for the whole list. The Check again button covers the loading state. */
+function summaryBadge(steps: ReadonlyArray<StepView>): { tone: StatusTone; label: string } | null {
+  if (steps.some((s) => s.state === "loading")) return null;
   const done = steps.filter((s) => s.state === "done").length;
-  if (done === steps.length) return "All set. Your apps can use your keys.";
-  return `${done} of ${steps.length} done.`;
+  if (done === steps.length) return { tone: "success", label: "All set" };
+  return { tone: "neutral", label: `${done} of ${steps.length} done` };
 }
 
 function Setup() {
@@ -303,66 +249,61 @@ function Setup() {
     routeStep(sealed, keys, route),
   ];
   const firstTodo = steps.findIndex((s) => s.state === "todo");
+  const summary = summaryBadge(steps);
 
   return (
     <section
       data-glass
       aria-labelledby="setup-title"
-      className="mb-10 rounded-2xl border border-border bg-card p-5"
+      className="rounded-2xl border border-border bg-card px-4 py-3 sm:px-5"
     >
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h2 id="setup-title" className="text-base font-semibold text-foreground">
-            Setup
-          </h2>
-          <p aria-live="polite" className="mt-0.5 min-h-5 text-sm text-muted-foreground">
-            {summaryText(steps)}
-          </p>
-        </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 id="setup-title" className="text-base font-semibold text-foreground">
+          Setup
+        </h2>
+        <span aria-live="polite">
+          {summary ? <StatusBadge tone={summary.tone}>{summary.label}</StatusBadge> : null}
+        </span>
         <Button
           variant="ghost"
           size="sm"
+          className="ml-auto"
           disabled={checking}
           onClick={() => {
             setChecking(true);
             setRound((n) => n + 1);
           }}
         >
-          <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
+          <RefreshCw aria-hidden className={cn("size-3.5", checking && "animate-spin")} />
           {checking ? "Checking..." : "Check again"}
         </Button>
       </div>
 
-      <ol className="divide-y divide-border">
+      <ol className="mt-1 divide-y divide-border">
         {steps.map((step, i) => (
-          <li
-            key={step.title}
-            className="flex flex-col gap-3 py-4 last:pb-0 sm:flex-row sm:items-center"
-          >
-            <div className="flex min-w-0 flex-1 items-start gap-3">
-              <span
-                aria-hidden
-                className={cn(
-                  "flex size-7 shrink-0 items-center justify-center rounded-full border text-xs font-semibold",
-                  step.state === "done"
-                    ? "border-success-border bg-success-bg text-success"
-                    : "border-border text-muted-foreground",
-                )}
-              >
-                {step.state === "done" ? <Check className="size-3.5" /> : i + 1}
-              </span>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-medium text-foreground">{step.title}</h3>
-                  <StatusBadge tone={step.badge.tone}>{step.badge.label}</StatusBadge>
-                </div>
-                {step.body ? (
-                  <p className="mt-1 text-sm text-muted-foreground">{step.body}</p>
-                ) : null}
+          <li key={step.title} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3">
+            <span
+              aria-hidden
+              className={cn(
+                "flex size-6 shrink-0 items-center justify-center rounded-full border text-xs font-semibold",
+                step.state === "done"
+                  ? "border-success-border bg-success-bg text-success"
+                  : "border-border text-muted-foreground",
+              )}
+            >
+              {step.state === "done" ? <Check className="size-3" /> : i + 1}
+            </span>
+            <div className="min-w-0 flex-[1_1_12rem]">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-medium text-foreground">{step.title}</h3>
+                <StatusBadge tone={step.badge.tone}>{step.badge.label}</StatusBadge>
               </div>
+              {step.body ? (
+                <p className="mt-0.5 text-sm text-muted-foreground">{step.body}</p>
+              ) : null}
             </div>
             {step.actions && step.actions.length > 0 ? (
-              <div className="flex shrink-0 flex-wrap gap-2 pl-10 sm:pl-0">
+              <div className="flex shrink-0 flex-wrap gap-2 pl-9 sm:pl-0">
                 {step.actions.map((action, j) => (
                   <StepLink
                     key={action.href + action.label}
@@ -379,58 +320,14 @@ function Setup() {
   );
 }
 
-function LinkGroup({ title, links }: { title: string; links: ReadonlyArray<LinkItem> }) {
-  return (
-    <section aria-label={title}>
-      <h2 className="mb-2 text-sm font-semibold text-foreground">{title}</h2>
-      <ul className="grid gap-1 sm:grid-cols-2 xl:grid-cols-3">
-        {links.map((item) => {
-          const Icon = item.icon;
-          return (
-            <li key={item.href}>
-              <Link
-                href={item.href}
-                className={cn(
-                  "group flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors",
-                  "hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                )}
-              >
-                <Icon
-                  aria-hidden
-                  className="size-4 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground"
-                />
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium text-foreground">{item.title}</span>
-                  <span className="block truncate text-xs text-muted-foreground">{item.hint}</span>
-                </span>
-              </Link>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
-  );
-}
-
-function VaultAnchor({ children }: { children: ReactNode }) {
-  return <div id="vault-lock" className="scroll-mt-[calc(var(--ov-topbar-h)+1rem)]">{children}</div>;
-}
-
 export default function HomePage() {
   return (
     <PageContainer>
-      <PageHeader title="Overview" description="Your keys, kept safe on this computer." />
-      <VaultAnchor>
+      <PageHeader title="Overview" />
+      <div id="vault-lock">
         <VaultSealBar />
-      </VaultAnchor>
-
-      <Setup />
-
-      <div className="space-y-6">
-        {SECTIONS.map((section) => (
-          <LinkGroup key={section.title} title={section.title} links={section.links} />
-        ))}
       </div>
+      <Setup />
     </PageContainer>
   );
 }
