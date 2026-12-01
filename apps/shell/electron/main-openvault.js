@@ -26,6 +26,7 @@ const {
   htmlVerdict,
   missingServerShouldStart,
 } = require("./lib/waitForServer");
+const { signInUrl } = require("./lib/consoleSignIn");
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -41,6 +42,10 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const OPENMW_DIR = path.join(REPO_ROOT, "OpenMW");
 const WEB_DIR = path.join(REPO_ROOT, "apps", "web");
 const ASSETS_PATH = path.join(__dirname, "..", "assets");
+// One vault home for the API, the console and the sign-in link. The console
+// reads the admin token from here, so it must match the API's.
+const OPENVAULT_HOME = process.env.OPENVAULT_HOME || path.join(REPO_ROOT, ".openvault");
+const SERVER_ENV = { ...process.env, OPENVAULT_HOME };
 
 const API_HOST = "127.0.0.1";
 const API_PORT = 5000;
@@ -333,11 +338,7 @@ function startApiServer() {
       // PowerShell scripts - and which one you get depends on who won :5000
       // first. Start-NetieStack.ps1 has pinned this since it was written; the
       // pin was simply never copied here.
-      env: {
-        ...process.env,
-        OPENVAULT_HOME:
-          process.env.OPENVAULT_HOME || path.join(REPO_ROOT, ".openvault"),
-      },
+      env: SERVER_ENV,
       stdio: "pipe",
       windowsHide: true,
       shell: USE_SHELL,
@@ -362,7 +363,7 @@ function startWebServer() {
 
   webServer = spawn("npm", ["--prefix", WEB_DIR, "run", npmScript], {
     cwd: REPO_ROOT,
-    env: { ...process.env },
+    env: SERVER_ENV,
     stdio: "pipe",
     windowsHide: true,
     shell: USE_SHELL,
@@ -495,9 +496,10 @@ function createWindow() {
     ...platformWindowOptions,
   });
 
-  const startPath = pendingGrantPath || "";
+  const startPath = pendingGrantPath || "/";
   pendingGrantPath = "";
-  mainWindow.loadURL(WEB_URL + startPath);
+  // Sign the window in on first load; it then stays signed in for 30 days.
+  mainWindow.loadURL(signInUrl(WEB_URL, startPath, SERVER_ENV));
 
   if (process.env.OPENVAULT_DEVTOOLS === "1") {
     mainWindow.webContents.openDevTools({ mode: "detach" });
@@ -577,7 +579,7 @@ function createTray() {
     },
     {
       label: "Open in Browser",
-      click: () => shell.openExternal(WEB_URL),
+      click: () => shell.openExternal(signInUrl(WEB_URL, "/", SERVER_ENV)),
     },
     { type: "separator" },
     {

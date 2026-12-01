@@ -249,9 +249,9 @@ def test_usage_events_keeps_limited_by_and_keys_columns_unchanged(vault: KeyVaul
     keys_before = _cols(vault.db_path, "keys")
     UsageStore(db_path=vault.db_path)
     usage = _cols(vault.db_path, "usage_events")
-    assert len(usage) == 23
+    assert len(usage) == 25
     assert "limited_by" in usage
-    assert usage[-1] == "cost_status"
+    assert usage[-3:] == ["cost_status", "ask_id", "route_tier"]
     _app(vault).get("/api/keys/quota")
     record_hop_attempt(
         vault.db_path,

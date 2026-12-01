@@ -32,6 +32,30 @@
       {"provider": "groq", "model": "openai/gpt-oss-120b"},
       {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free"},
       {"provider": "google", "model": "gemini-3.5-flash"}
+    ],
+    "plan": [
+      {"provider": "groq", "model": "openai/gpt-oss-120b"},
+      {"provider": "google", "model": "gemini-3.5-flash"},
+      {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free"}
+    ],
+    "codegen": [
+      {"provider": "groq", "model": "qwen/qwen3.8-27b"},
+      {"provider": "groq", "model": "openai/gpt-oss-120b"},
+      {"provider": "openrouter", "model": "qwen/qwen3.8-27b:free"}
+    ],
+    "early_clarify": [
+      {"provider": "google", "model": "gemini-3.1-flash-lite"},
+      {"provider": "groq", "model": "openai/gpt-oss-20b"},
+      {"provider": "openrouter", "model": "google/gemma-4-31b-it:free"}
+    ],
+    "sql_light": [
+      {"provider": "groq", "model": "qwen/qwen3.8-27b"},
+      {"provider": "openrouter", "model": "qwen/qwen3.8-27b:free"}
+    ],
+    "reason_light": [
+      {"provider": "groq", "model": "openai/gpt-oss-20b"},
+      {"provider": "google", "model": "gemini-3.1-flash-lite"},
+      {"provider": "groq", "model": "openai/gpt-oss-120b"}
     ]
   },
   "models": {

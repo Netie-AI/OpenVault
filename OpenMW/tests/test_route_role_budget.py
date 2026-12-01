@@ -922,13 +922,15 @@ def test_old_db_gains_route_spend_and_usage_events_keep_limited_by(tmp_path: Pat
     with sqlite3.connect(db) as conn:
         usage_cols = [r[1] for r in conn.execute("PRAGMA table_info(usage_events)").fetchall()]
         spend_cols = {r[1] for r in conn.execute("PRAGMA table_info(route_spend)")}
-    assert len(usage_cols) == 23
+    assert len(usage_cols) == 25
     assert usage_cols[18] == "limited_by"
     assert usage_cols[19:] == [
         "served_downgraded",
         "downgraded_from",
         "downgraded_to",
         "cost_status",
+        "ask_id",
+        "route_tier",
     ]
     assert {
         "service_id",

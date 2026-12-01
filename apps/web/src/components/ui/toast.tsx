@@ -65,14 +65,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           Toasts are the top-most transient layer, so pin to the CSS max so
           they're never hidden behind a modal. */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-5 end-5 z-[2147483647] flex flex-col gap-2">
+        // Phones: full width inside the 16px gutters. From sm up: bottom-right.
+        <div className="fixed inset-x-4 bottom-4 z-[2147483647] flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:end-5">
           {toasts.map((t) => (
             <div
               key={t.id}
-              role="alert"
+              role={t.type === "error" ? "alert" : "status"}
+              title="Click to dismiss"
               onClick={() => dismiss(t.id)}
               className={`
-                flex min-w-[280px] max-w-[380px] cursor-pointer items-start gap-3
+                flex w-full cursor-pointer items-start gap-3 sm:w-auto sm:min-w-[280px] sm:max-w-[380px]
                 rounded-lg border px-4 py-3 text-sm shadow-lg backdrop-blur-sm
                 animate-in slide-in-from-bottom-2 fade-in duration-200
                 ${typeStyles[t.type]}

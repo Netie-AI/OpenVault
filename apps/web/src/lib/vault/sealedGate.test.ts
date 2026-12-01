@@ -23,7 +23,7 @@ test("sealed status opens the gate; open status does not", () => {
   assert.equal(sealedGateOpen(false, false), false);
   assert.equal(sealedGateOpen(undefined, false, true), true);
   assert.equal(sealedGateOpen(undefined, true, true), false);
-  assert.match(SEALED_GATE_TITLE, /sealed/i);
+  assert.match(SEALED_GATE_TITLE, /locked/i);
   assert.match(SEALED_GATE_BODY, /passphrase once/i);
   assert.match(SEALED_GATE_HELLO_BODY, /Windows Hello/);
   assert.match(SEALED_GATE_HELLO_BODY, /Passphrase still works/);

@@ -175,8 +175,15 @@ def test_old_usage_events_gains_limited_by_column(tmp_path: Path) -> None:
             "SELECT identity, tier, status, limited_by FROM usage_events WHERE event_id='old'"
         ).fetchone()
     assert "limited_by" in cols
-    assert cols[-4:] == ["served_downgraded", "downgraded_from", "downgraded_to", "cost_status"]
-    assert len(cols) == 23
+    assert cols[-6:] == [
+        "served_downgraded",
+        "downgraded_from",
+        "downgraded_to",
+        "cost_status",
+        "ask_id",
+        "route_tier",
+    ]
+    assert len(cols) == 25
     assert old == ("old-id", "free", 200, "")
     store.record(
         UsageEvent(

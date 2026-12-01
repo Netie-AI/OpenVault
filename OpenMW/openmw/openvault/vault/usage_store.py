@@ -164,6 +164,10 @@ class UsageEvent:
     served_downgraded: bool = False
     downgraded_from: str = ""
     downgraded_to: str = ""
+    #: COST-ROUTER-01: the caller's ``X-OV-Ask-Id``; "" when none or the flag is off.
+    ask_id: str = ""
+    #: ``light`` | ``escalated`` | "" (heavy role named directly, or no ask).
+    route_tier: str = ""
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     created_at: float = field(default_factory=time.time)
 
@@ -198,6 +202,9 @@ class HopTrace:
     served_downgraded: bool = False
     downgraded_from: str = ""
     downgraded_to: str = ""
+    #: COST-ROUTER-01: echoed as ``X-OV-Route-Tier`` / ``X-OV-Ask-Id``.
+    route_tier: str = ""
+    ask_id: str = ""
 
     def note_attempt(self) -> None:
         self.attempts += 1
@@ -280,6 +287,8 @@ class UsageStore:
             _add_column(conn, "usage_events", "downgraded_from", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "downgraded_to", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "cost_status", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "ask_id", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "route_tier", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_key_time "
                 "ON usage_events(api_key_id, created_at)"
@@ -308,6 +317,8 @@ class UsageStore:
             _add_column(conn, "route_spend", "served_downgraded", "INTEGER NOT NULL DEFAULT 0")
             _add_column(conn, "route_spend", "downgraded_from", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "route_spend", "downgraded_to", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "route_spend", "ask_id", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "route_spend", "route_tier", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spend_service_time "
                 "ON route_spend(service_id, created_at)"
@@ -315,6 +326,9 @@ class UsageStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spend_key_time "
                 "ON route_spend(vault_key_id, created_at)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_spend_ask ON route_spend(service_id, ask_id)"
             )
             conn.commit()
 
@@ -333,8 +347,8 @@ class UsageStore:
                 "model_requested, model_served, provider, vault_key_id, prompt_tokens, "
                 "completion_tokens, total_tokens, estimated, cache_hit, stream, status, "
                 "error_type, latency_ms, limited_by, served_downgraded, downgraded_from, "
-                "downgraded_to, cost_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "downgraded_to, cost_status, ask_id, route_tier) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event.event_id,
                     event.created_at,
@@ -359,12 +373,14 @@ class UsageStore:
                     downgraded_from,
                     downgraded_to,
                     cost_status,
+                    _ledger_text(event.ask_id),
+                    _ledger_text(event.route_tier),
                 ),
             )
             conn.execute(
                 "INSERT INTO route_spend (event_id, created_at, service_id, vault_key_id, "
                 "route_role, est_cost_usd, cost_status, served_downgraded, downgraded_from, "
-                "downgraded_to) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                "downgraded_to, ask_id, route_tier) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event.event_id,
                     event.created_at,
@@ -376,6 +392,8 @@ class UsageStore:
                     1 if event.served_downgraded else 0,
                     downgraded_from,
                     downgraded_to,
+                    _ledger_text(event.ask_id),
+                    _ledger_text(event.route_tier),
                 ),
             )
             # Flag off does not touch the counter tables, so the ledger write
@@ -418,6 +436,88 @@ class UsageStore:
                 (value, float(since)),
             ).fetchone()
         return float(row["usd"])
+
+    def ask_spend_usd(self, *, service_id: str, ask_id: str) -> float:
+        """Estimated USD one caller's ask has spent, all hops summed."""
+        if not service_id or not ask_id:
+            return 0.0
+        with contextlib.closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(est_cost_usd),0) AS usd FROM route_spend "
+                "WHERE service_id=? AND ask_id=?",
+                (service_id, ask_id),
+            ).fetchone()
+        return float(row["usd"])
+
+    def ask_escalations(self, *, service_id: str, ask_id: str, role: str) -> int:
+        """How many escalations of this ask to ``role`` were served.
+
+        Only a served hop (status below 400) uses the escalation. A refusal
+        that never reached a provider (a cap 402, a limiter 429, an upstream
+        5xx) leaves the one escalation for a retry.
+        """
+        if not service_id or not ask_id:
+            return 0
+        with contextlib.closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM route_spend r "
+                "JOIN usage_events u ON u.event_id = r.event_id "
+                "WHERE r.service_id=? AND r.ask_id=? AND r.route_role=? AND r.route_tier=? "
+                "AND u.status < 400",
+                (service_id, ask_id, role, "escalated"),
+            ).fetchone()
+        return int(row["n"])
+
+    def ask_summary(
+        self, *, since: float, service_id: str | None = None, limit: int = 500
+    ) -> dict[str, Any]:
+        """USD per ask since ``since``: the COST-ROUTER-01 measurement.
+
+        One row per ``(service_id, ask_id)``: hops, USD, escalations, and the
+        roles walked. ``cost_unknown`` hops are counted, not priced.
+        """
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT service_id, ask_id, COUNT(*) AS hops, "
+                "COALESCE(SUM(est_cost_usd),0) AS usd, "
+                "SUM(CASE WHEN cost_status=? THEN 1 ELSE 0 END) AS unpriced, "
+                "SUM(CASE WHEN route_tier=? THEN 1 ELSE 0 END) AS escalations, "
+                "GROUP_CONCAT(DISTINCT route_role) AS roles, "
+                "MIN(created_at) AS first_at, MAX(created_at) AS last_at "
+                "FROM route_spend WHERE ask_id != ? AND created_at >= ? "
+                "AND (? IS NULL OR service_id = ?) "
+                "GROUP BY service_id, ask_id ORDER BY first_at DESC LIMIT ?",
+                (
+                    COST_UNKNOWN,
+                    "escalated",
+                    "",
+                    float(since),
+                    service_id,
+                    service_id,
+                    max(1, min(int(limit), 5000)),
+                ),
+            ).fetchall()
+        asks = [
+            {
+                "service_id": r["service_id"],
+                "ask_id": r["ask_id"],
+                "hops": int(r["hops"]),
+                "usd": round(float(r["usd"]), 8),
+                "unpriced_hops": int(r["unpriced"] or 0),
+                "escalations": int(r["escalations"] or 0),
+                "roles": sorted(x for x in (r["roles"] or "").split(",") if x),
+                "first_at": float(r["first_at"]),
+                "last_at": float(r["last_at"]),
+            }
+            for r in rows
+        ]
+        total = round(sum(a["usd"] for a in asks), 8)
+        return {
+            "asks": asks,
+            "count": len(asks),
+            "usd_total": total,
+            "usd_per_ask": round(total / len(asks), 8) if asks else None,
+        }
 
     def spend_events(self, *, limit: int = 200) -> list[dict[str, Any]]:
         """Budget rows, oldest first.

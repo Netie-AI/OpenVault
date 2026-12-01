@@ -24,7 +24,7 @@ import {
   Zap,
 } from "lucide-react";
 
-import { ThemeProvider, ThemeScript, THEMES, useTheme } from "@/components/theme-provider";
+import { THEMES, useTheme } from "@/components/theme-provider";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Button } from "@/components/ui/button";
@@ -50,7 +50,7 @@ import { DismissiblePopover } from "@/components/ui/Popover";
 import { Modal } from "@/components/ui/Modal";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import OTPInput from "@/components/ui/OTPInput";
-import { ToastProvider, useToast } from "@/components/ui/toast";
+import { useToast } from "@/components/ui/toast";
 
 import PageHero from "@/components/shared/PageHero";
 import StatCard from "@/components/shared/StatCard";
@@ -724,10 +724,11 @@ function KitchenSink() {
 
       <Section
         title="Error states"
-        note="ErrorState brings its own PageContainer, so the offset below is doubled here — expected on this page only."
+        note="Rendered inline, the way a page shows it inside its own layout."
       >
-        <div className="rounded-2xl border border-dashed border-border overflow-hidden">
+        <div className="rounded-2xl border border-dashed border-border p-6">
           <ErrorState
+            inline
             type="api-unreachable"
             help="The desktop shell writes the server log to %APPDATA%\OpenVault."
           />
@@ -737,15 +738,8 @@ function KitchenSink() {
   );
 }
 
+// The root layout mounts ThemeProvider and ToastProvider, so the skin picker
+// and toasts here drive the same state as the rest of the app.
 export default function KitchenSinkPage() {
-  // Providers are mounted locally so this page works before the app shell wires
-  // them in the root layout.
-  return (
-    <ThemeProvider>
-      <ThemeScript />
-      <ToastProvider>
-        <KitchenSink />
-      </ToastProvider>
-    </ThemeProvider>
-  );
+  return <KitchenSink />;
 }

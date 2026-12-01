@@ -88,44 +88,19 @@
 }
 
 /*
- * Desktop (Electron) frameless title bar. `DesktopChrome` adds `.is-desktop`
- * to <html> (only inside the app) and renders `.app-titlebar` — a full-width
- * strip across the very top that IS the draggable title bar (like VS Code).
- * All app content is pushed below it so nothing sits under the strip or the
- * inlaid macOS traffic lights. `data-app-topinset` handles fixed top bars
- * (e.g. the auth shell) that ignore the body padding. No effect on the web.
+ * Desktop (Electron) drag region. The AppBar <header> is the window's title
+ * bar: it sets `-webkit-app-region: drag` inline, and every control inside it
+ * carries `no-drag` so clicks reach it. The macOS preload
+ * (apps/shell/electron/preload-openvault.js) adds the same rules for `header`.
+ * Both classes are no-ops in a normal browser.
  */
-.is-desktop {
-  /* Covers the inset traffic lights (trafficLightPosition y:22 + ~14px button)
-   * so they sit fully within this reserved strip, never over page content. */
-  --titlebar-h: 2.25rem;
-}
-/*
- * The title bar is a fixed OVERLAY across the very top — it adds no layout
- * gap. It sits over the naturally-empty top edge (the sidebar's margin, page
- * top padding), so nothing important is under it, and macOS draws the traffic
- * lights on top regardless. Interactive elements that already clear this strip
- * stay clickable.
- */
-.is-desktop .app-titlebar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: var(--titlebar-h);
-  z-index: 30;
+.drag-region {
   -webkit-app-region: drag;
+  app-region: drag;
 }
-/* The auth shell's top bar is fixed at top:0, so its logo would sit under the
- * strip — nudge just that bar's content down to clear the traffic lights. */
-.is-desktop [data-app-topinset] {
-  padding-top: var(--titlebar-h);
-}
-/* Carried over from vendor and currently inert: we do not copy their
- * sidebar.tsx, the layout is top-bar-only. Kept so a later sidebar-shaped
- * surface (a drawer, a split view) has the same traffic-light clearance. */
-.is-desktop .app-sidebar-header {
-  padding-top: calc(var(--titlebar-h) + 0.75rem);
+.no-drag {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
 }
 
 /*
@@ -194,7 +169,17 @@
 }
 
 @layer base {
-  html { -webkit-font-smoothing: antialiased; }
+  html {
+    -webkit-font-smoothing: antialiased;
+    /* #anchor links (e.g. /keys#byok) land below the fixed bar, not under it. */
+    scroll-padding-top: calc(var(--ov-topbar-h) + 1rem);
+    /* Thin, theme-coloured scrollbars. Inherited by every scroll area, so an
+       overflowing strip, list or modal always shows that it scrolls. */
+    scrollbar-color: color-mix(in oklab, var(--muted-foreground) 40%, transparent) transparent;
+  }
+  * {
+    scrollbar-width: thin;
+  }
   body {
     font-family: var(--font-sans);
     background-color: var(--th-bg-page);
@@ -202,7 +187,12 @@
   }
 }
 
-::-webkit-scrollbar {
+/* Opt-in only, for a strip that shows its overflow another way (a fade,
+   arrows). Never hide scrollbars app-wide: overflow then cannot be found. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
   display: none;
 }
 
