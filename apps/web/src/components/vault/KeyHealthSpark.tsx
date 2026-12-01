@@ -20,9 +20,9 @@ function tone(status: string): string {
 const STATUS_WORDS: Record<string, string> = {
   ok: "Working",
   auth_fail: "Rejected",
-  rate_limit: "Over its limit",
+  rate_limit: "Limit reached",
   timeout: "No answer",
-  error: "Could not reach",
+  error: "Unreachable",
   unknown: "Not tested",
 };
 
@@ -50,9 +50,9 @@ export function KeyHealthSpark({
   const dots = samples.slice(-24);
   const enough = dots.length >= 3 && uptimePct != null;
   const caption = enough
-    ? `Up ${formatPct(uptimePct)} of the last day` +
-      (p95Ms != null ? `. Usually answers within ${Math.round(p95Ms)} ms.` : ".")
-    : "Not enough checks yet to show a history.";
+    ? `Up ${formatPct(uptimePct)} in the last day` +
+      (p95Ms != null ? `. Answers in about ${Math.round(p95Ms)} ms.` : ".")
+    : "Not enough checks yet.";
 
   return (
     <div className="mt-2 flex flex-col gap-1">

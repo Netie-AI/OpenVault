@@ -6,17 +6,18 @@
  * usage_unit_status field is not shown.
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import Link from "next/link";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
-import { Card } from "@/components/ui/card";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
 import { Textarea } from "@/components/ui/textarea";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { LONG_TIMEOUT_MS, apiGet, apiPost, isApiError } from "@/lib/api/client";
-import { adminRequiredMessage } from "@/keys/errors";
-import { cn } from "@/lib/utils";
+import { adminRequiredMessage, isSignInRefusal } from "@/keys/errors";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 
 type Hop = {
@@ -54,16 +55,8 @@ type ChatResponse = {
   error?: { message?: string };
 };
 
-type ChatFailure = { text: string; details: string[] };
-
-type Tone = "success" | "danger" | "warning" | "neutral";
-
-const TONE: Record<Tone, { box: string; dot: string }> = {
-  success: { box: "border-success-border bg-success-bg text-success", dot: "bg-success" },
-  danger: { box: "border-danger-border bg-danger-bg text-danger", dot: "bg-danger" },
-  warning: { box: "border-warning-border bg-warning-bg text-warning", dot: "bg-warning" },
-  neutral: { box: "border-border bg-muted/40 text-muted-foreground", dot: "bg-muted-foreground/60" },
-};
+/** `signIn` is set when the admin guard refused: the page shows the sign-in box. */
+type ChatFailure = { text: string; details: string[]; signIn?: boolean };
 
 const ROLE_WORDS: Record<string, string> = {
   primary: "Main",
@@ -72,18 +65,33 @@ const ROLE_WORDS: Record<string, string> = {
 };
 
 const TIER_WORDS: Record<string, string> = {
-  freemium: "Free tier",
+  freemium: "Free",
   paid: "Paid",
-  local: "Runs on this computer",
+  local: "On this computer",
 };
+
+/** Kept as a "More keys" row even when the catalog does not list it. */
+const GROQ: Spendable = { id: "groq", name: "Groq", tier: "freemium" };
 
 /** Catalog names carry "(loopback)" or "(local)"; the row already says where it runs. */
 const LOCAL_SUFFIX = /\s*\((?:loopback|local)\)\s*$/i;
 
-const OPENVAULT_DOWN =
-  "Could not reach OpenVault on this computer. Check that it is running, then press Refresh.";
+const OPENVAULT_DOWN = "Could not reach OpenVault. Check that it is running, then press Refresh.";
 
-type HopView = { tone: Tone; word: string; hint?: string; ready: boolean };
+/** What the page shows when the status load fails. `signIn`: show the sign-in box. */
+type LoadFailure = { text: string; signIn: boolean };
+
+function describeLoadError(e: unknown): LoadFailure {
+  if (isApiError(e) && e.status === 401) {
+    return { text: adminRequiredMessage(), signIn: isSignInRefusal(e) };
+  }
+  if (isApiError(e) && e.kind === "http") {
+    return { text: "OpenVault could not load this page. Press Refresh to try again.", signIn: false };
+  }
+  return { text: OPENVAULT_DOWN, signIn: false };
+}
+
+type HopView = { tone: StatusTone; word: string; hint?: string; ready: boolean };
 
 /**
  * One status word per hop. A hop whose provider is not in the spendable list
@@ -95,36 +103,16 @@ function hopView(h: Hop, spendIds: ReadonlySet<string>): HopView {
   const unreachable =
     precheck === "error" || precheck === "local_unreachable" || Boolean(h.local_reason);
   if (precheck === "auth_fail") {
-    return {
-      tone: "danger",
-      word: "Key rejected",
-      hint: "The provider did not accept this key. Replace it on the Keys page.",
-      ready: false,
-    };
+    return { tone: "danger", word: "Key rejected", hint: "Replace it on the Keys page.", ready: false };
   }
   if (h.circuit && h.circuit !== "closed") {
-    return {
-      tone: "warning",
-      word: "Paused after errors",
-      hint: "FreeRoute will try it again shortly.",
-      ready: false,
-    };
+    return { tone: "warning", word: "Paused", hint: "Too many errors. Retrying soon.", ready: false };
   }
   if (h.park_until) {
-    return {
-      tone: "warning",
-      word: "Resting",
-      hint: "This key hit a usage limit. FreeRoute will try it again later.",
-      ready: false,
-    };
+    return { tone: "warning", word: "Limit reached", hint: "Retrying later.", ready: false };
   }
   if (!unreachable && h.provider && !spendIds.has(h.provider)) {
-    return {
-      tone: "neutral",
-      word: "Not used for free answers",
-      hint: "FreeRoute does not pick this key on its own. It stays saved for other uses, such as routing rules.",
-      ready: false,
-    };
+    return { tone: "neutral", word: "Manual only", hint: "Not picked automatically.", ready: false };
   }
   if (precheck === "ok") return { tone: "success", word: "Ready", ready: true };
   if (unreachable) {
@@ -132,23 +120,20 @@ function hopView(h: Hop, spendIds: ReadonlySet<string>): HopView {
       tone: "danger",
       word: "Not reachable",
       hint: h.served_local
-        ? "Start the local model on this computer, then press Refresh."
-        : "OpenVault could not reach this provider. Check your internet connection.",
+        ? "Start the local model, then press Refresh."
+        : "Check your internet connection.",
       ready: false,
     };
   }
-  return { tone: "neutral", word: "Not checked yet", ready: false };
+  return { tone: "neutral", word: "Not tested", ready: false };
 }
 
 function describeChatError(e: unknown): ChatFailure {
   if (!isApiError(e)) {
-    return { text: "The test question failed. Try again in a moment.", details: [String(e)] };
+    return { text: "The test failed. Try again in a moment.", details: [String(e)] };
   }
   if (e.kind === "timeout") {
-    return {
-      text: "No answer came back within 3 minutes. Try a shorter question, or check that a key above shows Ready.",
-      details: [],
-    };
+    return { text: "No answer within 3 minutes. Try a shorter question.", details: [] };
   }
   if (e.kind === "network") {
     return { text: OPENVAULT_DOWN, details: [] };
@@ -162,71 +147,40 @@ function describeChatError(e: unknown): ChatFailure {
     : [];
   const details = [...new Set([e.message, ...reasons].filter(Boolean))];
   if (detail.type === "openvault_fallback_exhausted") {
-    return {
-      text: "None of your saved keys could answer. Add a working free key on the Keys page, then try again.",
-      details,
-    };
+    return { text: "None of your keys could answer. Add a working key, then try again.", details };
   }
-  if (e.status === 401) return { text: adminRequiredMessage(), details };
+  if (e.status === 401) {
+    return { text: adminRequiredMessage(), details, signIn: isSignInRefusal(e) };
+  }
   if (e.status === 403) {
     return {
-      text: "OpenVault did not allow this test from here. Open the console on the computer where OpenVault runs, then try again.",
+      text: "Not allowed from here. Open the console on the computer running OpenVault.",
       details,
     };
   }
   if (e.status === 429) {
-    return { text: "Too many requests right now. Wait a minute, then try again.", details };
+    return { text: "Too many requests. Wait a minute, then try again.", details };
   }
   if (/sealed/i.test(e.message)) {
     return { text: "The vault is locked. Unlock it above, then try again.", details };
   }
-  return { text: "The test question failed. Try again in a moment.", details };
-}
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-2xl border border-border bg-card p-4">
-      <p className="text-xs text-muted-foreground">{label}</p>
-      <p className="mt-1 text-lg font-semibold tabular-nums text-foreground">{value}</p>
-    </div>
-  );
-}
-
-function TechDetails({ children }: { children: ReactNode }) {
-  return (
-    <details className="mt-4 rounded-xl border border-border bg-background/40 px-4 py-3 text-xs text-muted-foreground">
-      <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-        Technical details
-      </summary>
-      <div className="mt-3 space-y-1.5">{children}</div>
-    </details>
-  );
+  return { text: "The test failed. Try again in a moment.", details };
 }
 
 export default function FreeRoutePage() {
+  const promptId = useId();
   const [status, setStatus] = useState<Status | null>(null);
   const [loading, setLoading] = useState(true);
-  const [loadErr, setLoadErr] = useState("");
+  const [loadErr, setLoadErr] = useState<LoadFailure | null>(null);
   const [vaultSealed, setVaultSealed] = useState<boolean | null>(null);
   const [prompt, setPrompt] = useState("");
+  const [asked, setAsked] = useState("");
   const [reply, setReply] = useState("");
   const [chatErr, setChatErr] = useState<ChatFailure | null>(null);
   const [chatBusy, setChatBusy] = useState(false);
   const loadedSealed = useRef<boolean | null>(null);
+  // State updates land after a render, so two fast clicks could both start a send.
+  const sending = useRef(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -234,9 +188,9 @@ export default function FreeRoutePage() {
       const st = await apiGet<Status>("/api/freeroute/status");
       loadedSealed.current = Boolean(st.sealed);
       setStatus(st);
-      setLoadErr("");
-    } catch {
-      setLoadErr(OPENVAULT_DOWN);
+      setLoadErr(null);
+    } catch (e) {
+      setLoadErr(describeLoadError(e));
     } finally {
       setLoading(false);
     }
@@ -259,9 +213,11 @@ export default function FreeRoutePage() {
 
   const sendChat = useCallback(async () => {
     const text = prompt.trim();
-    if (!text || chatBusy) return;
+    if (!text || sending.current) return;
+    sending.current = true;
     setChatBusy(true);
     setReply("");
+    setAsked("");
     setChatErr(null);
     try {
       const out = await apiPost<ChatResponse>(
@@ -275,28 +231,45 @@ export default function FreeRoutePage() {
       );
       const content = out.choices?.[0]?.message?.content?.trim();
       if (content) {
+        setAsked(text);
         setReply(content);
+        setPrompt("");
       } else if (out.error?.message) {
         setChatErr({
-          text: "The test question did not get an answer. Try again in a moment.",
+          text: "No answer came back. Try again in a moment.",
           details: [out.error.message],
         });
       } else {
         setChatErr({
-          text: "No answer came back. Check that at least one key above shows Ready, then try again.",
+          text: "No answer came back. Check that a key shows Ready, then try again.",
           details: [],
         });
       }
     } catch (e) {
       setChatErr(describeChatError(e));
     } finally {
+      sending.current = false;
       setChatBusy(false);
       void load();
     }
-  }, [prompt, chatBusy, load]);
+  }, [prompt, load]);
+
+  const onSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void sendChat();
+  };
+
+  // Enter alone adds a line; Ctrl+Enter or Cmd+Enter sends.
+  const onPromptKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      void sendChat();
+    }
+  };
 
   const sealed = vaultSealed ?? status?.sealed ?? false;
   const kids = status?.kids ?? [];
+  const kidCount = status?.kid_count ?? kids.length;
   const hops = status?.hops ?? [];
   // A LiteLLM proxy only counts as spendable once one of its hops passed a check.
   const spendable = (status?.spendable ?? []).filter((p) => {
@@ -304,6 +277,7 @@ export default function FreeRoutePage() {
     return hops.some((h) => h.provider === "litellm" && h.precheck_status === "ok");
   });
   const spendIds = new Set(spendable.map((p) => p.id));
+  const moreProviders = spendIds.has(GROQ.id) ? spendable : [GROQ, ...spendable];
   const views = hops.map((h) => hopView(h, spendIds));
   const readyCount = views.filter((v) => v.ready).length;
   const labelCounts = new Map<string, number>();
@@ -314,67 +288,69 @@ export default function FreeRoutePage() {
 
   return (
     <PageContainer>
-      <div className="mb-8 flex flex-wrap items-start justify-between gap-4">
-        <div className="min-w-0 flex-1">
-          <PageHeader
-            title="FreeRoute"
-            description="FreeRoute answers AI requests with your saved keys. It tries one key, and if that fails it moves on to the next. Check which keys are ready below, or send a test question."
-          />
-        </div>
-        <Button variant="outline" size="sm" disabled={loading} onClick={() => void load()}>
-          {loading && status ? "Refreshing..." : "Refresh"}
-        </Button>
-      </div>
+      <PageHeader
+        title="FreeRoute"
+        description="Sends AI requests through your keys, trying each in turn."
+        actions={
+          <>
+            <Button asChild size="sm" variant="ghost">
+              <Link href="/system">Open settings</Link>
+            </Button>
+            <Button variant="outline" size="sm" disabled={loading} onClick={() => void load()}>
+              {loading ? "Refreshing..." : "Refresh"}
+            </Button>
+          </>
+        }
+      />
 
       <VaultSealBar onStatus={onVaultStatus} />
 
-      {status === null && loading ? (
-        <p className="mb-6 text-sm text-muted-foreground">Loading...</p>
-      ) : null}
-
-      {loadErr && status === null ? (
-        <WarningCallout
-          tone="danger"
-          className="mb-6"
-          title="Could not load FreeRoute"
-          description={loadErr}
-          actions={
-            <Button size="sm" variant="outline" onClick={() => void load()}>
-              Try again
-            </Button>
-          }
-        />
-      ) : null}
-
-      {loadErr && status !== null ? (
-        <p className="mb-4 text-sm text-destructive">Could not refresh. {loadErr}</p>
-      ) : null}
+      <div aria-live="polite">
+        {status === null && loading ? (
+          <p className="mt-6 text-sm text-muted-foreground">Loading...</p>
+        ) : null}
+        {loadErr?.signIn && !loading ? (
+          <AdminRequiredNotice
+            className="mt-6"
+            message={loadErr.text}
+            onSignedIn={() => void load()}
+          />
+        ) : null}
+        {loadErr && !loadErr.signIn && status === null && !loading ? (
+          <WarningCallout
+            tone="danger"
+            className="mt-6"
+            title="Could not load FreeRoute"
+            description={loadErr.text}
+          />
+        ) : null}
+        {loadErr && !loadErr.signIn && status !== null ? (
+          <p className="mt-6 text-sm text-destructive">{loadErr.text}</p>
+        ) : null}
+      </div>
 
       {status !== null ? (
-        <>
-          {sealed ? (
-            <WarningCallout
-              className="mb-6"
-              title="The vault is locked"
-              description="Unlock it above so FreeRoute can use your keys."
-            />
-          ) : null}
+        <div className="mt-8 space-y-10">
+          <section aria-labelledby="fr-keys">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 id="fr-keys" className="text-base font-semibold text-foreground">
+                  Your keys
+                </h2>
+                {hops.length ? (
+                  <StatusBadge tone={readyCount ? "success" : "warning"}>
+                    {readyCount} of {hops.length} ready
+                  </StatusBadge>
+                ) : null}
+              </div>
+              <Button asChild size="sm">
+                <Link href="/keys#free">Add key</Link>
+              </Button>
+            </div>
 
-          <div className="mb-6 grid grid-cols-2 gap-3">
-            <Stat label="Keys ready to answer" value={`${readyCount} of ${hops.length}`} />
-            <Stat label="Signing keys" value={String(status.kid_count ?? kids.length)} />
-          </div>
-
-          <Card className="mb-6 p-5">
-            <h2 className="text-base font-semibold text-foreground">Your keys</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              FreeRoute tries these one after another until one answers.
-            </p>
             {hops.length === 0 ? (
               <p className="mt-4 text-sm text-muted-foreground">
-                {sealed
-                  ? "Unlock the vault to see your keys."
-                  : "No keys are set up for routing yet. Add a free key on the Keys page."}
+                {sealed ? "Unlock the vault to see your keys." : "No keys yet."}
               </p>
             ) : (
               <ul className="mt-4 divide-y divide-border rounded-xl border border-border">
@@ -387,8 +363,8 @@ export default function FreeRoutePage() {
                     (labelCounts.get(label) ?? 0) > 1 && keyId.length >= 4 && !keyId.startsWith("local:");
                   const role = ROLE_WORDS[h.role ?? ""] ?? "";
                   const sub = h.served_local
-                    ? "Runs on this computer"
-                    : [role ? `${role} key` : "", showEnding ? `ID …${keyId.slice(-4)}` : ""]
+                    ? "On this computer"
+                    : [role ? `${role} key` : "", showEnding ? `ending ${keyId.slice(-4)}` : ""]
                         .filter(Boolean)
                         .join(", ");
                   return (
@@ -398,9 +374,10 @@ export default function FreeRoutePage() {
                     >
                       <div className="min-w-0 flex-1 basis-48">
                         <p className="text-sm font-medium text-foreground">{name}</p>
-                        {sub ? <p className="mt-0.5 text-xs text-muted-foreground">{sub}</p> : null}
-                        {view.hint ? (
-                          <p className="mt-1 text-xs text-muted-foreground">{view.hint}</p>
+                        {sub || view.hint ? (
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {[sub, view.hint].filter(Boolean).join(". ")}
+                          </p>
                         ) : null}
                       </div>
                       <StatusBadge tone={view.tone}>{view.word}</StatusBadge>
@@ -409,125 +386,26 @@ export default function FreeRoutePage() {
                 })}
               </ul>
             )}
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Button asChild size="sm">
-                <Link href="/keys#free">Add a free key</Link>
-              </Button>
-              <Button asChild size="sm" variant="outline">
-                <Link href="/tool/register?provider=groq">Get a free Groq key</Link>
-              </Button>
-              <Button asChild size="sm" variant="ghost">
-                <Link href="/system">System settings</Link>
-              </Button>
-            </div>
-          </Card>
 
-          <Card className="mb-6 p-5">
-            <h2 className="text-base font-semibold text-foreground">Send a test question</h2>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Check that routing works by sending a short question through your saved keys. It runs
-              on this computer only.
-            </p>
-            <Textarea
-              className="mt-3 min-h-[96px]"
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder="Type a short question, for example: Say hello"
-              disabled={chatBusy}
-            />
-            <div className="mt-3 flex flex-wrap gap-2">
-              <Button size="sm" disabled={chatBusy || !prompt.trim()} onClick={() => void sendChat()}>
-                {chatBusy ? "Sending..." : "Send test question"}
-              </Button>
-            </div>
-            <div aria-live="polite">
-              {reply ? (
-                <div className="mt-4">
-                  <StatusBadge tone="success">Answer received</StatusBadge>
-                  <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-background p-3 font-sans text-sm text-foreground">
-                    {reply}
-                  </pre>
-                </div>
-              ) : null}
-              {chatErr ? (
-                <div className="mt-4 rounded-xl border border-danger-border bg-danger-bg p-3">
-                  <p className="text-sm font-medium text-danger">{chatErr.text}</p>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <Button asChild size="sm" variant="outline">
-                      <Link href="/keys#free">Open Keys</Link>
-                    </Button>
-                  </div>
-                  {chatErr.details.length ? (
-                    <TechDetails>
-                      <ul className="space-y-1 break-words font-mono">
-                        {chatErr.details.map((line, i) => (
-                          <li key={i}>{line}</li>
-                        ))}
-                      </ul>
-                    </TechDetails>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          </Card>
-
-          <Card className="mb-6 p-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-base font-semibold text-foreground">Signing keys for Cortex</h2>
-              <StatusBadge tone={kids.length ? "success" : "warning"}>
-                {kids.length ? "Ready" : "None yet"}
-              </StatusBadge>
-            </div>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Cortex checks these public signing keys before it trusts this vault. Keep your
-              OpenVault tokens private and never paste one into a chat or support ticket.
-            </p>
-            {kids.length === 0 ? (
-              <p className="mt-3 text-sm text-warning">
-                No signing key yet, so Cortex cannot connect. Unlock the vault, then press Refresh.
-                OpenVault creates one for you.
-              </p>
-            ) : null}
-            <TechDetails>
-              <p>
-                Public address:{" "}
-                <span className="break-all font-mono text-foreground">
-                  {status.jwks_uri || "/.well-known/jwks.json"}
-                </span>
-              </p>
-              {kids.length ? (
-                <ul className="space-y-1 break-all font-mono text-foreground">
-                  {kids.map((kid) => (
-                    <li key={kid}>{kid}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </TechDetails>
-          </Card>
-
-          {spendable.length ? (
-            <details className="rounded-2xl border border-border bg-card p-5">
-              <summary className="cursor-pointer select-none text-base font-semibold text-foreground">
-                All providers FreeRoute can use ({spendable.length})
+            <details className="mt-4">
+              <summary className="w-fit cursor-pointer select-none rounded text-sm font-medium text-foreground/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40">
+                Get more keys ({moreProviders.length})
               </summary>
-              <p className="mt-2 text-sm text-muted-foreground">
-                Save a key for any of these and FreeRoute can use it.
-              </p>
-              <ul className="mt-3 divide-y divide-border">
-                {spendable.map((p) => {
+              <ul className="mt-2 divide-y divide-border">
+                {moreProviders.map((p) => {
                   const tier = TIER_WORDS[p.tier] ?? "";
+                  const name = p.name.replace(LOCAL_SUFFIX, "");
                   return (
                     <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
                       <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="text-sm text-foreground">{p.name.replace(LOCAL_SUFFIX, "")}</span>
-                        {tier ? (
-                          <span className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-xs text-muted-foreground">
-                            {tier}
-                          </span>
-                        ) : null}
+                        <span className="text-sm text-foreground">{name}</span>
+                        {tier ? <StatusBadge tone="neutral" dot={false}>{tier}</StatusBadge> : null}
                       </div>
                       <Button asChild size="sm" variant="outline">
-                        <Link href={`/tool/register?provider=${encodeURIComponent(p.id)}`}>
+                        <Link
+                          href={`/tool/register?provider=${encodeURIComponent(p.id)}`}
+                          aria-label={`${p.tier === "local" ? "Set up" : "Get key for"} ${name}`}
+                        >
                           {p.tier === "local" ? "Set up" : "Get key"}
                         </Link>
                       </Button>
@@ -536,8 +414,96 @@ export default function FreeRoutePage() {
                 })}
               </ul>
             </details>
-          ) : null}
-        </>
+          </section>
+
+          <section aria-labelledby="fr-test">
+            <h2 id="fr-test" className="text-base font-semibold text-foreground">
+              Test
+            </h2>
+            <p className="mt-1 text-sm text-muted-foreground">Send a short question through your keys.</p>
+            <form onSubmit={onSubmit} className="mt-3 max-w-2xl">
+              <label htmlFor={promptId} className="sr-only">
+                Question
+              </label>
+              <Textarea
+                id={promptId}
+                className="min-h-[96px]"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onKeyDown={onPromptKey}
+                placeholder="Say hello"
+                disabled={chatBusy}
+              />
+              <Button type="submit" size="sm" className="mt-3" disabled={chatBusy || !prompt.trim()}>
+                {chatBusy ? "Sending..." : "Send"}
+              </Button>
+            </form>
+            <div aria-live="polite" className="max-w-2xl">
+              {reply ? (
+                <div className="mt-4">
+                  <StatusBadge tone="success">Answer received</StatusBadge>
+                  {asked ? (
+                    <p className="mt-2 text-xs text-muted-foreground">You asked: {asked}</p>
+                  ) : null}
+                  <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-xl border border-border bg-background p-3 font-sans text-sm text-foreground">
+                    {reply}
+                  </pre>
+                </div>
+              ) : null}
+              {chatErr?.signIn ? (
+                <AdminRequiredNotice
+                  className="mt-4"
+                  message={chatErr.text}
+                  onSignedIn={() => setChatErr(null)}
+                />
+              ) : null}
+              {chatErr && !chatErr.signIn ? (
+                <div className="mt-4 rounded-xl border border-danger-border bg-danger-bg p-3">
+                  <p className="text-sm font-medium text-danger">{chatErr.text}</p>
+                  {chatErr.details.length ? (
+                    <TechnicalDetails className="mt-2">
+                      <ul className="space-y-1 break-words font-mono">
+                        {chatErr.details.map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                    </TechnicalDetails>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </section>
+
+          <section aria-labelledby="fr-signing">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id="fr-signing" className="text-base font-semibold text-foreground">
+                Cortex signing keys
+              </h2>
+              <StatusBadge tone={kidCount ? "success" : "warning"}>
+                {kidCount ? `${kidCount} ready` : "None yet"}
+              </StatusBadge>
+            </div>
+            <p className="mt-1 text-sm text-muted-foreground">
+              {kidCount
+                ? "Public keys Cortex uses to trust this vault."
+                : sealed
+                  ? "Unlock the vault to create one."
+                  : "Press Refresh to create one."}
+            </p>
+            <TechnicalDetails
+              className="mt-3"
+              rows={[["Public address", status.jwks_uri || "/.well-known/jwks.json"]]}
+            >
+              {kids.length ? (
+                <ul className="space-y-1 break-all font-mono text-foreground">
+                  {kids.map((kid) => (
+                    <li key={kid}>{kid}</li>
+                  ))}
+                </ul>
+              ) : null}
+            </TechnicalDetails>
+          </section>
+        </div>
       ) : null}
     </PageContainer>
   );

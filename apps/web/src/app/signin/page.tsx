@@ -81,7 +81,7 @@ export default function SignInPage() {
     <PageContainer>
       <PageHeader
         title="Sign in"
-        description="Sign this browser in once. It then saves, tests, shows and removes keys, passwords and cards for 30 days."
+        description="Sign this browser in to change keys, passwords and cards."
       />
       <section
         data-glass
@@ -91,7 +91,7 @@ export default function SignInPage() {
         {view.kind === "working" ? (
           <p className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            Signing this browser in...
+            Signing in...
           </p>
         ) : null}
 
@@ -110,7 +110,7 @@ export default function SignInPage() {
           <div className="space-y-3">
             <p className="flex items-center gap-2 text-sm text-foreground">
               <CheckCircle2 className="size-4 text-success" aria-hidden="true" />
-              This browser is already signed in.
+              Already signed in.
             </p>
             <Button asChild size="sm">
               <Link href={next.current}>Continue</Link>
@@ -120,13 +120,11 @@ export default function SignInPage() {
 
         {view.kind === "other-local" ? (
           <div className="space-y-3">
-            <p className="text-sm text-foreground/80">
-              Sign-in works at http://127.0.0.1, not at localhost.
-            </p>
+            <p className="text-sm text-foreground/80">Sign-in only works at 127.0.0.1.</p>
             <Button asChild size="sm">
               <a href={view.url}>
                 <ExternalLink aria-hidden="true" />
-                Open the sign-in page on 127.0.0.1
+                Open on 127.0.0.1
               </a>
             </Button>
           </div>
@@ -134,12 +132,12 @@ export default function SignInPage() {
 
         {view.kind === "remote" ? (
           <p className="text-sm text-foreground/80">
-            Sign-in only works on the computer that runs OpenVault. Open{" "}
-            <code className="font-mono text-foreground">
+            Sign in on the computer that runs OpenVault, at{" "}
+            <code className="break-all font-mono text-foreground">
               {LOCAL_CONSOLE_URL}
               {CONSOLE_SIGNIN_PAGE}
-            </code>{" "}
-            there.
+            </code>
+            .
           </p>
         ) : null}
       </section>

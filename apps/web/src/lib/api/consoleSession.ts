@@ -132,12 +132,12 @@ export function signInErrorText(status: number, viaLink = false): string {
   switch (status) {
     case 401:
       return viaLink
-        ? "That sign-in link expired or is not right. A link works for 10 minutes. Run the script again, or paste the admin token below."
-        : "That admin token is not right. Copy it again from the admin_token file, then retry.";
+        ? "That sign-in link expired (links last 10 minutes). Paste the admin token instead."
+        : "That token is not right. Copy it again from the admin_token file.";
     case 403:
-      return "Sign-in only works in a browser on the computer that runs OpenVault, at http://127.0.0.1.";
+      return "Sign in from the computer running OpenVault, at 127.0.0.1.";
     case 503:
-      return "OpenVault has not made its admin token yet. Start OpenVault once, then try again.";
+      return "OpenVault is still starting. Try again in a moment.";
     default:
       return "Could not sign in. Try again.";
   }

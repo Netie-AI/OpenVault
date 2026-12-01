@@ -8,7 +8,7 @@
  * away. The first provider not yet connected opens by default.
  *
  * Reuses POST /api/keys, /api/keys/{id}/precheck, and seed-essentials. .env
- * import is parsed here. Site passwords are not this wizard; they live on
+ * import is parsed here. Site passwords are not this tab; they live on
  * /api/secrets*. Retired inference APIs are not listed. The quick test runs
  * after the save finishes, so Save never waits on it.
  */
@@ -19,6 +19,7 @@ import { Check, ChevronDown, ExternalLink, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { cn } from "@/lib/utils";
 import { apiGet, isApiError } from "@/lib/api/client";
 import {
@@ -42,10 +43,11 @@ import {
 
 const CARD = "rounded-2xl border border-border bg-card p-5 sm:p-6";
 const H2 = "text-lg font-semibold tracking-tight text-foreground";
+const H3 = "text-sm font-medium text-foreground";
 const LEAD = "mt-1 text-sm text-muted-foreground";
 const STEP_N =
   "flex size-6 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary";
-const META = "font-mono text-[11px] break-all text-muted-foreground";
+const LINK = "font-medium text-foreground underline underline-offset-2 hover:no-underline";
 
 type OnboardResponse = {
   providers?: FreeKeyOnboardRow[];
@@ -80,31 +82,19 @@ function probeOutcome(
 ): Partial<Pick<Draft, "ok" | "warn" | "info">> {
   const errText = probe.error || probe.detail || "";
   if (isProbeMismatchWarn(errText) || (probe.status === "ok" && errText.includes("405"))) {
-    return {
-      ok: "Saved to the vault.",
-      info: `${label} does not support our quick test, so this key was not checked. That is normal.`,
-    };
+    return { ok: "Saved.", info: `${label} cannot be tested from here. That is normal.` };
   }
   switch (probe.status) {
     case "ok":
-      return { ok: "Saved and tested. The key works." };
+      return { ok: "Saved and tested. It works." };
     case "auth_fail":
-      return {
-        ok: "Saved to the vault.",
-        warn: `${label} rejected the key. Check that you copied all of it, or make a new key.`,
-      };
+      return { ok: "Saved.", warn: `${label} rejected the key. Check you copied all of it.` };
     case "rate_limit":
-      return {
-        ok: "Saved to the vault.",
-        info: `${label} says you hit its limit for now. The key should work again later.`,
-      };
+      return { ok: "Saved.", info: `${label} limit reached for now. It should work later.` };
     case "error":
-      return {
-        ok: "Saved to the vault.",
-        warn: "The quick test failed. You can test the key again on the Vault page.",
-      };
+      return { ok: "Saved.", warn: "The test failed. Test it again on the Vault page." };
     default:
-      return { ok: "Saved to the vault." };
+      return { ok: "Saved." };
   }
 }
 
@@ -123,17 +113,26 @@ export function FreeKeysWizard({
   onAdminNeeded?: () => void;
 }) {
   const writesOff = sealed || checking;
+  const lockedReason = sealed ? "Unlock the vault to save keys." : "Checking the vault…";
   const [rows, setRows] = useState<FreeKeyOnboardRow[]>([...FREE_KEYS_ONBOARD]);
   const [keys, setKeys] = useState<KeyRow[]>([]);
   const [drafts, setDrafts] = useState<Drafts>({});
-  const [busy, setBusy] = useState<string | null>(null);
+  // Row ids (and "seed") with a save in flight. A set, so one finishing never re-enables another.
+  const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const startBusy = (id: string) => setBusy((s) => new Set(s).add(id));
+  const endBusy = (id: string) =>
+    setBusy((s) => {
+      const nextSet = new Set(s);
+      nextSet.delete(id);
+      return nextSet;
+    });
   const [seedMsg, setSeedMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const refreshKeys = useCallback(async () => {
     try {
       setKeys(await listKeys());
     } catch {
-      /* sealed or unreachable — checklist still works */
+      /* sealed or unreachable: the list still works */
     }
   }, []);
 
@@ -186,21 +185,22 @@ export function FreeKeysWizard({
       .then((probe) => patchDraft(row.id, probeOutcome(probe, row.label)))
       .catch((err: unknown) => {
         patchDraft(row.id, {
-          ok: "Saved to the vault.",
+          ok: "Saved.",
           info:
             isApiError(err) && err.status === 401
-              ? "Not tested yet. This browser is not signed in, so the quick test did not run."
-              : "Not tested yet. The quick test could not run, so this key was not checked.",
+              ? "Not tested: this browser is not signed in."
+              : "Not tested: the test could not run.",
         });
       });
   }
 
   async function installRow(row: FreeKeyOnboardRow) {
+    if (busy.has(row.id)) return;
     const draft = drafts[row.id] ?? emptyDraft();
     const secret = draft.secret.trim();
     const cleared = { msg: "", ok: "", warn: "", info: "" };
     if (!secret) {
-      patchDraft(row.id, { ...cleared, msg: `Paste the key you created on ${row.label} first.` });
+      patchDraft(row.id, { ...cleared, msg: `Paste the key from ${row.label} first.` });
       return;
     }
     let baseUrl = row.default_base_url;
@@ -215,7 +215,7 @@ export function FreeKeysWizard({
         return;
       }
     }
-    setBusy(row.id);
+    startBusy(row.id);
     patchDraft(row.id, cleared);
     let createdId = "";
     try {
@@ -230,12 +230,12 @@ export function FreeKeysWizard({
       createdId = created.id;
       // Keep this row open so the save and quick-test result stay in view.
       setOpenId(row.id);
-      patchDraft(row.id, { secret: "", ok: "Saved to the vault. Running a quick test…" });
+      patchDraft(row.id, { secret: "", ok: "Saved. Testing…" });
     } catch (err) {
       if (isApiError(err) && err.status === 401) onAdminNeeded?.();
-      patchDraft(row.id, { msg: keyActionError(err, "Could not save that key. Try again.") });
+      patchDraft(row.id, { msg: keyActionError(err, "Could not save the key. Try again.") });
     } finally {
-      setBusy(null);
+      endBusy(row.id);
     }
     if (!createdId) return;
     void refreshKeys();
@@ -243,82 +243,37 @@ export function FreeKeysWizard({
   }
 
   async function seedLocal() {
-    setBusy("seed");
+    if (busy.has("seed")) return;
+    startBusy("seed");
     setSeedMsg(null);
     try {
       await seedEssentials();
-      setSeedMsg({
-        ok: true,
-        text: "Added Ollama and Cortex. OpenVault uses them when they are running on this computer.",
-      });
+      setSeedMsg({ ok: true, text: "Added. Used when they run on this computer." });
       void refreshKeys();
     } catch (err) {
       if (isApiError(err) && err.status === 401) onAdminNeeded?.();
       setSeedMsg({ ok: false, text: keyActionError(err, "Could not add local models. Try again.") });
     } finally {
-      setBusy(null);
+      endBusy("seed");
     }
   }
 
   return (
     <section id="keypath-free" data-testid="free-screen" className="max-w-3xl space-y-4">
-      <div className={CARD}>
-        <div className="flex items-start justify-between gap-4">
-          <div className="min-w-0">
-            <h2 className={H2}>Free AI keys</h2>
-            <p className={LEAD}>
-              Connect free AI providers so your requests always have somewhere to go. Each one
-              takes about a minute.
-            </p>
-          </div>
-          <div className="shrink-0 text-right" data-testid="free-progress">
-            <p className="text-2xl font-semibold tabular-nums text-foreground">
-              {connected}
-              <span className="text-base font-normal text-muted-foreground">/{rows.length}</span>
-            </p>
-            <p className="text-xs text-muted-foreground">connected</p>
-          </div>
+      <div className="flex flex-wrap items-end justify-between gap-3 px-1">
+        <div className="min-w-0">
+          <h2 className={H2}>Free keys</h2>
+          <p className={LEAD}>Connect free AI providers. About a minute each.</p>
         </div>
-        <div
-          className="mt-4 h-1.5 overflow-hidden rounded-full bg-muted"
-          role="progressbar"
-          aria-label="Free providers connected"
-          aria-valuemin={0}
-          aria-valuemax={rows.length}
-          aria-valuenow={connected}
+        <p
+          className="text-sm tabular-nums text-muted-foreground"
+          data-testid="free-progress"
+          aria-live="polite"
         >
-          <div
-            className="h-full rounded-full bg-success-solid transition-[width] duration-300"
-            style={{ width: `${rows.length ? (connected / rows.length) * 100 : 0}%` }}
-          />
-        </div>
-        <ol className="mt-5 grid gap-3 sm:grid-cols-2">
-          <li data-testid="free-step-1" className="flex gap-3">
-            <span className={STEP_N}>1</span>
-            <div>
-              <p className="text-sm font-medium text-foreground">Register</p>
-              <p className="text-sm text-muted-foreground">
-                Open the provider&apos;s site and create a free key.
-              </p>
-            </div>
-          </li>
-          <li data-testid="free-step-2" className="flex gap-3">
-            <span className={STEP_N}>2</span>
-            <div>
-              <p className="text-sm font-medium text-foreground">Install</p>
-              <p className="text-sm text-muted-foreground">
-                Paste it here. OpenVault encrypts it and runs a quick test.
-              </p>
-            </div>
-          </li>
-        </ol>
-        {sealed ? (
-          <p className="mt-4 rounded-lg border border-warning-border bg-warning-bg px-3 py-2 text-sm text-warning">
-            The vault is locked. Unlock it at the top of the page to save keys.
-          </p>
-        ) : null}
+          <span className="font-semibold text-foreground">{connected}</span> of {rows.length}{" "}
+          connected
+        </p>
       </div>
-
       <ol className="space-y-2" data-testid="free-keys-checklist">
         {rows.map((row) => {
           const draft = drafts[row.id] ?? emptyDraft();
@@ -327,6 +282,7 @@ export function FreeKeysWizard({
           const panelId = `free-panel-${row.id}`;
           const next = rows.find((other) => other.id !== row.id && !installed.has(other.id));
           const hint = freeKeyHint(row.id);
+          const rowBusy = busy.has(row.id);
           return (
             <li
               key={row.id}
@@ -346,51 +302,21 @@ export function FreeKeysWizard({
                 <span
                   aria-hidden
                   className={cn(
-                    "flex size-9 shrink-0 items-center justify-center rounded-xl text-sm font-semibold",
+                    "flex size-8 shrink-0 items-center justify-center rounded-lg text-sm font-semibold",
                     done ? "bg-success-bg text-success" : "bg-primary/10 text-primary",
                   )}
                 >
                   {done ? <Check className="size-4" /> : row.label.slice(0, 1)}
                 </span>
-                <span className="min-w-0 flex-1">
-                  <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="font-medium text-foreground">{row.label}</span>
-                    {row.required_first && !done ? (
-                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-                        Start here
-                      </span>
-                    ) : null}
-                    <span
-                      className={cn(
-                        "inline-flex items-center gap-1 text-[11px] sm:hidden",
-                        done ? "text-success" : "text-muted-foreground",
-                      )}
-                    >
-                      <span
-                        aria-hidden
-                        className={cn(
-                          "size-1.5 rounded-full",
-                          done ? "bg-success-solid" : "bg-muted-foreground/40",
-                        )}
-                      />
-                      {done ? "Connected" : "Not connected"}
-                    </span>
-                  </span>
-                  {!open && hint ? (
-                    <span className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
-                      {hint}
-                    </span>
-                  ) : null}
-                </span>
-                {done ? (
-                  <span className="hidden shrink-0 rounded-full border border-success-border bg-success-bg px-2 py-0.5 text-xs font-medium text-success sm:inline">
-                    Connected
-                  </span>
-                ) : (
-                  <span className="hidden shrink-0 rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground sm:inline">
-                    Not connected
-                  </span>
-                )}
+                <span className="min-w-0 flex-1 font-medium text-foreground">{row.label}</span>
+                {row.required_first && !done ? (
+                  <StatusBadge tone="info" dot={false}>
+                    Start here
+                  </StatusBadge>
+                ) : null}
+                <StatusBadge tone={done ? "success" : "neutral"}>
+                  {done ? "Connected" : "Not connected"}
+                </StatusBadge>
                 <ChevronDown
                   aria-hidden
                   className={cn(
@@ -425,6 +351,7 @@ export function FreeKeysWizard({
                       >
                         Open site
                         <ExternalLink aria-hidden />
+                        <span className="sr-only">(opens in a new tab)</span>
                       </a>
                     </Button>
                   </div>
@@ -439,20 +366,24 @@ export function FreeKeysWizard({
                             id={`cf-account-${row.id}`}
                             autoComplete="off"
                             spellCheck={false}
-                            placeholder="32 letters and numbers from your Cloudflare dashboard"
+                            placeholder="32 letters and numbers"
+                            aria-describedby={`cf-account-hint-${row.id}`}
                             value={draft.accountId}
                             onChange={(e) =>
                               patchDraft(row.id, { accountId: e.target.value, msg: "" })
                             }
                           />
-                          <p className="text-xs text-muted-foreground">
-                            This ID is not secret. You also need an API token, pasted below.
+                          <p
+                            id={`cf-account-hint-${row.id}`}
+                            className="text-xs text-muted-foreground"
+                          >
+                            Not secret. It is on your Cloudflare dashboard.
                           </p>
                         </div>
                       ) : null}
                       <div className="space-y-1.5">
                         <Label htmlFor={`free-secret-${row.id}`}>
-                          {row.needs_account_id ? "Paste the API token" : "Paste the key"}
+                          {row.needs_account_id ? "API token" : "Key"}
                         </Label>
                         <div className="flex flex-col gap-2 sm:flex-row">
                           <Input
@@ -460,44 +391,58 @@ export function FreeKeysWizard({
                             type="password"
                             autoComplete="off"
                             spellCheck={false}
-                            placeholder={`The key from ${row.label}`}
+                            placeholder={`Paste the key from ${row.label}`}
                             className="sm:flex-1"
                             value={draft.secret}
                             onChange={(e) => patchDraft(row.id, { secret: e.target.value, msg: "" })}
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && busy !== row.id && !writesOff) {
+                              if (e.key === "Enter" && !rowBusy && !writesOff) {
                                 void installRow(row);
                               }
                             }}
                           />
                           <Button
+                            variant={done ? "outline" : "default"}
                             onClick={() => void installRow(row)}
-                            disabled={busy === row.id || writesOff}
+                            disabled={rowBusy || writesOff}
                           >
-                            {busy === row.id ? (
+                            {rowBusy ? (
                               <>
                                 <Loader2 aria-hidden className="animate-spin" />
                                 Saving…
                               </>
                             ) : done ? (
-                              "Save another key"
+                              "Add another"
                             ) : (
                               "Save key"
                             )}
                           </Button>
                         </div>
+                        {writesOff ? (
+                          <p
+                            className={cn(
+                              "text-xs",
+                              sealed ? "text-warning" : "text-muted-foreground",
+                            )}
+                          >
+                            {lockedReason}
+                          </p>
+                        ) : null}
                       </div>
-                      <div aria-live="polite" className="space-y-1 empty:hidden">
+                      <div aria-live="polite" className="space-y-1">
                         {draft.ok ? (
                           <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-success">
                             <span>{draft.ok}</span>
                             {next ? (
                               <button
                                 type="button"
-                                className="font-medium text-foreground underline-offset-2 hover:underline"
+                                className={cn(
+                                  LINK,
+                                  "rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
+                                )}
                                 onClick={() => setOpenId(next.id)}
                               >
-                                Next: {next.label} →
+                                Next: {next.label}
                               </button>
                             ) : null}
                           </p>
@@ -511,20 +456,15 @@ export function FreeKeysWizard({
                     </div>
                   </div>
 
-                  <details className="group text-xs text-muted-foreground">
-                    <summary className="cursor-pointer select-none hover:text-foreground">
-                      Technical details
-                    </summary>
-                    <div className="mt-2 space-y-1 rounded-lg bg-muted/50 p-3">
-                      <p className={META} data-testid={`free-meta-${row.id}`}>
-                        provider={row.add_key_provider} · role=free · custody=pooled
-                      </p>
-                      <p className={META} data-testid={`free-base-${row.id}`}>
-                        base {row.default_base_url}
-                      </p>
-                      {row.notes ? <p className={META}>{row.notes}</p> : null}
-                    </div>
-                  </details>
+                  <TechnicalDetails
+                    rows={[
+                      ["Provider", row.add_key_provider],
+                      ["Role", "free"],
+                      ["Custody", "pooled"],
+                      ["Address", row.default_base_url],
+                      ["Notes", row.notes],
+                    ]}
+                  />
                 </div>
               ) : null}
             </li>
@@ -532,57 +472,73 @@ export function FreeKeysWizard({
         })}
       </ol>
 
-      <div className={CARD}>
-        <h2 className={H2}>Already have keys?</h2>
-        <p className={LEAD}>
-          Paste the contents of a .env file and OpenVault saves the AI keys it recognises. The
-          file is read in this browser, and the list never shows a full key.
-        </p>
-        <div className="mt-4">
-          <EnvTextImport disabled={writesOff} onImported={() => void refreshKeys()} />
-        </div>
-        <div className="mt-5 border-t border-border pt-4">
-          <p className="text-sm font-medium text-foreground">Models on this computer</p>
+      <div className={cn(CARD, "space-y-6")}>
+        <div>
+          <h3 className={H3}>Import a .env file</h3>
           <p className="mt-1 text-sm text-muted-foreground">
-            Let OpenVault use AI models that run on this computer (Ollama and Cortex). No online
-            account or key is needed.
+            We save the AI keys we recognise. The file stays in this browser.
           </p>
-          <Button
-            className="mt-3"
-            variant="outline"
-            size="sm"
-            onClick={() => void seedLocal()}
-            disabled={busy === "seed" || writesOff}
-          >
-            {busy === "seed" ? "Adding…" : "Add local models"}
-          </Button>
-          {seedMsg ? (
-            <p
-              role="status"
-              className={cn("mt-2 text-sm", seedMsg.ok ? "text-success" : "text-destructive")}
+          <div className="mt-3">
+            <EnvTextImport
+              disabled={writesOff}
+              disabledHint={lockedReason}
+              existingKeys={keys}
+              onImported={() => void refreshKeys()}
+            />
+          </div>
+        </div>
+        <div className="border-t border-border pt-5">
+          <h3 className={H3}>Local models</h3>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Use Ollama and Cortex on this computer. No key needed.
+          </p>
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => void seedLocal()}
+              disabled={busy.has("seed") || writesOff}
             >
-              {seedMsg.text}
-            </p>
-          ) : null}
+              {busy.has("seed") ? "Adding…" : "Add local models"}
+            </Button>
+            {writesOff ? (
+              <p className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}>
+                {lockedReason}
+              </p>
+            ) : null}
+          </div>
+          <p
+            role="status"
+            aria-live="polite"
+            className={cn(
+              "text-sm",
+              seedMsg ? ["mt-2", seedMsg.ok ? "text-success" : "text-destructive"] : "sr-only",
+            )}
+          >
+            {seedMsg?.text}
+          </p>
         </div>
       </div>
 
-      <div className="space-y-2 px-1 text-xs text-muted-foreground">
-        <p>
-          Tip: the desktop app (run <code className="text-foreground">openvault app</code>) is the
-          most reliable way to use this page. Website passwords are on the{" "}
-          <Link href="/vault" className="text-foreground underline-offset-2 hover:underline">
-            Vault page
-          </Link>
-          .
-        </p>
-        <TechnicalDetails>
-          <p className="rounded-lg bg-muted/50 p-3">
-            GitHub Models is retired, so it is not listed. Keyless providers (ones that need no
-            key) are paused for now, so they are not listed either.
+      <TechnicalDetails className="px-1">
+        <div className="space-y-2 rounded-lg bg-muted/50 p-3">
+          <p>
+            This page works best in the desktop app: run{" "}
+            <code className="text-foreground">openvault app</code>.
           </p>
-        </TechnicalDetails>
-      </div>
+          <p>
+            Website passwords are on the{" "}
+            <Link href="/vault" className={LINK}>
+              Vault page
+            </Link>
+            .
+          </p>
+          <p>
+            GitHub Models is retired, so it is not listed. Keyless providers (ones that need no
+            key) are paused, so they are not listed either.
+          </p>
+        </div>
+      </TechnicalDetails>
     </section>
   );
 }

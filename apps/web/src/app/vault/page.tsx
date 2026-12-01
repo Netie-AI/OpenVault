@@ -19,6 +19,9 @@
  * Before this browser signs in, only the seal status and unlock work from this
  * page. The key list and every other action answer 401, so the page shows the
  * sign-in box once, up front, instead of failing row by row.
+ *
+ * Each key row has one visible action picked from its state (Test, Turn on, or
+ * Replace for a rejected key); everything else lives in its More menu.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -32,6 +35,8 @@ import { Label } from "@/components/ui/label";
 import { Modal } from "@/components/ui/Modal";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { ClipDropZone } from "@/components/vault/ClipDropZone";
 import {
   deleteKey,
@@ -82,30 +87,26 @@ const TOAST_MS = 6_000;
 
 type Tone = "ok" | "error" | "info";
 type Notice = { tone: Tone; text: string; link?: { href: string; label: string } };
-type BadgeTone = "success" | "warning" | "danger" | "muted";
-type Badge = { label: string; tone: BadgeTone };
+type Badge = { label: string; tone: StatusTone };
 type GroupId = KeyRole | "other" | "old";
+/** What a row is doing right now; the busy key is `row:<id>:<kind>`. */
+type RowKind = "test" | "reveal" | "role" | "toggle" | "retire" | "delete";
 
 const GROUP_ORDER: readonly GroupId[] = [...KEY_ROLES, "other", "old"];
 
 const GROUP_INFO: Record<GroupId, { name: string; blurb: string }> = {
   ...KEY_ROLE_INFO,
-  other: { name: "Other", blurb: "Keys with a role this page does not know" },
-  old: { name: "Old keys", blurb: "Replaced or retired. OpenVault does not use them." },
+  other: { name: "Other", blurb: "Unknown role" },
+  old: { name: "Old keys", blurb: "Not in use" },
 };
 
-const BADGE_CLASS: Record<BadgeTone, string> = {
-  success: "border-success-border bg-success-bg text-success",
-  warning: "border-warning-border bg-warning-bg text-warning",
-  danger: "border-destructive/40 bg-destructive/10 text-destructive",
-  muted: "border-border text-muted-foreground",
-};
-
-const DOT_CLASS: Record<BadgeTone, string> = {
-  success: "bg-success",
-  warning: "bg-warning",
-  danger: "bg-destructive",
-  muted: "bg-muted-foreground/50",
+const ROW_BUSY_TEXT: Record<RowKind, string> = {
+  test: "Testing…",
+  reveal: "Showing…",
+  role: "Moving…",
+  toggle: "Saving…",
+  retire: "Retiring…",
+  delete: "Deleting…",
 };
 
 const TONE_CLASS: Record<Tone, string> = {
@@ -117,9 +118,9 @@ const TONE_CLASS: Record<Tone, string> = {
 const PRECHECK_BADGE: Record<PrecheckStatus, Badge> = {
   ok: { label: "Working", tone: "success" },
   auth_fail: { label: "Rejected", tone: "danger" },
-  rate_limit: { label: "Over its limit", tone: "warning" },
+  rate_limit: { label: "Limit reached", tone: "warning" },
   timeout: { label: "No answer", tone: "warning" },
-  error: { label: "Could not reach", tone: "warning" },
+  error: { label: "Unreachable", tone: "warning" },
   unknown: { label: "Not tested", tone: "muted" },
 };
 
@@ -149,7 +150,7 @@ function badgeFor(key: KeyRow): Badge {
   if (key.lifecycle === "rotated") return { label: "Replaced", tone: "muted" };
   if (key.lifecycle === "compromised") return { label: "Exposed", tone: "danger" };
   if (!key.enabled) return { label: "Off", tone: "muted" };
-  if (isProbeMismatch(key)) return { label: "Works, check model", tone: "warning" };
+  if (isProbeMismatch(key)) return { label: "Check model", tone: "warning" };
   return PRECHECK_BADGE[key.precheck_status] ?? PRECHECK_BADGE.unknown;
 }
 
@@ -178,22 +179,16 @@ function problemText(key: KeyRow, name: string): { tone: Tone; text: string } | 
   const Who = who.charAt(0).toUpperCase() + who.slice(1);
   switch (key.precheck_status) {
     case "auth_fail":
-      return {
-        tone: "error",
-        text: `${Who} did not accept this key. Check that you copied all of it, or replace it with a new one.`,
-      };
+      return { tone: "error", text: `${Who} rejected this key. Replace it with a new one.` };
     case "rate_limit":
-      return { tone: "info", text: `${Who} says this key has reached its limit for now. Try again later.` };
+      return { tone: "info", text: `${Who} says this key hit its limit. Try again later.` };
     case "timeout":
-      return { tone: "info", text: `${Who} took too long to answer. Test again in a moment.` };
+      return { tone: "info", text: `${Who} did not answer. Test again soon.` };
     case "error":
-      return {
-        tone: "error",
-        text: `Could not reach ${who} with this key. Check your internet connection, then test again.`,
-      };
+      return { tone: "error", text: `Could not reach ${who}. Check your connection, then test again.` };
     case "ok":
       return isProbeMismatch(key)
-        ? { tone: "info", text: "The key works, but the test model did not reply as expected." }
+        ? { tone: "info", text: "The key works, but the test reply was unexpected." }
         : null;
     default:
       return null;
@@ -216,17 +211,6 @@ function formatDate(seconds?: number | null): string | null {
     month: "short",
     year: "numeric",
   });
-}
-
-function StatusBadge({ badge }: { badge: Badge }) {
-  return (
-    <span
-      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-xs ${BADGE_CLASS[badge.tone]}`}
-    >
-      <span aria-hidden className={`size-1.5 rounded-full ${DOT_CLASS[badge.tone]}`} />
-      {badge.label}
-    </span>
-  );
 }
 
 function NoticeLine({
@@ -267,7 +251,8 @@ export default function VaultPage() {
   const [pageNotice, setPageNotice] = useState<Notice | null>(null);
   const [rowNotice, setRowNotice] = useState<Record<string, Notice>>({});
   const [toast, setToast] = useState<Notice | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  // Every running action, so one row finishing never clears another's busy state.
+  const [busyTags, setBusyTags] = useState<ReadonlySet<string>>(() => new Set());
   const [addOpen, setAddOpen] = useState(false);
   const [clipSecret, setClipSecret] = useState<string | null>(null);
   const [pendingRegister, setPendingRegister] = useState<RegisterIntent | null>(null);
@@ -301,6 +286,21 @@ export default function VaultPage() {
   const refreshList = useCallback(async () => {
     setKeys(await listKeys());
   }, []);
+
+  const startBusy = useCallback((tag: string) => {
+    setBusyTags((s) => new Set(s).add(tag));
+  }, []);
+
+  const endBusy = useCallback((tag: string) => {
+    setBusyTags((s) => {
+      if (!s.has(tag)) return s;
+      const next = new Set(s);
+      next.delete(tag);
+      return next;
+    });
+  }, []);
+
+  const isBusy = (tag: string): boolean => busyTags.has(tag);
 
   const showToast = useCallback((notice: Notice) => {
     setToast(notice);
@@ -355,7 +355,7 @@ export default function VaultPage() {
         if (ac.signal.aborted || wasAborted(err)) return;
         setPageNotice({
           tone: "error",
-          text: "Could not load the list of providers, so new keys cannot be added. Reload the page to try again.",
+          text: "Could not load providers, so keys cannot be added. Reload the page.",
         });
       }
     })();
@@ -500,7 +500,8 @@ export default function VaultPage() {
       hide(key.id);
       return;
     }
-    setBusy(`reveal:${key.id}`);
+    const tag = `row:${key.id}:reveal`;
+    startBusy(tag);
     noteFor(key.id, null);
     try {
       const { secret } = await revealSecret(key.id);
@@ -512,9 +513,9 @@ export default function VaultPage() {
       );
       setRevealed((r) => ({ ...r, [key.id]: secret }));
     } catch (err) {
-      noteFor(key.id, { tone: "error", text: failed(err, "Could not show this key.") });
+      noteFor(key.id, { tone: "error", text: failed(err, "Could not show this key. Try again.") });
     } finally {
-      setBusy(null);
+      endBusy(tag);
     }
   }
 
@@ -527,7 +528,7 @@ export default function VaultPage() {
     } catch {
       noteFor(key.id, {
         tone: "error",
-        text: "The browser blocked copying. Select the key and copy it yourself.",
+        text: "The browser blocked copying. Select the key and copy it.",
       });
     }
   }
@@ -548,28 +549,25 @@ export default function VaultPage() {
 
   /** Run the first test on a key that was just saved, and say how it went. */
   async function testAfterSave(id: string, savedWord: string) {
-    noteFor(id, { tone: "info", text: `${savedWord}. Testing it now…` });
+    noteFor(id, { tone: "info", text: `${savedWord}. Testing…` });
     try {
       const result = await precheckKey(id);
       const word = (PRECHECK_BADGE[result.status] ?? PRECHECK_BADGE.unknown).label.toLowerCase();
       noteFor(id, {
         tone: result.status === "ok" ? "ok" : "error",
-        text: result.status === "ok" ? `${savedWord} and tested: working.` : `${savedWord}. Test result: ${word}.`,
+        text: result.status === "ok" ? `${savedWord} and working.` : `${savedWord}. Test result: ${word}.`,
       });
       await refreshList().catch(() => undefined);
       refreshHealth(id);
     } catch (err) {
       if (needsAdminToken(err)) {
         setAdminNeeded(true);
-        noteFor(id, {
-          tone: "info",
-          text: `${savedWord}. It was not tested, because this browser is not signed in.`,
-        });
+        noteFor(id, { tone: "info", text: `${savedWord}. Sign in to test it.` });
         return;
       }
       noteFor(id, {
         tone: "info",
-        text: `${savedWord}. The test could not run: ${vaultErrorText(err, "try Test again later.")}`,
+        text: `${savedWord}, but the test did not run. ${vaultErrorText(err, "Try Test later.")}`,
       });
     }
   }
@@ -579,59 +577,62 @@ export default function VaultPage() {
     showToast({
       tone: "ok",
       text: `Saved ${created.label}.`,
-      link: { href: "/freeroute", label: "Use it in FreeRoute" },
+      link: { href: "/freeroute", label: "Open FreeRoute" },
     });
     try {
       await refreshList();
     } catch (err) {
       setPageNotice({
         tone: "error",
-        text: `The key was saved, but the list could not be refreshed. ${vaultErrorText(err, "Reload the page.")}`,
+        text: `Saved, but the list did not refresh. ${vaultErrorText(err, "Reload the page.")}`,
       });
     }
     await testAfterSave(created.id, "Saved");
   }
 
   async function testOne(key: KeyRow) {
-    setBusy(`key:${key.id}`);
+    const tag = `row:${key.id}:test`;
+    startBusy(tag);
     noteFor(key.id, null);
     try {
       const result = await precheckKey(key.id);
       const word = (PRECHECK_BADGE[result.status] ?? PRECHECK_BADGE.unknown).label.toLowerCase();
       noteFor(key.id, {
         tone: result.status === "ok" ? "ok" : "error",
-        text: `Tested just now: ${word}.`,
+        text: result.status === "ok" ? "Test passed." : `Test failed: ${word}.`,
       });
       await refreshList().catch(() => undefined);
       refreshHealth(key.id);
     } catch (err) {
-      noteFor(key.id, { tone: "error", text: failed(err, "Could not test this key.") });
+      noteFor(key.id, { tone: "error", text: failed(err, "Could not test this key. Try again.") });
     } finally {
-      setBusy(null);
+      endBusy(tag);
     }
   }
 
   async function testAll() {
-    setBusy("all");
-    setPageNotice({ tone: "info", text: "Testing every key. This can take a minute…" });
+    startBusy("all");
+    setPageNotice({ tone: "info", text: "Testing all keys…" });
     try {
       await precheckAll();
       await refreshList();
-      setPageNotice({ tone: "ok", text: "Tested every key. Each row shows its result." });
+      setPageNotice({ tone: "ok", text: "Tested all keys." });
     } catch (err) {
-      setPageNotice({ tone: "error", text: failed(err, "Could not test the keys.") });
+      setPageNotice({ tone: "error", text: failed(err, "Could not test the keys. Try again.") });
     } finally {
-      setBusy(null);
+      endBusy("all");
     }
   }
 
   async function rowAction(
     key: KeyRow,
+    kind: RowKind,
     action: () => Promise<unknown>,
     done: string,
     fallback: string,
   ) {
-    setBusy(`key:${key.id}`);
+    const tag = `row:${key.id}:${kind}`;
+    startBusy(tag);
     noteFor(key.id, null);
     hide(key.id);
     try {
@@ -641,7 +642,7 @@ export default function VaultPage() {
     } catch (err) {
       noteFor(key.id, { tone: "error", text: failed(err, fallback) });
     } finally {
-      setBusy(null);
+      endBusy(tag);
     }
   }
 
@@ -650,13 +651,20 @@ export default function VaultPage() {
     const { kind, key } = confirm;
     setConfirm(null);
     if (kind === "delete") {
-      await rowAction(key, () => deleteKey(key.id), `Deleted ${key.label}.`, "Could not delete this key.");
+      await rowAction(
+        key,
+        "delete",
+        () => deleteKey(key.id),
+        `Deleted ${key.label}.`,
+        "Could not delete this key. Try again.",
+      );
     } else {
       await rowAction(
         key,
+        "retire",
         () => revokeKey(key.id),
-        `Retired ${key.label}. It is kept under Old keys.`,
-        "Could not retire this key.",
+        `Retired ${key.label}.`,
+        "Could not retire this key. Try again.",
       );
     }
   }
@@ -664,53 +672,53 @@ export default function VaultPage() {
   async function submitRotate() {
     if (!rotateTarget || !rotateValue.trim()) return;
     const key = rotateTarget;
-    setBusy("rotate");
+    startBusy("rotate");
     setRotateError("");
     try {
       const created = await rotateKey(key.id, rotateValue.trim());
       hide(key.id);
       setRotateTarget(null);
       setRotateValue("");
-      showToast({ tone: "ok", text: `Replaced ${key.label}. The old key is kept under Old keys.` });
+      showToast({ tone: "ok", text: `Replaced ${key.label}.` });
       await refreshList().catch(() => undefined);
-      setBusy(null);
+      endBusy("rotate");
       await testAfterSave(created.id, "Replaced");
     } catch (err) {
-      setRotateError(failed(err, "Could not replace the key."));
-      setBusy(null);
+      setRotateError(failed(err, "Could not replace the key. Check it and try again."));
+      endBusy("rotate");
     }
   }
 
   async function importEnv() {
-    setBusy("env");
+    startBusy("env");
     setPageNotice(null);
     try {
       const res = await ingestEnv(false);
       setEnvCandidates([]);
       await refreshList().catch(() => undefined);
       const n = res.imported ?? 0;
-      const saved = `Saved ${plural(n, "key", "keys")} from this computer`;
-      setPageNotice({ tone: "info", text: `${saved}. Testing them now…` });
+      const saved = `Saved ${plural(n, "key", "keys")}`;
+      setPageNotice({ tone: "info", text: `${saved}. Testing…` });
       try {
         await precheckAll();
         await refreshList().catch(() => undefined);
-        setPageNotice({ tone: "ok", text: `${saved} and tested them. Each row shows its result.` });
+        setPageNotice({ tone: "ok", text: `${saved} and tested them.` });
       } catch (err) {
         setPageNotice({
           tone: "info",
           text: needsAdminToken(err)
-            ? `${saved}. They were not tested, because this browser is not signed in.`
-            : `${saved}. The test could not run: ${vaultErrorText(err, "try Test all keys later.")}`,
+            ? `${saved}. Sign in to test them.`
+            : `${saved}, but the test did not run. ${vaultErrorText(err, "Try Test all later.")}`,
         });
         if (needsAdminToken(err)) setAdminNeeded(true);
       }
     } catch (err) {
       setPageNotice({
         tone: "error",
-        text: failed(err, "Could not save the keys found on this computer."),
+        text: failed(err, "Could not save the keys found on this computer. Try again."),
       });
     } finally {
-      setBusy(null);
+      endBusy("env");
     }
   }
 
@@ -721,7 +729,7 @@ export default function VaultPage() {
         "If a different password already has the same name, that one stays where it is.",
     );
     if (!ok) return;
-    setBusy("site-passwords");
+    startBusy("site-passwords");
     setPageNotice(null);
     try {
       const result = await migrateSitePasswords();
@@ -742,7 +750,7 @@ export default function VaultPage() {
     } catch (err) {
       setPageNotice({ tone: "error", text: failed(err, "Could not move the passwords.") });
     } finally {
-      setBusy(null);
+      endBusy("site-passwords");
     }
   }
 
@@ -792,13 +800,48 @@ export default function VaultPage() {
     null;
   const envNames = Array.from(new Set(envCandidates.map((c) => nameOf(c.provider))));
 
+  // Why adding or changing keys is off. ClipDropZone shows it in place.
+  const lockedReason =
+    sealState === null
+      ? "Checking the vault…"
+      : sealState
+        ? "Unlock the vault to add or change keys."
+        : undefined;
+
+  function busyKindFor(id: string): RowKind | null {
+    const prefix = `row:${id}:`;
+    for (const tag of busyTags) {
+      if (tag.startsWith(prefix)) return tag.slice(prefix.length) as RowKind;
+    }
+    return null;
+  }
+
   /* -- Render ------------------------------------------------------------- */
 
   return (
     <PageContainer>
       <PageHeader
         title="Vault"
-        description="Your saved API keys. Add a key, check that it works, or remove one you no longer use."
+        description="Save your API keys and check that they work."
+        actions={
+          keys !== null ? (
+            <>
+              {activeKeys.length > 0 ? (
+                <Button
+                  variant="outline"
+                  onClick={() => void testAll()}
+                  disabled={isBusy("all") || vaultSealed}
+                >
+                  {isBusy("all") ? "Testing…" : "Test all"}
+                </Button>
+              ) : null}
+              <Button onClick={() => openAdd()} disabled={vaultSealed || providers.length === 0}>
+                <Plus aria-hidden />
+                Add key
+              </Button>
+            </>
+          ) : null
+        }
       />
 
       <VaultSealBar
@@ -811,8 +854,8 @@ export default function VaultPage() {
 
       {showSignIn ? (
         <AdminRequiredNotice
-          title="Sign in this browser to see your keys"
-          message="Your keys, passwords and cards show here once this browser is signed in. You sign in once and it lasts 30 days."
+          title="Sign in to see your keys"
+          message="You sign in once on this browser. It lasts 30 days."
           className="mb-5"
           onSignedIn={() => {
             setAdminNeeded(false);
@@ -824,18 +867,8 @@ export default function VaultPage() {
         />
       ) : null}
 
-      {keysLocked ? (
+      {keysLocked ? null : loadError ? (
         <div
-          data-glass
-          className="mb-5 rounded-2xl border border-dashed border-border bg-card p-6 text-center"
-        >
-          <p className="text-sm text-muted-foreground">
-            Your keys show here once this browser is signed in.
-          </p>
-        </div>
-      ) : loadError ? (
-        <div
-          data-glass
           role="alert"
           className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-destructive/40 bg-destructive/10 p-4"
         >
@@ -845,18 +878,11 @@ export default function VaultPage() {
           </Button>
         </div>
       ) : keys === null ? (
-        <div
-          data-glass
-          aria-busy
-          className="mb-5 space-y-3 rounded-2xl border border-border bg-card p-4"
-        >
-          <p className="text-sm text-muted-foreground">Loading your keys…</p>
-          <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
-          <div className="h-3 w-1/2 animate-pulse rounded bg-muted" />
-          <div className="h-3 w-3/5 animate-pulse rounded bg-muted" />
-        </div>
+        <p aria-busy className="mb-5 text-sm text-muted-foreground">
+          Loading your keys…
+        </p>
       ) : keys.length === 0 ? (
-        <div className="mb-5 space-y-4">
+        <div className="mb-5 space-y-2">
           <ClipDropZone
             hero
             onSecret={openAdd}
@@ -864,86 +890,64 @@ export default function VaultPage() {
             knownProviderIds={savableIds}
             providerNames={providerNames}
             disabled={vaultSealed}
-            disabledHint={sealState === null ? "Checking the vault…" : undefined}
+            disabledHint={lockedReason}
           />
-          <div className="flex flex-col items-center gap-2">
-            <Button onClick={() => openAdd()} disabled={vaultSealed || providers.length === 0}>
-              <Plus aria-hidden />
-              Add a key by hand
-            </Button>
-            {pendingRegister ? (
-              <p className="text-center text-xs text-muted-foreground">
-                Copy your new {pendingRegister.providerName} key from the sign-up page, then
-                paste it here.
-              </p>
-            ) : null}
-          </div>
+          {pendingRegister ? (
+            <p className="text-center text-xs text-muted-foreground">
+              Copy your new {pendingRegister.providerName} key, then paste it here.
+            </p>
+          ) : null}
         </div>
       ) : (
-        <div data-glass className="mb-5 space-y-3 rounded-2xl border border-border bg-card p-4">
+        <div className="mb-5 space-y-3">
           <div className="flex flex-wrap items-center gap-2">
-            <Button onClick={() => openAdd()} disabled={vaultSealed || providers.length === 0}>
-              <Plus aria-hidden />
-              Add key
-            </Button>
-            <Button
-              variant="outline"
-              onClick={() => void testAll()}
-              disabled={busy === "all" || activeKeys.length === 0 || vaultSealed}
-            >
-              {busy === "all" ? "Testing…" : "Test all keys"}
-            </Button>
-            <div className="flex w-full flex-wrap gap-2 text-xs sm:ml-auto sm:w-auto">
-              <span className="rounded-full border border-border px-2.5 py-1 text-muted-foreground">
-                {plural(activeKeys.length, "key", "keys")}
-              </span>
-              {working > 0 ? (
-                <span className="rounded-full border border-success-border bg-success-bg px-2.5 py-1 text-success">
-                  {working.toLocaleString()} working
-                </span>
-              ) : null}
-              {failing.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => scrollToKey(failing[0])}
-                  className="rounded-full border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-destructive hover:bg-destructive/15"
-                >
-                  {failing.length === 1
-                    ? "1 key needs attention"
-                    : `${failing.length.toLocaleString()} keys need attention`}
-                </button>
-              ) : null}
-            </div>
+            <StatusBadge tone="neutral" dot={false}>
+              {plural(activeKeys.length, "key", "keys")}
+            </StatusBadge>
+            {working > 0 ? (
+              <StatusBadge tone="success">{working.toLocaleString()} working</StatusBadge>
+            ) : null}
+            {failing.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => scrollToKey(failing[0])}
+                className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              >
+                <StatusBadge tone="danger" className="hover:opacity-80">
+                  {failing.length.toLocaleString()} need attention
+                </StatusBadge>
+              </button>
+            ) : null}
           </div>
-          {sealState === true ? (
-            <p className="text-xs text-muted-foreground">Unlock the vault above to add keys.</p>
-          ) : null}
           <ClipDropZone
             onSecret={openAdd}
             ignoreSecret={clipSecret}
             knownProviderIds={savableIds}
             providerNames={providerNames}
             disabled={vaultSealed}
-            disabledHint={sealState === null ? "Checking the vault…" : undefined}
+            disabledHint={lockedReason}
           />
         </div>
       )}
 
-      {pageNotice ? <NoticeLine notice={pageNotice} className="mb-4" /> : null}
+      <div aria-live="polite">
+        {pageNotice ? <NoticeLine notice={pageNotice} className="mb-4" /> : null}
+      </div>
 
       {envCandidates.length > 0 ? (
-        <div
-          data-glass
-          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-info-border bg-info-bg p-4"
-        >
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-info-border bg-info-bg p-4">
           <div className="min-w-0">
             <p className="text-sm font-medium text-foreground">
-              We found {plural(envCandidates.length, "key", "keys")} on this computer
+              Found {plural(envCandidates.length, "key", "keys")} on this computer
             </p>
             <p className="mt-0.5 text-sm text-muted-foreground">{envNames.join(", ")}</p>
           </div>
-          <Button onClick={() => void importEnv()} disabled={busy === "env" || vaultSealed}>
-            {busy === "env" ? "Saving…" : "Save these keys"}
+          <Button
+            variant="outline"
+            onClick={() => void importEnv()}
+            disabled={isBusy("env") || vaultSealed}
+          >
+            {isBusy("env") ? "Saving…" : "Save keys"}
           </Button>
         </div>
       ) : null}
@@ -967,10 +971,10 @@ export default function VaultPage() {
           </div>
           <Button
             onClick={() => void moveSitePasswords()}
-            disabled={busy === "site-passwords" || vaultSealed}
+            disabled={isBusy("site-passwords") || vaultSealed}
             title={vaultSealed ? "Unlock the vault first" : undefined}
           >
-            {busy === "site-passwords" ? "Moving…" : "Move to Passwords"}
+            {isBusy("site-passwords") ? "Moving…" : "Move to Passwords"}
           </Button>
         </div>
       ) : null}
@@ -983,28 +987,30 @@ export default function VaultPage() {
           const info = GROUP_INFO[group];
           return (
             <section key={group} data-glass className="rounded-2xl border border-border bg-card">
-              <button
-                type="button"
-                onClick={() => setCollapsed((c) => ({ ...c, [group]: !isCollapsed }))}
-                className={`flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left hover:bg-accent/40 ${
-                  isCollapsed ? "rounded-2xl" : "rounded-t-2xl"
-                }`}
-                aria-expanded={!isCollapsed}
-              >
-                <span
-                  aria-hidden
-                  className={`text-muted-foreground transition-transform ${isCollapsed ? "" : "rotate-90"}`}
+              <h2>
+                <button
+                  type="button"
+                  onClick={() => setCollapsed((c) => ({ ...c, [group]: !isCollapsed }))}
+                  className={`flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-left hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
+                    isCollapsed ? "rounded-2xl" : "rounded-t-2xl"
+                  }`}
+                  aria-expanded={!isCollapsed}
                 >
-                  ›
-                </span>
-                <span className="text-sm font-semibold text-foreground">{info.name}</span>
-                <span className="text-xs text-muted-foreground">{info.blurb}</span>
-                <span className="ml-auto text-xs text-muted-foreground">
-                  {group === "old"
-                    ? plural(rows.length, "key", "keys")
-                    : `${groupOk} of ${rows.length} working`}
-                </span>
-              </button>
+                  <span
+                    aria-hidden
+                    className={`text-muted-foreground transition-transform ${isCollapsed ? "" : "rotate-90"}`}
+                  >
+                    ›
+                  </span>
+                  <span className="text-sm font-semibold text-foreground">{info.name}</span>
+                  <span className="text-xs font-normal text-muted-foreground">{info.blurb}</span>
+                  <span className="ml-auto text-xs font-normal text-muted-foreground">
+                    {group === "old"
+                      ? plural(rows.length, "key", "keys")
+                      : `${groupOk} of ${rows.length} working`}
+                  </span>
+                </button>
+              </h2>
 
               {!isCollapsed ? (
                 <ul>
@@ -1016,7 +1022,7 @@ export default function VaultPage() {
                       revealedValue={revealed[key.id]}
                       notice={rowNotice[key.id]}
                       health={healthById[key.id]}
-                      busy={busy}
+                      busyKind={busyKindFor(key.id)}
                       sealed={vaultSealed}
                       onTest={() => void testOne(key)}
                       onReveal={() => void toggleReveal(key)}
@@ -1024,19 +1030,23 @@ export default function VaultPage() {
                       onRole={(role) =>
                         void rowAction(
                           key,
+                          "role",
                           () => updateKey(key.id, { role }),
-                          `${key.label} is now a ${KEY_ROLE_INFO[role].name.toLowerCase()} key.`,
-                          "Could not change the role.",
+                          `Moved ${key.label} to ${KEY_ROLE_INFO[role].name}.`,
+                          "Could not move this key. Try again.",
                         )
                       }
                       onToggleEnabled={() =>
                         void rowAction(
                           key,
+                          "toggle",
                           () => updateKey(key.id, { enabled: !key.enabled }),
                           key.enabled
-                            ? `Turned off ${key.label}. OpenVault will not use it until you turn it back on.`
+                            ? `Turned off ${key.label}. It will not be used.`
                             : `Turned on ${key.label}.`,
-                          key.enabled ? "Could not turn this key off." : "Could not turn this key on.",
+                          key.enabled
+                            ? "Could not turn this key off. Try again."
+                            : "Could not turn this key on. Try again.",
                         )
                       }
                       onReplace={() => {
@@ -1056,14 +1066,11 @@ export default function VaultPage() {
       </div>
 
       {keys !== null && !hasFreeFallback && freeSuggest ? (
-        <div
-          data-glass
-          className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning-bg p-4"
-        >
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-warning-border bg-warning-bg p-4">
           <div className="min-w-0">
-            <p className="text-sm font-medium text-foreground">No free backup key yet</p>
+            <p className="text-sm font-medium text-foreground">No free backup key</p>
             <p className="mt-0.5 text-sm text-muted-foreground">
-              Add a free {freeSuggest.name} key so chat keeps working when your paid keys fail.
+              Add a free {freeSuggest.name} key so chat works if paid keys fail.
             </p>
           </div>
           {freeSuggest.register_url ? (
@@ -1074,31 +1081,23 @@ export default function VaultPage() {
                 startRegister(freeSuggest.id, freeSuggest.name, freeSuggest.register_url as string)
               }
             >
-              Get a free {freeSuggest.name} key
+              Get free key
             </Button>
           ) : null}
         </div>
       ) : null}
 
       <details data-glass className="group mt-6 rounded-2xl border border-border bg-card">
-        <summary className="flex cursor-pointer list-none items-start gap-3 rounded-2xl px-4 py-3 hover:bg-accent/40 [&::-webkit-details-marker]:hidden">
-          <span aria-hidden className="mt-0.5 text-muted-foreground transition-transform group-open:rotate-90">
+        <summary className="flex cursor-pointer list-none items-center gap-3 rounded-2xl px-4 py-3 hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 [&::-webkit-details-marker]:hidden">
+          <span aria-hidden className="text-muted-foreground transition-transform group-open:rotate-90">
             ›
           </span>
-          <span className="min-w-0">
-            <span className="block text-sm font-medium text-foreground">
-              Import keys from a .env file
-            </span>
-            <span className="mt-0.5 block text-xs text-muted-foreground">
-              Paste the contents of a .env file. We find the keys we recognise, show them hidden,
-              and save them when you click Save.
-            </span>
-          </span>
+          <span className="text-sm font-medium text-foreground">Import from a .env file</span>
         </summary>
         <div className="border-t border-border p-4">
           <EnvTextImport
             disabled={vaultSealed}
-            disabledHint={sealState === null ? "Checking the vault…" : undefined}
+            disabledHint={lockedReason}
             existingKeys={keys ?? []}
             onImported={() => {
               void refreshList().catch(() => undefined);
@@ -1123,7 +1122,9 @@ export default function VaultPage() {
 
       <Modal
         isOpen={rotateTarget != null}
-        onClose={() => setRotateTarget(null)}
+        onClose={() => {
+          if (!isBusy("rotate")) setRotateTarget(null);
+        }}
         maxWidth="30rem"
         minWidth="min(22rem, 92vw)"
       >
@@ -1132,7 +1133,7 @@ export default function VaultPage() {
             className="space-y-4 p-1"
             onSubmit={(e) => {
               e.preventDefault();
-              if (busy !== "rotate") void submitRotate();
+              if (!isBusy("rotate")) void submitRotate();
             }}
           >
             <div>
@@ -1141,8 +1142,8 @@ export default function VaultPage() {
               </h3>
               <p className="mt-1 text-sm text-muted-foreground">
                 Paste the new key from{" "}
-                {providerInSentence(rotateTarget.provider, nameOf(rotateTarget.provider))}.
-                OpenVault switches to it and keeps the old key under Old keys.
+                {providerInSentence(rotateTarget.provider, nameOf(rotateTarget.provider))}. The
+                old one moves to Old keys.
               </p>
             </div>
             <div className="space-y-1.5">
@@ -1164,11 +1165,16 @@ export default function VaultPage() {
               </p>
             ) : null}
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="ghost" onClick={() => setRotateTarget(null)}>
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={isBusy("rotate")}
+                onClick={() => setRotateTarget(null)}
+              >
                 Cancel
               </Button>
-              <Button type="submit" disabled={busy === "rotate" || !rotateValue.trim()}>
-                {busy === "rotate" ? "Replacing…" : "Replace key"}
+              <Button type="submit" disabled={isBusy("rotate") || !rotateValue.trim()}>
+                {isBusy("rotate") ? "Replacing…" : "Replace key"}
               </Button>
             </div>
           </form>
@@ -1188,11 +1194,11 @@ export default function VaultPage() {
             </h3>
             <p className="text-sm text-muted-foreground">
               {confirm.kind === "delete"
-                ? "This removes the key from OpenVault for good. You cannot undo this."
-                : "OpenVault stops using this key and keeps it under Old keys as a record. You cannot undo this."}{" "}
-              The key itself keeps working at{" "}
+                ? "OpenVault removes it for good."
+                : "OpenVault stops using it and moves it to Old keys."}{" "}
+              You cannot undo this. The key still works at{" "}
               {providerInSentence(confirm.key.provider, nameOf(confirm.key.provider))} until you
-              delete it on their website.
+              delete it there.
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setConfirm(null)}>
@@ -1229,7 +1235,7 @@ function KeyRowItem({
   revealedValue,
   notice,
   health,
-  busy,
+  busyKind,
   sealed,
   onTest,
   onReveal,
@@ -1245,7 +1251,7 @@ function KeyRowItem({
   revealedValue?: string;
   notice?: Notice;
   health?: KeyHealth;
-  busy: string | null;
+  busyKind: RowKind | null;
   sealed: boolean;
   onTest: () => void;
   onReveal: () => void;
@@ -1257,40 +1263,61 @@ function KeyRowItem({
   onDelete: () => void;
 }) {
   const active = isActive(row);
-  const rowBusy = busy === `key:${row.id}`;
-  const revealBusy = busy === `reveal:${row.id}`;
+  const rowBusy = busyKind !== null;
+  const off = sealed || rowBusy;
   const problem = problemText(row, providerName);
   const added = formatDate(row.created_at);
   const tested = formatDate(row.last_precheck_at);
-  const knownRole = (KEY_ROLES as readonly string[]).includes(row.role);
 
-  const menu: MenuAction[] = active
-    ? [
-        { id: "replace", label: "Replace key…", disabled: sealed || rowBusy, onClick: onReplace },
-        {
-          id: "toggle",
-          label: row.enabled ? "Turn off" : "Turn on",
-          disabled: sealed || rowBusy,
-          onClick: onToggleEnabled,
-        },
-        { id: "retire", label: "Retire…", disabled: sealed || rowBusy, onClick: onRetire },
-        {
-          id: "delete",
-          label: "Delete…",
-          variant: "danger",
-          disabled: sealed || rowBusy,
-          onClick: onDelete,
-        },
-      ]
-    : [
-        {
-          id: "delete",
-          label: "Delete…",
-          variant: "danger",
-          disabled: sealed || rowBusy,
-          onClick: onDelete,
-        },
-      ];
+  // One visible action, chosen from what the key needs next.
+  const primary: { kind: "test" | "toggle" | "replace"; label: string; onClick: () => void } | null =
+    !active
+      ? null
+      : !row.enabled
+        ? { kind: "toggle", label: "Turn on", onClick: onToggleEnabled }
+        : row.precheck_status === "auth_fail"
+          ? { kind: "replace", label: "Replace", onClick: onReplace }
+          : { kind: "test", label: "Test", onClick: onTest };
+
+  const menu: MenuAction[] = [];
+  if (!revealedValue) {
+    menu.push({ id: "reveal", label: "Show key", disabled: off, onClick: onReveal });
+  }
+  if (active) {
+    if (row.enabled && primary?.kind !== "test") {
+      menu.push({ id: "test", label: "Test", disabled: off, onClick: onTest });
+    }
+    if (menu.length > 0) menu[menu.length - 1].divider = true;
+    const moves = KEY_ROLES.filter((r) => r !== row.role);
+    moves.forEach((r, i) =>
+      menu.push({
+        id: `role-${r}`,
+        label: `Move to ${KEY_ROLE_INFO[r].name}`,
+        disabled: off,
+        onClick: () => onRole(r),
+        divider: i === moves.length - 1,
+      }),
+    );
+    if (primary?.kind !== "replace") {
+      menu.push({ id: "replace", label: "Replace…", disabled: off, onClick: onReplace });
+    }
+    if (primary?.kind !== "toggle") {
+      menu.push({ id: "toggle", label: "Turn off", disabled: off, onClick: onToggleEnabled });
+    }
+    menu.push({ id: "retire", label: "Retire…", disabled: off, onClick: onRetire });
+  } else if (menu.length > 0) {
+    menu[menu.length - 1].divider = true;
+  }
+  menu.push({ id: "delete", label: "Delete…", variant: "danger", disabled: off, onClick: onDelete });
+
+  const busyText = busyKind
+    ? busyKind === "toggle"
+      ? row.enabled
+        ? "Turning off…"
+        : "Turning on…"
+      : ROW_BUSY_TEXT[busyKind]
+    : null;
+  const busyLine = busyKind && busyKind !== primary?.kind ? busyText : null;
 
   return (
     <li id={`vault-key-${row.id}`} className="border-t border-border px-4 py-3">
@@ -1298,32 +1325,29 @@ function KeyRowItem({
         <div className="min-w-0 flex-1 basis-56">
           <div className="flex flex-wrap items-center gap-2">
             <p className="break-words text-sm font-medium text-foreground">{row.label}</p>
-            <StatusBadge badge={badgeFor(row)} />
+            <StatusBadge tone={badgeFor(row).tone}>{badgeFor(row).label}</StatusBadge>
           </div>
-          <p className="mt-0.5 text-xs text-muted-foreground">
-            {providerName}
-            {added ? ` · Added ${added}` : ""}
+          <p className="mt-0.5 flex flex-wrap gap-x-3 text-xs text-muted-foreground">
+            <span>{providerName}</span>
+            {revealedValue ? null : (
+              <span className="break-all font-mono">{row.masked_secret || "••••••••"}</span>
+            )}
           </p>
 
           {revealedValue ? (
             <div className="mt-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
               <p className="break-all font-mono text-xs text-foreground">{revealedValue}</p>
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                <button
-                  type="button"
-                  className="font-medium text-foreground underline-offset-2 hover:underline"
-                  onClick={onCopy}
-                >
+              <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onCopy}>
                   Copy
-                </button>
-                <span>Hidden again in 15 seconds.</span>
+                </Button>
+                <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={onReveal}>
+                  Hide
+                </Button>
+                <span>Hides in 15 seconds.</span>
               </div>
             </div>
-          ) : (
-            <p className="mt-0.5 break-all font-mono text-xs text-muted-foreground">
-              {row.masked_secret || "••••••••"}
-            </p>
-          )}
+          ) : null}
 
           {problem ? (
             <p className={`mt-1 text-xs ${TONE_CLASS[problem.tone]}`}>{problem.text}</p>
@@ -1337,76 +1361,38 @@ function KeyRowItem({
             />
           ) : null}
 
-          {notice ? <NoticeLine notice={notice} className="mt-1.5" small /> : null}
+          <div aria-live="polite">
+            {busyLine ? (
+              <p className="mt-1.5 text-xs text-muted-foreground">{busyLine}</p>
+            ) : notice ? (
+              <NoticeLine notice={notice} className="mt-1.5" small />
+            ) : null}
+          </div>
 
-          <details className="mt-1.5 text-[11px] text-muted-foreground">
-            <summary className="w-fit cursor-pointer select-none">Technical details</summary>
-            <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 break-all">
-              <dt>Provider</dt>
-              <dd>{row.provider}</dd>
-              <dt>Key id</dt>
-              <dd className="font-mono">{row.id}</dd>
-              <dt>Role</dt>
-              <dd>{row.role}</dd>
-              {row.base_url ? (
-                <>
-                  <dt>Address</dt>
-                  <dd>{row.base_url}</dd>
-                </>
-              ) : null}
-              {tested ? (
-                <>
-                  <dt>Last test</dt>
-                  <dd>{tested}</dd>
-                </>
-              ) : null}
-              {row.last_latency_ms != null ? (
-                <>
-                  <dt>Answer time</dt>
-                  <dd>{Math.round(row.last_latency_ms)} ms</dd>
-                </>
-              ) : null}
-              {row.last_error ? (
-                <>
-                  <dt>Last message</dt>
-                  <dd>{row.last_error}</dd>
-                </>
-              ) : null}
-            </dl>
-          </details>
+          <TechnicalDetails
+            className="mt-1.5"
+            rows={[
+              ["Provider id", row.provider],
+              ["Key id", row.id],
+              ["Role", row.role],
+              ["Address", row.base_url],
+              ["Added", added],
+              ["Last test", tested],
+              [
+                "Answer time",
+                row.last_latency_ms != null ? `${Math.round(row.last_latency_ms)} ms` : null,
+              ],
+              ["Last message", row.last_error],
+            ]}
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {active ? (
-            <select
-              aria-label={`Role for ${row.label}`}
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-              value={knownRole ? row.role : "__other"}
-              onChange={(e) => {
-                if (e.target.value !== "__other") onRole(e.target.value as KeyRole);
-              }}
-              disabled={rowBusy || sealed}
-            >
-              {!knownRole ? (
-                <option value="__other" disabled>
-                  Other
-                </option>
-              ) : null}
-              {KEY_ROLES.map((r) => (
-                <option key={r} value={r}>
-                  {KEY_ROLE_INFO[r].name}
-                </option>
-              ))}
-            </select>
-          ) : null}
-          {active && row.enabled ? (
-            <Button variant="outline" size="sm" disabled={rowBusy || sealed} onClick={onTest}>
-              {rowBusy ? "Working…" : "Test"}
+          {primary ? (
+            <Button variant="outline" size="sm" disabled={off} onClick={primary.onClick}>
+              {busyKind === primary.kind ? busyText : primary.label}
             </Button>
           ) : null}
-          <Button variant="ghost" size="sm" disabled={revealBusy || sealed} onClick={onReveal}>
-            {revealBusy ? "Showing…" : revealedValue ? "Hide" : "Show"}
-          </Button>
           <DropdownMenu
             actions={menu}
             trigger={
