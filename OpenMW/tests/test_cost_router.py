@@ -221,7 +221,7 @@ def test_new_roles_are_route_roles_with_shipped_free_hops() -> None:
     assert policy.ask_usd is None
 
 
-@pytest.mark.parametrize("bad", ["sql_heavy", "plan2", "Codegen", "light", "escalate"])
+@pytest.mark.parametrize("bad", ["sql_heavy", "plan2", "Codegen", "light", "Escalate"])
 def test_unknown_roles_stay_a_named_422(vault: KeyVault, bad: str, flag_on: None) -> None:
     _key(vault, "groq")
     rec = _Recorder()
