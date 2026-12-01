@@ -37,9 +37,7 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FastAPI:
     monkeypatch.setenv("CORTEX_URL", _CORTEX)
     monkeypatch.delenv("OPENVAULT_REQUIRE_API_KEY", raising=False)
     vault = KeyVault(db_path=home / "keys.db", seal=Seal(Fernet.generate_key()))
-    return create_app(
-        vault=vault, mock_health=True, enable_precheck_loop=False, cortex_url=_CORTEX
-    )
+    return create_app(vault=vault, mock_health=True, enable_precheck_loop=False, cortex_url=_CORTEX)
 
 
 @contextmanager
@@ -167,8 +165,7 @@ def test_mesh_config_needs_loopback_and_admin(app: FastAPI) -> None:
     with _no_admin():
         assert client.put("/api/local/mesh/config", json=body).status_code == 401
         assert (
-            remote.put("/api/local/mesh/config", json=body, headers=key_headers).status_code
-            == 401
+            remote.put("/api/local/mesh/config", json=body, headers=key_headers).status_code == 401
         )
     both = {**key_headers, **admin_headers()}
     assert remote.put("/api/local/mesh/config", json=body, headers=both).status_code == 403
