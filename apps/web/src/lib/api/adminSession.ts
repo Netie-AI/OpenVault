@@ -19,6 +19,10 @@ const ADMIN_ROOTS: readonly string[] = [
   "/keys",
 ];
 
+/** PR #210: exact admin-only mesh routes (handshake decide, mesh config). */
+const MESH_ADMIN_EXACT: readonly string[] = ["/api/local/mesh/config"];
+const HANDSHAKE_DECIDE = /^\/api\/local\/handshake\/[^/]+\/decide$/;
+
 const ACCOUNT_KEY = /^\/api\/accounts\/[^/]+\/(?:keys|cortex-key)(?:\/|$)/;
 
 /** Strip a query string. A full URL is not an admin path. */
@@ -28,6 +32,7 @@ export function pathNeedsAdmin(path: string): boolean {
   for (const root of ADMIN_ROOTS) {
     if (bare === root || bare.startsWith(`${root}/`)) return true;
   }
+  if (MESH_ADMIN_EXACT.includes(bare) || HANDSHAKE_DECIDE.test(bare)) return true;
   return ACCOUNT_KEY.test(bare);
 }
 

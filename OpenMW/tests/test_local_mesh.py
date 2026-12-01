@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from openmw.openvault.app import create_app
 from openmw.openvault.mesh import local_mesh as mesh
+from openmw.openvault.vault.admin_token import admin_headers
 from openmw.openvault.vault.crypto import Seal
 from openmw.openvault.vault.store import KeyVault
 
@@ -47,10 +48,24 @@ def test_mesh_status_and_connect_pack(client: TestClient) -> None:
     assert pack["netie_kb"]["base_url"].endswith("8030")
 
 
-def test_handshake_auto_approve_openide_and_invoke(client: TestClient) -> None:
-    hs = client.post(
-        "/api/local/handshake",
-        json={
+def _approve(client: TestClient, payload: dict[str, object]) -> dict[str, object]:
+    """Announce, then approve as the operator (OpenVault#189)."""
+    hs = client.post("/api/local/handshake", json=payload)
+    assert hs.status_code == 200
+    assert hs.json()["handshake"]["status"] == "pending"
+    req_id = hs.json()["handshake"]["request_id"]
+    decided = client.post(
+        f"/api/local/handshake/{req_id}/decide", json={"approve": True}, headers=admin_headers()
+    )
+    assert decided.status_code == 200
+    assert decided.json()["handshake"]["status"] == "approved"
+    return dict(decided.json())
+
+
+def test_handshake_operator_approves_openide_and_invoke(client: TestClient) -> None:
+    out = _approve(
+        client,
+        {
             "peer_kind": "openide",
             "name": "FreeIDE test",
             "base_url": "http://127.0.0.1:5100",
@@ -58,22 +73,16 @@ def test_handshake_auto_approve_openide_and_invoke(client: TestClient) -> None:
             "auto_approve": True,
         },
     )
-    assert hs.status_code == 200
-    assert hs.json()["handshake"]["status"] == "approved"
-    assert hs.json()["peer"]["approved"] is True
-
-    cortex = client.post(
-        "/api/local/handshake",
-        json={
+    assert out["peer"]["approved"] is True  # type: ignore[index]
+    _approve(
+        client,
+        {
             "peer_kind": "cortex",
             "name": "Cortex test",
             "base_url": "http://127.0.0.1:8000",
             "capabilities": ["engines"],
-            "auto_approve": True,
         },
     )
-    assert cortex.status_code == 200
-    assert cortex.json()["handshake"]["status"] == "approved"
 
     inv = client.post(
         "/api/freeide/invoke",
@@ -106,9 +115,11 @@ def test_handshake_decide_reject(client: TestClient) -> None:
     decided = client.post(
         f"/api/local/handshake/{req_id}/decide",
         json={"approve": False, "note": "not local"},
+        headers=admin_headers(),
     )
     assert decided.status_code == 200
     assert decided.json()["handshake"]["status"] == "rejected"
+    assert decided.json()["peer"] is None
 
 
 def test_connect_pack_hides_rust_auth_ui_when_offline(

@@ -82,20 +82,12 @@ for ($i = 0; $i -lt 40; $i++) {
 }
 if (-not $ok) { throw "OpenVault did not become healthy on :5000" }
 
-Write-Host "==> Approving Cortex + FreeIDE on mesh" -ForegroundColor Cyan
-Invoke-RestMethod -Method PUT -Uri "http://127.0.0.1:5000/api/local/mesh/config" -ContentType "application/json" -Body (@{
-  auto_approve_loopback = $true
-  cortex_url = $CortexUrl
-  openide_url = $OpenIdeUrl
-  rust_console_url = "http://127.0.0.1:5055"
-} | ConvertTo-Json) | Out-Null
-
+Write-Host "==> Registering Cortex on mesh (URLs seeded by OpenVault startup flags; peer stays pending until approved)" -ForegroundColor Cyan
 Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:5000/api/local/handshake" -ContentType "application/json" -Body (@{
   peer_kind = "cortex"
   name = "Cortex Netie Engine"
   base_url = $CortexUrl
   capabilities = @("engines", "models", "deploy")
-  auto_approve = $true
 } | ConvertTo-Json) | Out-Null
 
 Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:5000/api/local/handshake" -ContentType "application/json" -Body (@{
@@ -103,7 +95,6 @@ Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:5000/api/local/handshake" 
   name = "FreeIDE local"
   base_url = $OpenIdeUrl
   capabilities = @("signin", "passkey", "editor")
-  auto_approve = $true
 } | ConvertTo-Json) | Out-Null
 
 $pack = Invoke-RestMethod -Method POST -Uri "http://127.0.0.1:5000/api/local/connect-pack"

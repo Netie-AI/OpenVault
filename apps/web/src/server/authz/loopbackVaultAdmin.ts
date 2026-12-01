@@ -80,6 +80,16 @@ const CONSOLE_ROOTS: readonly string[] = [
 const CONSOLE_EXACT: readonly string[] = ["/api/ship/github/pat"];
 
 /**
+ * Console admin writes matched by exact method and path (PR #210). Reads of
+ * these paths and every sibling under /api/local stay on the read rule or none.
+ */
+const HANDSHAKE_DECIDE = /^\/api\/local\/handshake\/[^/]+\/decide$/;
+function isConsoleWriteRoute(verb: string, bare: string): boolean {
+  if (verb === "POST" && HANDSHAKE_DECIDE.test(bare)) return true;
+  return verb === "PUT" && bare === "/api/local/mesh/config";
+}
+
+/**
  * Backend GETs that answer with no credential (READY-02). Mirrors
  * PUBLIC_READ_ALLOWLIST in OpenMW/openmw/openvault/vault/http_guard.py, exact
  * paths only. The admin file is never attached to them.
@@ -255,6 +265,7 @@ export function isGatedBackendRead(pathname: string): boolean {
 export function isLoopbackConsoleWrite(method: string, pathname: string): boolean {
   const verb = method.toUpperCase();
   if (verb === "POST" && vaultBackendPath(pathname) === PROVIDER_CARDS_ROUTE) return true;
+  if (isConsoleWriteRoute(verb, vaultBackendPath(pathname))) return true;
   return CONSOLE_WRITE_METHODS.has(verb) && isConsoleAdminPath(pathname);
 }
 

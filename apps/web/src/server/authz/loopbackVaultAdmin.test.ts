@@ -122,6 +122,51 @@ function assertTokenNowhere(res: Response, token: string): void {
   }
 }
 
+test("handshake decide POST and mesh config PUT are console writes; nothing near them is", () => {
+  for (const [method, route] of [
+    ["POST", "/ov-api/api/local/handshake/abc/decide"],
+    ["POST", "/ov-api/api/local/handshake/abc/decide/"],
+    ["PUT", "/ov-api/api/local/mesh/config"],
+  ]) {
+    assert.equal(isLoopbackConsoleWrite(method, route), true, `${method} ${route}`);
+  }
+  for (const [method, route] of [
+    ["POST", "/ov-api/api/local/handshake"],
+    ["GET", "/ov-api/api/local/handshake/abc/decide"],
+    ["GET", "/ov-api/api/local/mesh/config"],
+    ["POST", "/ov-api/api/local/mesh/config"],
+    ["PUT", "/ov-api/api/local/handshake/abc/decide"],
+    ["POST", "/ov-api/api/local/handshake/x/decide/extra"],
+    ["POST", "/ov-api/api/local/handshake/a/b/decide"],
+    ["PUT", "/ov-api/api/local/mesh"],
+  ]) {
+    assert.equal(isLoopbackConsoleWrite(method, route), false, `${method} ${route}`);
+  }
+  const ok = {
+    urlHost: "127.0.0.1",
+    hostHeader: "127.0.0.1:3010",
+    origin: "http://127.0.0.1:3010",
+    fetchSite: "same-origin",
+    session: session(),
+  };
+  assert.equal(
+    loopbackAdminAllowed({ ...ok, method: "POST", pathname: "/ov-api/api/local/handshake/abc/decide" }),
+    true,
+  );
+  assert.equal(
+    loopbackAdminAllowed({ ...ok, method: "PUT", pathname: "/ov-api/api/local/mesh/config" }),
+    true,
+  );
+  assert.equal(
+    loopbackAdminAllowed({ ...ok, origin: "http://evil.example", method: "PUT", pathname: "/ov-api/api/local/mesh/config" }),
+    false,
+  );
+  assert.equal(
+    loopbackAdminAllowed({ ...ok, method: "POST", pathname: "/ov-api/api/local/handshake" }),
+    false,
+  );
+});
+
 test("bootstrap paths are exact", () => {
   assert.equal(vaultBackendPath("/ov-api/api/vault/status"), "/api/vault/status");
   assert.equal(vaultBackendPath("/ov-api/api/../api/keys"), "");

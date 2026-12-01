@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from openmw.openvault.paths import ensure_home
+from openmw.openvault.peers_io import mesh_lock, operator_url, read_text
 from openmw.openvault.ship.gate import GateAction, GateDecision, check_gate
 from openmw.openvault.vault.fallback import FallbackManager
 from openmw.openvault.vault.store import KeyVault
@@ -123,7 +124,8 @@ def _netie_kb_base_url() -> str:
 def _default_mesh() -> _MeshRecord:
     """Same four peers a missing mesh file produces, without writing the file."""
     ov_port = int(os.environ.get("OPENVAULT_PORT", "5000"))
-    openide = os.environ.get("OPENIDE_URL", "http://127.0.0.1:8765")
+    # The running app's own URLs win over the env, as in local_mesh (#189).
+    openide = operator_url("openide") or os.environ.get("OPENIDE_URL", "http://127.0.0.1:8765")
     rust = os.environ.get("OPENVAULT_RUST_URL", "http://127.0.0.1:5055")
     now = time.time()
     state = _MeshRecord()
@@ -139,7 +141,7 @@ def _default_mesh() -> _MeshRecord:
     state.peers["cortex"] = _PeerRecord(
         kind="cortex",
         name="Cortex / Netie Engine",
-        base_url=_cortex_base_url(),
+        base_url=operator_url("cortex") or _cortex_base_url(),
         status="unknown",
     )
     state.peers["openide"] = _PeerRecord(
@@ -160,16 +162,28 @@ def _default_mesh() -> _MeshRecord:
 def _load_mesh_view() -> _MeshRecord:
     """Read peer fields already on disk. A missing file stays the default view."""
     path = ensure_home() / _MESH_FILE
-    if not path.is_file():
-        return _default_mesh()
-    raw: Any = json.loads(path.read_text(encoding="utf-8"))
+    # Under the mesh lock: on Windows an open reader makes an operator's save
+    # fail, and a read during a replace can fail too.
+    with mesh_lock():
+        if not path.is_file():
+            return _default_mesh()
+        raw: Any = json.loads(read_text(path))
     state = _MeshRecord(updated_at=float(raw.get("updated_at", time.time())))
     for key, row in raw.get("peers", {}).items():
         state.peers[str(key)] = _PeerRecord(**row)
     base = _default_mesh()
+    if int(raw.get("schema") or 1) < 2:
+        # A file from before OpenVault#189, not yet migrated by local_mesh:
+        # an approval there may have come from any unauthenticated handshake.
+        for kind, peer in state.peers.items():
+            seeded = base.peers.get(kind)
+            if seeded is None or peer.base_url.rstrip("/") != seeded.base_url.rstrip("/"):
+                peer.approved = False
     for kind, peer in base.peers.items():
         if kind not in state.peers:
             state.peers[kind] = peer
+    # The self URL is this process, never what a file says.
+    state.peers["openvault"] = base.peers["openvault"]
     return state
 
 
@@ -207,8 +221,16 @@ def _peer(state: _MeshRecord, kind: str) -> _PeerRecord | None:
 
 
 def _peer_url(state: _MeshRecord, kind: str, fallback: str = "") -> str:
+    """An approved peer's URL, else the operator's env default (OpenVault#189).
+
+    A peer that is on disk but not approved is never advertised: an old
+    unauthenticated handshake could have written it.
+    """
     peer = _peer(state, kind)
-    return (peer.base_url if peer is not None else "") or fallback
+    if peer is not None and peer.approved and peer.base_url:
+        return peer.base_url
+    seeded = _default_mesh().peers.get(kind)
+    return (seeded.base_url if seeded is not None else "") or fallback
 
 
 def _peer_reachable(state: _MeshRecord, kind: str) -> bool | None:
@@ -309,7 +331,7 @@ def build_registry(
                 id=f"component.{peer_kind}",
                 label=display.get(peer_kind, peer.name or peer_kind),
                 owner=peer_kind,
-                base_url=peer.base_url,
+                base_url=_peer_url(mesh, peer_kind),
                 detail=peer.detail or f"mesh peer, status={peer.status}",
                 reachable=_peer_reachable(mesh, peer_kind),
                 meta={"approved": peer.approved, "status": peer.status},
@@ -598,7 +620,7 @@ def uptime_payload(
             {
                 "id": peer_kind,
                 "label": peer.name or peer_kind,
-                "base_url": peer.base_url,
+                "base_url": _peer_url(mesh, peer_kind),
                 "up": up,
                 "status": peer.status,
                 "last_seen": peer.last_seen,

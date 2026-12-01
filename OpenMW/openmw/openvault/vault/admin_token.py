@@ -38,6 +38,9 @@ _ADMIN_ROOTS: tuple[str, ...] = (
     "/keys",
 )
 _ACCOUNT_KEY = re.compile(r"^/api/accounts/[^/]+/(?:keys|cortex-key)(?:/|$)")
+#: OpenVault#189: the writes that set which URL a mesh peer is advertised at.
+#: POST /api/local/handshake stays a loopback request (it never writes a peer).
+_MESH_ADMIN = re.compile(r"^/api/local/(?:mesh/config|handshake/[^/]+/decide)/?$")
 
 
 def admin_token_path() -> Path:
@@ -71,7 +74,7 @@ def path_needs_admin(path: str) -> bool:
     for root in _ADMIN_ROOTS:
         if path == root or path.startswith(root + "/"):
             return True
-    return _ACCOUNT_KEY.match(path) is not None
+    return _ACCOUNT_KEY.match(path) is not None or _MESH_ADMIN.match(path) is not None
 
 
 def ensure_admin_token() -> str:

@@ -103,18 +103,15 @@ if [[ "$ok" != "1" ]]; then
   exit 1
 fi
 
-echo "==> Approving Cortex + OpenIDE on the mesh"
-curl -sf -X PUT "$OV_URL/api/local/mesh/config" \
-  -H 'Content-Type: application/json' \
-  -d "{\"auto_approve_loopback\":true,\"cortex_url\":\"$CORTEX_URL\",\"openide_url\":\"$OPENIDE_URL\",\"rust_console_url\":\"$RUST_CONSOLE_URL\"}" >/dev/null
+echo "==> Registering Cortex + OpenIDE on the mesh (URLs seeded by OpenVault startup flags)"
 
 curl -sf -X POST "$OV_URL/api/local/handshake" \
   -H 'Content-Type: application/json' \
-  -d "{\"peer_kind\":\"cortex\",\"name\":\"Cortex Netie Engine\",\"base_url\":\"$CORTEX_URL\",\"capabilities\":[\"engines\",\"models\",\"deploy\"],\"auto_approve\":true}" >/dev/null
+  -d "{\"peer_kind\":\"cortex\",\"name\":\"Cortex Netie Engine\",\"base_url\":\"$CORTEX_URL\",\"capabilities\":[\"engines\",\"models\",\"deploy\"]}" >/dev/null
 
 curl -sf -X POST "$OV_URL/api/local/handshake" \
   -H 'Content-Type: application/json' \
-  -d "{\"peer_kind\":\"openide\",\"name\":\"AirGPT OpenIDE\",\"base_url\":\"$OPENIDE_URL\",\"capabilities\":[\"signin\",\"passkey\",\"editor\"],\"auto_approve\":true}" >/dev/null
+  -d "{\"peer_kind\":\"openide\",\"name\":\"AirGPT OpenIDE\",\"base_url\":\"$OPENIDE_URL\",\"capabilities\":[\"signin\",\"passkey\",\"editor\"]}" >/dev/null
 
 curl -sf -X POST "$OV_URL/api/local/connect-pack" >"$OPENVAULT_HOME/connect_pack.json"
 
