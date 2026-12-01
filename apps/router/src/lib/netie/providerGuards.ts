@@ -610,7 +610,9 @@ export async function resolveConnectionApiKey(
     (typeof psd.baseUrl === "string" && psd.baseUrl) ||
     getRegistryEntry(connection.provider)?.baseUrl ||
     null;
-  return resolveProviderApiKey(connection.provider, { baseUrl });
+  // The whole psd goes along: modelsUrl, graphqlEndpoint, quotaEndpoint and the
+  // other URL_STEERING_PSD_FIELDS decide where the key is sent, not only baseUrl.
+  return resolveProviderApiKey(connection.provider, { baseUrl, providerSpecificData: psd });
 }
 
 /**

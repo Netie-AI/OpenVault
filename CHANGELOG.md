@@ -2,6 +2,10 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-01 - Forks: a pooled key no longer leaves through modelsUrl and the other URL fields (DR-0018, Refs #99)
+
+- FreeRoute releases a provider's pooled key only when every `providerSpecificData` field that steers a request is absent or on an origin the provider registry lists for that provider: `baseUrl`, `modelsUrl`, `graphqlEndpoint`, `quotaEndpoint`, `host`, `arkPlanBaseUrl`, `gheUrl`, `copilotApiUrl`, `copilotProxyUrl`, `codexAppServerUrl`, `tokenEndpoint`, `token_endpoint`, `anthropicBaseUrl` (`URL_STEERING_PSD_FIELDS` in `keyvault.ts`). Otherwise no key and no reveal. Before, a foreign `modelsUrl` plus a key test sent `Authorization: Bearer <vault key>` off the machine. A key bound in OpenVault to a gateway URL may also go to that gateway's origin, nowhere else.
+
 ## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
 
 - A paid hop with no `daily_usd` or `monthly_usd` on the vault key or the caller is 402 `paid_default` (`reason: budget_exceeded`), including when the request omits `role`. Before, that request took the pool walk and the hop served with no ceiling. Cap numbers are unchanged. A key that has a cap still serves while it is under that cap.

@@ -1100,6 +1100,9 @@ async function materializeConnection(
             (typeof providerSpecificData.baseUrl === "string" && providerSpecificData.baseUrl) ||
             getRegistryEntry(connection.provider)?.baseUrl ||
             null,
+          // Every URL-steering field (modelsUrl, quotaEndpoint, ...) must be on
+          // the provider's own origin too, or no key is released.
+          providerSpecificData,
         })
       : null;
   return {

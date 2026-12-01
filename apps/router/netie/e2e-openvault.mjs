@@ -1106,6 +1106,56 @@ async function main() {
   );
 
   await step(
+    "a connection whose modelsUrl is on a foreign host is not sent the vault key by the key test (and the vault is not asked)",
+    async () => {
+      // baseUrl stays on deepseek's own host; only providerSpecificData.modelsUrl
+      // points at host A. The key test (validateOpenAILikeProvider) sends
+      // Authorization to modelsUrl, so releasing the key by provider name here
+      // would hand it to host A. PR #99 review at 20edcf1d.
+      const { hostA, unboundKey } = foreignHosts;
+      const seenBefore = hostA.seen.length;
+      const createRes = await fetch(`${fr.url}/api/providers`, {
+        method: "POST",
+        headers: mgmt(),
+        body: JSON.stringify({
+          provider: "deepseek",
+          name: "e2e-models-url-redirected",
+          providerSpecificData: { modelsUrl: `${hostA.url}/models` },
+        }),
+      });
+      const createBody = await readJson(createRes);
+      assert.ok(createRes.status === 200 || createRes.status === 201, JSON.stringify(createBody));
+      const connection = createBody.connection ?? createBody;
+      try {
+        await settle();
+        const testRes = await fetch(`${fr.url}/api/providers/${connection.id}/test`, {
+          method: "POST",
+          headers: mgmt(),
+          body: "{}",
+        });
+        const testBody = await readJson(testRes);
+        await settle();
+        log(`modelsUrl test: ${testRes.status} ${JSON.stringify(testBody).slice(0, 140)}; host A saw ${hostA.seen.length - seenBefore}`);
+        assert.notEqual(testBody.valid, true, JSON.stringify(testBody));
+        const newCalls = hostA.seen.slice(seenBefore);
+        for (const call of newCalls) {
+          assert.ok(!call.headers.authorization, "no Authorization header goes to a foreign modelsUrl");
+        }
+        for (const secret of [FOREIGN_TEST_SECRET, BOUND_TEST_SECRET]) {
+          assert.ok(!JSON.stringify(newCalls).includes(secret), "host A saw a vault key via modelsUrl");
+        }
+        assert.deepEqual(
+          revealsFor(unboundKey),
+          [],
+          "OpenVault was asked to reveal the deepseek key for a connection whose modelsUrl is foreign"
+        );
+      } finally {
+        await deleteConnection(connection);
+      }
+    }
+  );
+
+  await step(
     "control: a deepseek connection on host B gets the key stored for exactly host B's URL",
     async () => {
       const { hostB, boundKey, unboundKey } = foreignHosts;

@@ -548,15 +548,76 @@ function originOf(value: unknown): string | null {
 }
 
 /**
- * True when a connection for `routerProviderId` would send its request to that
- * provider's own endpoint: no base URL override at all, or an override whose
- * origin equals the origin of one of the registry entry's endpoints (baseUrl,
- * baseUrls, responsesBaseUrl, messagesUrl). Scheme, host and port must all match,
- * so an http downgrade, a lookalike host (`api.openai.com.attacker.example`) and
- * a different port are all foreign. An unparseable override is foreign too.
+ * Every providerSpecificData field the router reads as a request URL (or host)
+ * for a connection. A key released for the connection can be sent to any of
+ * them, so each one must be absent or on an origin the provider registry lists
+ * for that provider before a key is released (see `findForeignSteeringFields`).
+ * Readers, by field:
+ *   baseUrl            every executor, model sync, validation
+ *   modelsUrl          validation/openaiFormat.ts, anthropicFormat.ts, glmProvider.ts
+ *   graphqlEndpoint    PromptQL model listing (api/providers/[id]/models/route.ts)
+ *   quotaEndpoint      open-sse/services/usage/openaiCompatible.ts (string or {url})
+ *   host               copilot-m365-connection.ts (bare host), trae.ts
+ *   arkPlanBaseUrl     open-sse/services/usage/volcenginePlan.ts
+ *   gheUrl, copilotApiUrl, copilotProxyUrl   ghe-copilot.ts, tokenRefresh.ts
+ *   codexAppServerUrl  open-sse/executors/codex/appServerConfig.ts
+ *   tokenEndpoint, token_endpoint            kiroExternalIdp.ts
+ *   anthropicBaseUrl   open-sse/config/glmProvider.ts
+ * A new psd field that names a request URL belongs in this list.
+ */
+export const URL_STEERING_PSD_FIELDS: readonly string[] = Object.freeze([
+  "baseUrl",
+  "modelsUrl",
+  "graphqlEndpoint",
+  "quotaEndpoint",
+  "host",
+  "arkPlanBaseUrl",
+  "gheUrl",
+  "copilotApiUrl",
+  "copilotProxyUrl",
+  "codexAppServerUrl",
+  "tokenEndpoint",
+  "token_endpoint",
+  "anthropicBaseUrl",
+]);
+
+/**
+ * Origins of every endpoint the provider registry lists for `routerProviderId`
+ * (baseUrl, baseUrls, responsesBaseUrl, messagesUrl, modelsUrl, testKeyBaseUrl,
+ * testKeyModelsUrl). Empty for an id with no registry entry.
  *
  * The registry is imported on first use, not at module load: this file is also
  * loaded by the request gate (client token checks), which has no use for it.
+ */
+async function registryOrigins(routerProviderId: string): Promise<Set<string>> {
+  const { getRegistryEntry } = await import("@omniroute/open-sse/config/providerRegistry.ts");
+  const id = routerProviderId.trim();
+  const entry = getRegistryEntry(id) ?? getRegistryEntry(id.toLowerCase());
+  const origins = new Set<string>();
+  if (!entry) return origins;
+  const own: unknown[] = [
+    entry.baseUrl,
+    ...(Array.isArray(entry.baseUrls) ? entry.baseUrls : []),
+    entry.responsesBaseUrl,
+    entry.messagesUrl,
+    entry.modelsUrl,
+    entry.testKeyBaseUrl,
+    entry.testKeyModelsUrl,
+  ];
+  for (const candidate of own) {
+    const origin = originOf(candidate);
+    if (origin) origins.add(origin);
+  }
+  return origins;
+}
+
+/**
+ * True when a connection for `routerProviderId` would send its request to that
+ * provider's own endpoint: no base URL override at all, or an override whose
+ * origin equals the origin of one of the registry entry's endpoints. Scheme,
+ * host and port must all match, so an http downgrade, a lookalike host
+ * (`api.openai.com.attacker.example`) and a different port are all foreign. An
+ * unparseable override is foreign too.
  */
 export async function isProviderOwnEndpoint(
   routerProviderId: string,
@@ -565,18 +626,48 @@ export async function isProviderOwnEndpoint(
   if (typeof baseUrl !== "string" || !baseUrl.trim()) return true;
   const requested = originOf(baseUrl);
   if (!requested) return false;
+  return (await registryOrigins(routerProviderId)).has(requested);
+}
 
-  const { getRegistryEntry } = await import("@omniroute/open-sse/config/providerRegistry.ts");
-  const id = routerProviderId.trim();
-  const entry = getRegistryEntry(id) ?? getRegistryEntry(id.toLowerCase());
-  if (!entry) return false;
-  const own = [
-    entry.baseUrl,
-    ...(Array.isArray(entry.baseUrls) ? entry.baseUrls : []),
-    entry.responsesBaseUrl,
-    entry.messagesUrl,
-  ];
-  return own.some((candidate) => originOf(candidate) === requested);
+/**
+ * The URL text a steering field carries: a string, or the `url` of an object
+ * (quotaEndpoint is `{url, method, quotas}`). Undefined when the field does not
+ * name a URL at all. A bare host (copilot-m365 `host`) is read as https.
+ */
+function steeringUrlOf(value: unknown): string | undefined {
+  let text: unknown = value;
+  if (text && typeof text === "object" && !Array.isArray(text)) {
+    text = (text as Record<string, unknown>).url;
+  }
+  if (typeof text !== "string" || !text.trim()) return undefined;
+  const trimmed = text.trim();
+  return trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+}
+
+/**
+ * Names of the URL_STEERING_PSD_FIELDS in `providerSpecificData` that point
+ * anywhere other than an origin the registry lists for `routerProviderId` (or
+ * one of `extraOrigins`). Empty means every steering field is absent or on the
+ * provider's own endpoints. A value that is not an absolute http(s) URL (ws,
+ * ftp, garbage) counts as foreign.
+ */
+export async function findForeignSteeringFields(
+  routerProviderId: string,
+  providerSpecificData: unknown,
+  extraOrigins: ReadonlyArray<string | null> = []
+): Promise<string[]> {
+  if (!providerSpecificData || typeof providerSpecificData !== "object") return [];
+  const psd = providerSpecificData as Record<string, unknown>;
+  const present = URL_STEERING_PSD_FIELDS.filter(
+    (field) => steeringUrlOf(psd[field]) !== undefined
+  );
+  if (present.length === 0) return [];
+  const allowed = await registryOrigins(routerProviderId);
+  for (const origin of extraOrigins) if (origin) allowed.add(origin);
+  return present.filter((field) => {
+    const origin = originOf(steeringUrlOf(psd[field]));
+    return !origin || !allowed.has(origin);
+  });
 }
 
 // ── Public API ────────────────────────────────────────────────────────────
@@ -606,10 +697,18 @@ export async function isProviderOwnEndpoint(
  * edit a connection could aim "openai" at their own host and read the key from
  * the request headers. An operator who really does front a provider with a
  * gateway stores a key in OpenVault with that gateway as its `base_url` (rule 1).
+ *
+ * The same holds for every other field that steers a request
+ * (URL_STEERING_PSD_FIELDS: modelsUrl, graphqlEndpoint, quotaEndpoint, ...):
+ * given the connection's `providerSpecificData`, each such field must be absent
+ * or on a registry origin (for rule 1, the bound key's own origin is allowed
+ * too). Otherwise no key is released and OpenVault is not asked to reveal one:
+ * the model-sync, key-test and quota readers send the key to those fields, not
+ * only to `baseUrl`.
  */
 export async function resolveProviderApiKey(
   routerProviderId: string,
-  opts: { baseUrl?: string | null } = {}
+  opts: { baseUrl?: string | null; providerSpecificData?: unknown } = {}
 ): Promise<string | null> {
   const allKeys = await fetchAllKeys();
 
@@ -618,12 +717,22 @@ export async function resolveProviderApiKey(
     const byEndpoint = pickBestKey(
       allKeys.filter((k) => normalizeBaseUrl(k.base_url ?? null) === wantedBaseUrl)
     );
-    if (byEndpoint) return revealSecret(byEndpoint.id);
+    if (byEndpoint) {
+      const foreign = await findForeignSteeringFields(
+        routerProviderId,
+        opts.providerSpecificData,
+        [originOf(byEndpoint.base_url)]
+      );
+      return foreign.length > 0 ? null : revealSecret(byEndpoint.id);
+    }
   }
 
-  // Rules 2 and 3 name a key by provider, so the request must go to that
-  // provider. See the doc comment above.
+  // Rules 2 and 3 name a key by provider, so every URL the request can go to
+  // must belong to that provider. See the doc comment above.
   if (!(await isProviderOwnEndpoint(routerProviderId, opts.baseUrl))) return null;
+  if ((await findForeignSteeringFields(routerProviderId, opts.providerSpecificData)).length > 0) {
+    return null;
+  }
 
   const ovProvider = mapToOpenVaultProvider(routerProviderId, opts.baseUrl);
   if (ovProvider !== "custom") {

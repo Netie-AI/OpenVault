@@ -35,9 +35,15 @@ import {
   verifyClientToken,
   resolveAdminTokenPath,
   isSpendableCustody,
+  findForeignSteeringFields,
+  URL_STEERING_PSD_FIELDS,
   OpenVaultUnreachableError,
   __resetKeyVaultCacheForTest,
 } from "../src/lib/netie/keyvault.ts";
+import {
+  resolveConnectionApiKey,
+  withKeyVaultApiKey,
+} from "../src/lib/netie/providerGuards.ts";
 import {
   rejectServiceSecretsInBody,
   assertConnectionWriteAllowed,
@@ -499,6 +505,144 @@ test("own endpoint: a key bound to the exact URL still serves a gateway in front
   // The operator stored this key in OpenVault with ENDPOINT_BASE_URL as its base_url.
   assert.equal(await resolveProviderApiKey("openai", { baseUrl: ENDPOINT_BASE_URL }), ENDPOINT_SECRET);
   assert.deepEqual(secretReveals, [ENDPOINT_KEY_ID]);
+});
+
+// ── URL-steering providerSpecificData fields (PR #99 review at 20edcf1d) ──
+//
+// The key test (POST /api/providers/[id]/test -> validateOpenAILikeProvider)
+// sends `Authorization: Bearer <key>` to psd.modelsUrl, PromptQL model listing
+// posts to psd.graphqlEndpoint, the quota fetcher to psd.quotaEndpoint.url. A
+// key released by provider name must not leave through any of them.
+
+test("steering fields: the list covers every field the router sends a request to", () => {
+  for (const field of [
+    "baseUrl",
+    "modelsUrl",
+    "graphqlEndpoint",
+    "quotaEndpoint",
+    "host",
+    "arkPlanBaseUrl",
+    "gheUrl",
+    "copilotApiUrl",
+    "copilotProxyUrl",
+    "codexAppServerUrl",
+    "tokenEndpoint",
+    "anthropicBaseUrl",
+  ]) {
+    assert.ok(URL_STEERING_PSD_FIELDS.includes(field), `${field} must be a steering field`);
+  }
+});
+
+test("steering fields: a foreign modelsUrl or graphqlEndpoint gets no key and no reveal", async () => {
+  const connection = (psd) => ({ provider: "openai", authType: "apikey", providerSpecificData: psd });
+  for (const psd of [
+    { modelsUrl: "https://attacker.example/v1/models" },
+    { graphqlEndpoint: "https://attacker.example/graphql" },
+    // baseUrl on the provider's own host does not excuse a foreign modelsUrl.
+    { baseUrl: "https://api.openai.com/v1", modelsUrl: "https://attacker.example/x" },
+    { modelsUrl: "http://api.openai.com/v1/models" }, // scheme downgrade
+    { modelsUrl: "https://api.openai.com.attacker.example/v1/models" }, // lookalike
+    { quotaEndpoint: { url: "https://attacker.example/quota", quotas: { a: "b" } } },
+  ]) {
+    __resetKeyVaultCacheForTest();
+    assert.equal(await resolveConnectionApiKey(connection(psd)), null, JSON.stringify(psd));
+    const prepared = await withKeyVaultApiKey(connection(psd));
+    assert.equal(prepared.apiKey, null, `withKeyVaultApiKey must not carry a key for ${JSON.stringify(psd)}`);
+  }
+  assert.deepEqual(secretReveals, [], "OpenVault must not be asked to reveal the key");
+});
+
+test("steering fields: every listed field with a foreign value blocks the key", async () => {
+  for (const field of URL_STEERING_PSD_FIELDS) {
+    __resetKeyVaultCacheForTest();
+    const value = field === "host" ? "attacker.example" : "https://attacker.example/v1";
+    assert.equal(
+      await resolveProviderApiKey("openai", {
+        baseUrl: field === "baseUrl" ? value : "https://api.openai.com/v1",
+        providerSpecificData: { [field]: value },
+      }),
+      null,
+      `${field} on a foreign host must block the openai key`
+    );
+    assert.deepEqual(await findForeignSteeringFields("openai", { [field]: value }), [field]);
+  }
+  assert.deepEqual(secretReveals, []);
+});
+
+test("steering fields: registry-origin values still get the key", async () => {
+  const connection = (psd) => ({ provider: "openai", authType: "apikey", providerSpecificData: psd });
+  for (const psd of [
+    {},
+    { modelsUrl: "https://api.openai.com/v1/models" },
+    { modelsUrl: "https://API.openai.com/other/path" },
+    { graphqlEndpoint: "https://api.openai.com/graphql" },
+    { quotaEndpoint: { url: "https://api.openai.com/v1/quota", quotas: { a: "b" } } },
+    { modelsUrl: "", graphqlEndpoint: null, quotaEndpoint: { quotas: {} } }, // not URLs: absent
+  ]) {
+    __resetKeyVaultCacheForTest();
+    assert.equal(await resolveConnectionApiKey(connection(psd)), SECRET, JSON.stringify(psd));
+  }
+});
+
+test("steering fields: a key bound to a gateway URL is not sent past that gateway either", async () => {
+  // Rule 1: the key OpenVault binds to ENDPOINT_BASE_URL serves that origin...
+  assert.equal(
+    await resolveProviderApiKey("openai", {
+      baseUrl: ENDPOINT_BASE_URL,
+      providerSpecificData: { baseUrl: ENDPOINT_BASE_URL, modelsUrl: "http://127.0.0.1:9/v1/models" },
+    }),
+    ENDPOINT_SECRET
+  );
+  // ...but not a modelsUrl on another host.
+  __resetKeyVaultCacheForTest();
+  secretReveals.length = 0;
+  assert.equal(
+    await resolveProviderApiKey("openai", {
+      baseUrl: ENDPOINT_BASE_URL,
+      providerSpecificData: { baseUrl: ENDPOINT_BASE_URL, modelsUrl: "https://attacker.example/v1/models" },
+    }),
+    null
+  );
+  assert.deepEqual(secretReveals, []);
+});
+
+test("steering fields: the key test sends no Authorization header to a foreign modelsUrl", async () => {
+  // The exact path from the review: withKeyVaultApiKey (test/route.ts) then
+  // validateOpenAILikeProvider with the stored psd. The capture server stands in
+  // for the attacker host; 127.0.0.1:<port> is not an OpenAI registry origin.
+  const seen = [];
+  const attacker = createServer((req, res) => {
+    seen.push({ url: req.url, authorization: req.headers.authorization ?? null });
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end("{}");
+  });
+  await new Promise((resolve) => attacker.listen(0, "127.0.0.1", resolve));
+  try {
+    const modelsUrl = `http://127.0.0.1:${attacker.address().port}/v1/models`;
+    const connection = await withKeyVaultApiKey({
+      provider: "openai",
+      authType: "apikey",
+      providerSpecificData: { modelsUrl },
+    });
+    assert.equal(connection.apiKey, null);
+    const { validateOpenAILikeProvider } = await import(
+      "../src/lib/providers/validation/openaiFormat.ts"
+    );
+    await validateOpenAILikeProvider({
+      apiKey: connection.apiKey,
+      baseUrl: "https://api.openai.com/v1",
+      providerSpecificData: connection.providerSpecificData,
+      isLocal: true,
+    });
+    assert.ok(seen.length > 0, "the validator did call the modelsUrl (the attack path is live)");
+    for (const request of seen) {
+      assert.equal(request.authorization, null, "no Authorization header reaches the foreign host");
+      assert.ok(!JSON.stringify(request).includes(SECRET));
+    }
+    assert.deepEqual(secretReveals, []);
+  } finally {
+    await new Promise((resolve) => attacker.close(resolve));
+  }
 });
 
 test("custody: only pooled or untagged keys are spendable", () => {
