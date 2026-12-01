@@ -23,9 +23,10 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Tabs, type TabDef } from "@/components/ui/Tabs";
-import { apiPost, isApiError } from "@/lib/api/client";
+import { apiPost } from "@/lib/api/client";
 import { createKey, listRoutePacks, type RoutePack } from "@/lib/api/keys";
 import { guessByokProvider, honestByokLabel } from "@/keys/byok";
+import { keyActionError } from "@/keys/errors";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { looksLikeSitePasswordKey } from "@/lib/vault/inferProvider";
 import { FreeKeysWizard } from "./FreeKeysWizard";
@@ -52,6 +53,7 @@ const PROVIDER_ID_BY_NAME: Record<string, string> = {
   "cortex api key": "cortex",
   cortex: "cortex",
   anthropic: "anthropic",
+  claude: "anthropic",
   openrouter: "openrouter",
   groq: "groq",
   "hugging face": "huggingface",
@@ -130,7 +132,7 @@ export default function KeysPage() {
       setIssued(res.token ?? "");
       setSubscribeMsg("Issued a Cortex API key. Copy it now.");
     } catch (err) {
-      setSubscribeMsg(isApiError(err) ? err.message : "Could not issue a Cortex API key");
+      setSubscribeMsg(keyActionError(err, "Could not issue a Cortex API key"));
     } finally {
       setBusy(null);
     }
@@ -181,7 +183,7 @@ export default function KeysPage() {
       setByokMsg(`Stored as ${label}`);
       setByokSecret("");
     } catch (err) {
-      setByokMsg(isApiError(err) ? err.message : "Could not store that key");
+      setByokMsg(keyActionError(err, "Could not store that key"));
     } finally {
       setBusy(null);
     }

@@ -23,6 +23,7 @@ import {
   type KeyRow,
 } from "@/lib/api/keys";
 import { EnvTextImport } from "@/components/vault/EnvTextImport";
+import { keyActionError } from "@/keys/errors";
 import { rememberRegisterIntent } from "@/lib/vault/registerIntent";
 import {
   FREE_KEYS_ONBOARD,
@@ -146,7 +147,7 @@ export function FreeKeysWizard({
         patchDraft(row.id, { warn: "Saved. Precheck skipped (offline or sealed)." });
       }
     } catch (err) {
-      patchDraft(row.id, { msg: isApiError(err) ? err.message : "Could not install that key" });
+      patchDraft(row.id, { msg: keyActionError(err, "Could not install that key") });
     } finally {
       setBusy(null);
     }

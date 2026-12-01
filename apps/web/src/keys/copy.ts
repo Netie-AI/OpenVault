@@ -32,6 +32,11 @@ export const BYOK = {
   unknownProvider: "Unknown provider — type the name you got this key from",
 } as const;
 
+/** Shown when OpenVault answers 401 to a key save or a Cortex key issue. */
+export const ADMIN_REQUIRED =
+  "OpenVault did not accept this from here. Open the console on this computer at " +
+  "http://127.0.0.1:3010, or paste the admin token on Providers, then try again.";
+
 export const FREE = {
   title: "Free keys",
   lead: "Two steps. Register, then install.",
