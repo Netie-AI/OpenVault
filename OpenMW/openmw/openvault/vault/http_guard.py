@@ -444,14 +444,41 @@ def peer_is_loopback(host: str) -> bool:
     return value in _LOOPBACK_PEERS
 
 
-def _refuse_read(request: Request, api_keys: _KeyStore) -> JSONResponse | None:
+def _manager_admission(request: Request, path: str) -> bool | None:
+    """Seat-plane manager token on the manager surface: True admits, False refuses.
+
+    None when no manager token was presented, ``OV_SEAT_PLANE`` is not the
+    digit 1, or the path is not on the manager surface. Managers are not
+    ``ov_`` keys, so the read gate and the write guard both ask this.
+    """
+    manager = (request.headers.get("X-OpenVault-Manager") or "").strip()
+    if not manager:
+        return None
+    from openmw.openvault.vault.seat_plane import (
+        manager_surface,
+        manager_token_ok,
+        seat_plane_enabled,
+    )
+
+    if not (seat_plane_enabled() and manager_surface(path)):
+        return None
+    return manager_token_ok(manager)
+
+
+def _refuse_read(request: Request, path: str, api_keys: _KeyStore) -> JSONResponse | None:
     """READY-02: a non-public GET needs the admin header or a valid ``ov_`` key.
 
+    A seat-plane manager token also opens the manager surface (flag on only).
     Loopback is not a credential here. No credential is 401. A presented
     bearer that does not verify is 403, and it is not retried as anonymous.
     """
     if _admin_presented(request):
         return None
+    admitted = _manager_admission(request, path)
+    if admitted is True:
+        return None
+    if admitted is False:
+        return _missing()
     token = bearer_token(request)
     if not token:
         return _missing()
@@ -489,7 +516,7 @@ def refuse_if_unauthorised(request: Request, *, api_keys: _KeyStore) -> JSONResp
             return _missing()
 
     if not mint and read_needs_credential(request.method, path):
-        refused = _refuse_read(request, api_keys)
+        refused = _refuse_read(request, path, api_keys)
         if refused is not None:
             return refused
 
@@ -517,18 +544,8 @@ def refuse_if_unauthorised(request: Request, *, api_keys: _KeyStore) -> JSONResp
     # Seat-plane managers are not ov_ keys. Admit them only on the manager
     # surface, and only when OV_SEAT_PLANE is the digit 1. Flag off falls
     # through to the same 401 as a request with no credential.
-    manager = (request.headers.get("X-OpenVault-Manager") or "").strip()
-    if manager and path is not None:
-        from openmw.openvault.vault.seat_plane import (
-            manager_surface,
-            manager_token_ok,
-            seat_plane_enabled,
-        )
-
-        if seat_plane_enabled() and manager_surface(path):
-            if manager_token_ok(manager):
-                return None
-            return _missing()
+    if _manager_admission(request, path) is True:
+        return None
     return _missing()
 
 
