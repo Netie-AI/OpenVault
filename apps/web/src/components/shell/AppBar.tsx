@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 import {
   Boxes,
   Check,
+  LogIn,
   ChevronDown,
   GitBranch,
   HardDrive,
@@ -29,6 +30,8 @@ import { cn } from "@/lib/utils";
 import DropdownMenu, { type MenuAction } from "@/components/ui/DropdownMenu";
 import { DismissiblePopover } from "@/components/ui/Popover";
 import { THEMES, useTheme, type Theme } from "@/components/theme-provider";
+import { CONSOLE_SIGNIN_PAGE, signInHostUrl } from "@/lib/api/consoleSession";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 
 /**
  * Full-width fixed top bar: the nav AND the Electron drag region.
@@ -459,6 +462,43 @@ function WhereBadge() {
   );
 }
 
+/**
+ * Shown on every page while this browser is not signed in, so the way to sign
+ * in is always one click away. It comes back here after signing in.
+ */
+function SignInButton({ pathname }: { pathname: string }) {
+  const session = useConsoleSession();
+  const [href, setHref] = useState("");
+  const signedOut = session.status === "signed-out" && session.ready;
+  const elsewhere = session.status === "other-local";
+
+  useEffect(() => {
+    const target = `${CONSOLE_SIGNIN_PAGE}#next=${encodeURIComponent(pathname)}`;
+    setHref(elsewhere ? signInHostUrl(target) : target);
+  }, [pathname, elsewhere]);
+
+  if (pathname === CONSOLE_SIGNIN_PAGE || !href || (!signedOut && !elsewhere)) return null;
+
+  return (
+    <a
+      href={href}
+      className={cn(
+        "no-drag inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg bg-primary px-2.5 text-[13px] font-medium text-primary-foreground transition-colors hover:bg-primary/90",
+        focusRing,
+      )}
+      style={NO_DRAG}
+      title={
+        elsewhere
+          ? "Sign-in works at http://127.0.0.1. This opens the sign-in page there."
+          : "Sign this browser in once to save, test and change keys."
+      }
+    >
+      <LogIn className="size-4" aria-hidden="true" />
+      Sign in
+    </a>
+  );
+}
+
 /** macOS draws the window buttons over the bar's left edge in the desktop app. */
 function useMacWindowInset(): boolean {
   const [inset, setInset] = useState(false);
@@ -551,6 +591,7 @@ export function AppBar() {
 
         <div className="no-drag flex shrink-0 items-center gap-1.5" style={NO_DRAG}>
           <WhereBadge />
+          <SignInButton pathname={pathname} />
           <SkinPicker />
         </div>
       </div>

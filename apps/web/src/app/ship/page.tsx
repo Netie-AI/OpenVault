@@ -12,6 +12,7 @@ import {
   isApiError,
   ovUrl,
 } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -700,9 +701,7 @@ export default function ShipPage() {
       if (isApiError(e) && e.status === 409) {
         setDeployErr("A deploy for this project is already running. Wait for it to finish, then try again.");
       } else if (isApiError(e) && e.status === 401) {
-        setDeployErr(
-          "This deploy needs the admin token. Paste it on the Providers page, then press Deploy again.",
-        );
+        setDeployErr(adminRequiredMessage());
       } else {
         setDeployErr(`The deploy did not start. ${describeError(e)}`);
       }
@@ -1141,11 +1140,11 @@ export default function ShipPage() {
           {ghNeedsAdmin ? (
             <WarningCallout
               className="mt-4"
-              title="Saving a GitHub token needs the admin token"
-              description="Paste the admin token on the Providers page, then come back and try again. Signing in with the GitHub CLI does not need it."
+              title="Saving a GitHub token needs this browser signed in"
+              description="Sign this browser in once on the Settings page, then come back and try again. Signing in with the GitHub CLI does not need it."
               actions={
                 <Button asChild variant="outline" size="sm">
-                  <Link href="/providers">Open Providers</Link>
+                  <Link href="/settings">Open Settings</Link>
                 </Button>
               }
             />

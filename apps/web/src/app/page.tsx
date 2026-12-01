@@ -26,6 +26,7 @@ import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { apiGet, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { listKeys, type KeyRow } from "@/lib/api/keys";
 import { fetchVaultStatus, type VaultStatus } from "@/lib/api/secrets";
 import { cn } from "@/lib/utils";
@@ -161,7 +162,8 @@ function checkFailedText(err: unknown): string {
     if (err.kind === "network" || err.kind === "timeout") {
       return "Could not reach OpenVault. Check that it is running, then click Check again.";
     }
-    if (err.status === 401 || err.status === 403) {
+    if (err.status === 401) return adminRequiredMessage();
+    if (err.status === 403) {
       return "OpenVault only shows this on the computer it runs on. Open the console there.";
     }
   }

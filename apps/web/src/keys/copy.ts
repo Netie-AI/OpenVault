@@ -65,11 +65,12 @@ export const LOCAL_CONSOLE_URL = "http://127.0.0.1:3010";
  */
 export const ADMIN_REQUIRED =
   "OpenVault only accepts this from the computer it runs on. Open the console on that computer " +
-  `at ${LOCAL_CONSOLE_URL}, or paste your admin token on the Providers page, then try again.`;
+  `at ${LOCAL_CONSOLE_URL} and sign in there, or paste your admin token on the Providers page, ` +
+  "then try again.";
 
 /** Shown when OpenVault answers 401 and the page is already on this computer. */
 export const ADMIN_REQUIRED_HERE =
-  "This step needs your admin token. Paste it on the Providers page, then try again.";
+  "This browser is not signed in yet. Sign in at the top of this page, then try again.";
 
 /** The vault status call itself was refused, so lock state is unknown. */
 export const VAULT_UNREACHABLE =

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { apiGet, apiPost, isApiError, isNotFound, LONG_TIMEOUT_MS } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -209,8 +210,9 @@ function formatSeen(ts: number | null | undefined): string {
 }
 
 function describeError(err: unknown): string {
-  if (isApiError(err) && (err.status === 401 || err.status === 403)) {
-    return "OpenVault wants the admin key for this. Open the console on this computer, or paste the admin token on the Providers page.";
+  if (isApiError(err) && err.status === 401) return adminRequiredMessage();
+  if (isApiError(err) && err.status === 403) {
+    return "OpenVault only allows this on the computer it runs on. Open the console there.";
   }
   return "Could not check the other apps. Make sure OpenVault is running, then press Check again.";
 }

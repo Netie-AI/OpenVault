@@ -36,9 +36,12 @@ import {
   createKey,
   listKeys,
   listRoutePacks,
+  needsAdminToken,
   type KeyRow,
   type RoutePack,
 } from "@/lib/api/keys";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 import { guessByokProvider, honestByokLabel } from "@/keys/byok";
 import { BYOK } from "@/keys/copy";
 import { keyActionError } from "@/keys/errors";
@@ -148,6 +151,15 @@ export default function KeysPage() {
   // Only used for a provider name OpenVault does not know: without it the key can never be tested.
   const [byokBaseUrl, setByokBaseUrl] = useState("");
   const [byokMsg, setByokMsg] = useState<Msg>(null);
+  // Which action answered 401, so the sign-in box can say to press it again.
+  const [signInFor, setSignInFor] = useState<"issue" | "byok" | "other" | null>(null);
+  const session = useConsoleSession();
+  // Every way to add a key here needs a signed-in browser, so say so up front.
+  const showSignIn =
+    signInFor !== null ||
+    session.status === "signed-out" ||
+    session.status === "other-local" ||
+    session.status === "remote";
 
   const [packs, setPacks] = useState<RoutePack[]>([]);
   const [focusProvider, setFocusProvider] = useState("");
@@ -211,8 +223,10 @@ export default function KeysPage() {
       const res = await apiPost<{ token?: string }>("/api/keys/cortex");
       setIssued(res.token ?? "");
       setSubscribeMsg({ tone: "success", text: "Your new Cortex API key is ready. Copy it now." });
+      setSignInFor(null);
       void refreshCortexKeys();
     } catch (err) {
+      if (needsAdminToken(err)) setSignInFor("issue");
       setSubscribeMsg({
         tone: "error",
         text: keyActionError(err, "Could not get a Cortex API key. Try again."),
@@ -301,11 +315,13 @@ export default function KeysPage() {
     try {
       await createKey({ label, provider, secret, role: "backup", base_url: baseUrl });
       setByokMsg({ tone: "success", text: `Saved. Your ${label} key is in the vault.` });
+      setSignInFor(null);
       setByokSecret("");
       setByokName("");
       setAutoName("");
       setByokBaseUrl("");
     } catch (err) {
+      if (needsAdminToken(err)) setSignInFor("byok");
       setByokMsg({ tone: "error", text: keyActionError(err, "Could not save that key. Try again.") });
     } finally {
       setBusy(null);
@@ -321,7 +337,22 @@ export default function KeysPage() {
         description="Add the AI keys OpenVault uses: get a Cortex API key, save a key you already have, or connect free providers."
       />
 
-      <VaultSealBar onState={setVault} />
+      <VaultSealBar onState={setVault} pageShowsSignIn={showSignIn} />
+
+      {showSignIn ? (
+        <AdminRequiredNotice
+          title="Sign in this browser to add keys"
+          message="Saving your own key, free keys and getting a Cortex API key need this browser signed in. You sign in once; anything you typed stays in the form."
+          className="mb-5"
+          onSignedIn={() => {
+            const next: Msg = { tone: "info", text: "Signed in. Press the button again." };
+            if (signInFor === "issue") setSubscribeMsg(next);
+            else if (signInFor === "byok") setByokMsg(next);
+            setSignInFor(null);
+            session.refresh();
+          }}
+        />
+      ) : null}
 
       <Tabs<KeyPath | ""> tabs={TABS} value={path ?? ""} onChange={activate} className="mb-6" />
 
@@ -520,6 +551,7 @@ export default function KeysPage() {
           focusProvider={focusProvider}
           sealed={sealed}
           checking={vault === "checking"}
+          onAdminNeeded={() => setSignInFor("other")}
         />
       )}
 

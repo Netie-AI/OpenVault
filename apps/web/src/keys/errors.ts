@@ -33,6 +33,11 @@ function isGuardRefusal(err: ApiError): boolean {
   return err.status === 401 && err.message.trim().toLowerCase() === "unauthorized";
 }
 
+/** True when the admin guard refused the call: this browser needs to sign in. */
+export function isSignInRefusal(err: unknown): boolean {
+  return isApiError(err) && isGuardRefusal(err);
+}
+
 /** Plain sentence for failures every vault and key action shares, or "" if none fits. */
 function commonError(err: ApiError): string {
   if (err.kind === "network" || err.kind === "timeout") return NOT_RESPONDING;

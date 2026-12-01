@@ -6,12 +6,16 @@
  */
 
 import { useEffect, useState, type ReactNode } from "react";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, ExternalLink, LogOut } from "lucide-react";
+import { ConsoleSignIn } from "@/components/shared/ConsoleSignIn";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { Switch } from "@/components/ui/Switch";
+import { LOCAL_CONSOLE_URL } from "@/keys/copy";
 import { apiGet, isApiError } from "@/lib/api/client";
+import { signInHostUrl, signOutConsole } from "@/lib/api/consoleSession";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 import { cn } from "@/lib/utils";
 
 const CLIPBOARD_PREF_KEY = "openvault.clipboard_watch";
@@ -78,6 +82,10 @@ export default function SettingsPage() {
   const [origin, setOrigin] = useState("");
   const [round, setRound] = useState(0);
 
+  // This browser's sign-in.
+  const session = useConsoleSession();
+  const [hereUrl, setHereUrl] = useState("");
+
   useEffect(() => {
     let cancelled = false;
     setIsDesktop(Boolean(window.openvault?.isDesktop));
@@ -126,6 +134,12 @@ export default function SettingsPage() {
     return () => ctrl.abort();
   }, [round]);
 
+  useEffect(() => {
+    setHereUrl(signInHostUrl());
+  }, []);
+
+  const signedIn = session.status === "signed-in";
+
   async function onToggle(next: boolean) {
     const previous = watchClipboard;
     setToggleErr("");
@@ -164,6 +178,65 @@ export default function SettingsPage() {
       />
 
       <div className="space-y-6">
+        <section data-glass aria-labelledby="browser-title" className="rounded-2xl border border-border bg-card p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 id="browser-title" className="text-sm font-semibold text-foreground">
+              This browser
+            </h2>
+            {session.status === "checking" ? (
+              <StatusBadge tone="neutral">Checking...</StatusBadge>
+            ) : signedIn ? (
+              <StatusBadge tone="success">Signed in</StatusBadge>
+            ) : (
+              <StatusBadge tone="neutral">Not signed in</StatusBadge>
+            )}
+          </div>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {signedIn
+              ? "This browser can save, test, show and remove keys, passwords and cards. The sign-in lasts 30 days."
+              : "Sign in once so this browser can save, test, show and remove keys, passwords and cards."}
+          </p>
+
+          {session.status === "remote" ? (
+            <p className="mt-3 text-sm text-muted-foreground">
+              Sign-in only works on the computer that runs OpenVault. Open{" "}
+              <code className="font-mono text-foreground">{LOCAL_CONSOLE_URL}</code> there.
+            </p>
+          ) : session.status === "other-local" ? (
+            <div className="mt-3 space-y-2">
+              <p className="text-sm text-muted-foreground">
+                Sign-in works at http://127.0.0.1, not at localhost.
+              </p>
+              <Button asChild size="sm">
+                <a href={hereUrl}>
+                  <ExternalLink aria-hidden="true" />
+                  Open this page on 127.0.0.1
+                </a>
+              </Button>
+            </div>
+          ) : session.status === "unavailable" ? (
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <p className="text-sm text-danger">Could not check this browser&apos;s sign-in.</p>
+              <Button size="sm" variant="outline" onClick={session.refresh}>
+                Check again
+              </Button>
+            </div>
+          ) : signedIn ? (
+            <div className="mt-3">
+              <Button size="sm" variant="outline" onClick={signOutConsole}>
+                <LogOut aria-hidden="true" />
+                Sign out this browser
+              </Button>
+            </div>
+          ) : session.status === "signed-out" && !session.ready ? (
+            <p className="mt-3 text-sm text-muted-foreground">
+              OpenVault has not made its admin token yet. Start OpenVault once, then reload this page.
+            </p>
+          ) : session.status === "signed-out" ? (
+            <ConsoleSignIn className="mt-4" onSignedIn={session.refresh} />
+          ) : null}
+        </section>
+
         <section data-glass aria-labelledby="clip-title" className="rounded-2xl border border-border bg-card p-5">
           <div className="flex items-start justify-between gap-4">
             <div className="min-w-0">

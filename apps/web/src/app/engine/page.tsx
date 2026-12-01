@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { RefreshCw } from "lucide-react";
 import { apiGet, apiPut, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -148,7 +149,8 @@ function errorText(err: unknown, fallback: string): string {
     if (err.kind === "network" || err.kind === "timeout") {
       return "Could not reach OpenVault. Check that it is running, then click Refresh.";
     }
-    if (err.status === 401 || err.status === 403) {
+    if (err.status === 401) return adminRequiredMessage();
+    if (err.status === 403) {
       return "OpenVault only allows this on the computer it runs on. Open the console there.";
     }
   }

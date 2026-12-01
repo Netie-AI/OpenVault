@@ -16,9 +16,9 @@
  * list no longer shows them; the page counts them and moves them into Passwords
  * only after a click and a confirm, never on load.
  *
- * Without an admin token only the seal status, unseal, the key list and adding
- * a key work from this page (the loopback attach). Every other action answers
- * 401; the page says so once, with the fix, instead of failing row by row.
+ * Before this browser signs in, only the seal status and unlock work from this
+ * page. The key list and every other action answer 401, so the page shows the
+ * sign-in box once, up front, instead of failing row by row.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -70,7 +70,9 @@ import {
   type RegisterIntent,
 } from "@/lib/vault/registerIntent";
 import { KeyHealthSpark } from "@/components/vault/KeyHealthSpark";
-import { AdminTokenNotice, SecretsPanel } from "@/components/vault/SecretsPanel";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
+import { SecretsPanel } from "@/components/vault/SecretsPanel";
+import { useConsoleSession } from "@/lib/api/useConsoleSession";
 import { EnvTextImport } from "@/components/vault/EnvTextImport";
 import { VaultSealBar } from "@/components/vault/VaultSealBar";
 import { AddKeyDialog } from "./AddKeyDialog";
@@ -276,6 +278,16 @@ export default function VaultPage() {
   const [sealState, setSealState] = useState<boolean | null>(null);
   const vaultSealed = sealState !== false;
   const [adminNeeded, setAdminNeeded] = useState(false);
+  // The key list answered 401: show where keys will appear, not an error.
+  const [keysLocked, setKeysLocked] = useState(false);
+  // Bumped after a sign-in so every list on the page loads again.
+  const [signInRound, setSignInRound] = useState(0);
+  const session = useConsoleSession();
+  const showSignIn =
+    adminNeeded ||
+    session.status === "signed-out" ||
+    session.status === "other-local" ||
+    session.status === "remote";
   const [confirm, setConfirm] = useState<{ kind: "delete" | "retire"; key: KeyRow } | null>(null);
   const [rotateTarget, setRotateTarget] = useState<KeyRow | null>(null);
   const [rotateValue, setRotateValue] = useState("");
@@ -305,7 +317,7 @@ export default function VaultPage() {
     });
   }, []);
 
-  /** Plain error text; a 401 also raises the page-level admin token notice. */
+  /** Plain error text; a 401 also raises the page-level sign-in notice. */
   const failed = useCallback((err: unknown, fallback: string): string => {
     if (needsAdminToken(err)) setAdminNeeded(true);
     return vaultErrorText(err, fallback);
@@ -315,12 +327,18 @@ export default function VaultPage() {
   useEffect(() => {
     const ac = new AbortController();
     setLoadError(null);
+    setKeysLocked(false);
     void (async () => {
       try {
         const rows = await listKeys(ac.signal);
         if (!ac.signal.aborted) setKeys(rows);
       } catch (err) {
         if (ac.signal.aborted || wasAborted(err)) return;
+        if (needsAdminToken(err)) {
+          setAdminNeeded(true);
+          setKeysLocked(true);
+          return;
+        }
         setLoadError(
           failed(
             err,
@@ -385,14 +403,14 @@ export default function VaultPage() {
       }
     })();
     return () => ac.abort();
-  }, []);
+  }, [signInRound]);
 
   useEffect(() => {
     setPendingRegister(readRegisterIntent());
   }, [addOpen]);
 
   // Health history: fetched when the set of active keys changes, not after
-  // every action. A 401 means this tab has no admin token; stop asking.
+  // every action. A 401 means this browser is not signed in; stop asking.
   const activeIdsSig = useMemo(
     () =>
       (keys ?? [])
@@ -545,7 +563,7 @@ export default function VaultPage() {
         setAdminNeeded(true);
         noteFor(id, {
           tone: "info",
-          text: `${savedWord}. It was not tested, because testing needs your admin token.`,
+          text: `${savedWord}. It was not tested, because this browser is not signed in.`,
         });
         return;
       }
@@ -681,7 +699,7 @@ export default function VaultPage() {
         setPageNotice({
           tone: "info",
           text: needsAdminToken(err)
-            ? `${saved}. They were not tested, because testing needs your admin token.`
+            ? `${saved}. They were not tested, because this browser is not signed in.`
             : `${saved}. The test could not run: ${vaultErrorText(err, "try Test all keys later.")}`,
         });
         if (needsAdminToken(err)) setAdminNeeded(true);
@@ -788,18 +806,34 @@ export default function VaultPage() {
           sealReported.current = true;
           setSealState(st.sealed);
         }}
+        pageShowsSignIn={showSignIn}
       />
 
-      {adminNeeded ? (
-        <div className="mb-5">
-          <AdminTokenNotice
-            title="Some actions need your admin token"
-            body="Adding keys works without it. To test, show, change or remove a key, and to use Passwords and cards, paste the token once at the top of the Providers page in this browser tab, then come back."
-          />
-        </div>
+      {showSignIn ? (
+        <AdminRequiredNotice
+          title="Sign in this browser to see your keys"
+          message="Your keys, passwords and cards show here once this browser is signed in. You sign in once and it lasts 30 days."
+          className="mb-5"
+          onSignedIn={() => {
+            setAdminNeeded(false);
+            setHealthBlocked(false);
+            setReloadTick((n) => n + 1);
+            setSignInRound((n) => n + 1);
+            session.refresh();
+          }}
+        />
       ) : null}
 
-      {loadError ? (
+      {keysLocked ? (
+        <div
+          data-glass
+          className="mb-5 rounded-2xl border border-dashed border-border bg-card p-6 text-center"
+        >
+          <p className="text-sm text-muted-foreground">
+            Your keys show here once this browser is signed in.
+          </p>
+        </div>
+      ) : loadError ? (
         <div
           data-glass
           role="alert"
@@ -1073,7 +1107,7 @@ export default function VaultPage() {
         </div>
       </details>
 
-      <SecretsPanel sealed={sealState} adminNoticeAbove={adminNeeded} />
+      <SecretsPanel key={signInRound} sealed={sealState} adminNoticeAbove={showSignIn} />
 
       <AddKeyDialog
         isOpen={addOpen}

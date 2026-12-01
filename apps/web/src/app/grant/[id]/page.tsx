@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ArrowLeft, SearchX } from "lucide-react";
 import { apiGet, apiPost, isApiError, isNotFound } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -93,9 +94,6 @@ function statusInfo(status: string | undefined) {
   );
 }
 
-function adminMessage(): string {
-  return "OpenVault wants the admin key for this. Open the console on this computer, or paste the admin token on the Providers page.";
-}
 
 /** app.py _require_loopback: 403 "... is loopback-only". */
 const LOOPBACK_ONLY =
@@ -110,7 +108,7 @@ function isWrongCode(err: unknown): boolean {
 
 function loadErrorMessage(err: unknown): string {
   if (isApiError(err)) {
-    if (err.status === 401) return adminMessage();
+    if (err.status === 401) return adminRequiredMessage();
     if (err.status === 403) return LOOPBACK_ONLY;
     if (err.kind === "http" && typeof err.detail === "string" && err.detail.trim()) {
       return `OpenVault said: ${err.detail.trim()}. Try again.`;
@@ -124,7 +122,7 @@ function decideErrorMessage(err: unknown): string {
     if (err.kind === "network" || err.kind === "timeout") {
       return "OpenVault is not answering, so your answer was not saved. Make sure it is running, then try again.";
     }
-    if (err.status === 401) return adminMessage();
+    if (err.status === 401) return adminRequiredMessage();
     if (err.status === 403 && !isWrongCode(err)) return LOOPBACK_ONLY;
     if (err.status === 403) {
       return `That code does not match. Check the code on the app's screen and try again. After ${MAX_TRIES} wrong tries the request is cancelled.`;

@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { WarningCallout } from "@/components/ui/WarningCallout";
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
 import { cn } from "@/lib/utils";
 
 type ProviderCard = {
@@ -71,6 +72,7 @@ const SECTION_COPY: Record<string, { title: string; lead: string }> = {
 };
 
 const SAVE_ON_KEYS = { href: "/keys#byok", label: "Save it on the Keys page" };
+const SIGN_IN_ON_SETTINGS = { href: "/settings", label: "Sign in on Settings" };
 const SEE_ON_KEYS = { href: "/keys", label: "See it on Keys" };
 const OPENVAULT_DOWN =
   "Could not reach OpenVault on this computer. Check that it is running, then try again.";
@@ -116,9 +118,9 @@ function describeResult(
     if (!hadToken) {
       return {
         tone: "warning",
-        badge: "Needs admin token",
-        text: "To use Test and add here, paste the admin token at the top of this page. You can also save this key on the Keys page, which works on this computer without it.",
-        link: SAVE_ON_KEYS,
+        badge: "Sign in first",
+        text: "To use Test and add here, sign this browser in once on the Settings page, or paste the admin token at the top of this page.",
+        link: SIGN_IN_ON_SETTINGS,
       };
     }
     return {
@@ -225,7 +227,7 @@ function ProviderCardForm({ card, admin }: { card: ProviderCard; admin: string }
     try {
       const res = await fetch("/api/provider-cards", {
         method: "POST",
-        headers,
+        headers: { ...consoleSessionHeaders("/api/provider-cards"), ...headers },
         body: JSON.stringify({ provider: card.id, secret: pasted }),
         signal: ac.signal,
       });
@@ -386,7 +388,8 @@ export default function ProvidersPage() {
           {admin ? <StatusBadge tone="success">Entered for this tab</StatusBadge> : null}
         </div>
         <p className="mt-2 text-sm text-muted-foreground">
-          Only needed for actions this console cannot do on its own, such as Test and add below.
+          Only needed when this browser is not signed in, for example from another computer. On
+          this computer, sign in once on the Settings page instead.
         </p>
         <div className="mt-3 flex gap-2">
           <Input
@@ -410,11 +413,10 @@ export default function ProvidersPage() {
           only.{" "}
           {admin ? null : (
             <>
-              No token?{" "}
-              <Link href="/keys#byok" className="font-medium text-primary underline underline-offset-4">
-                Save your key on the Keys page
+              <Link href="/settings" className="font-medium text-primary underline underline-offset-4">
+                Sign in this browser on Settings
               </Link>{" "}
-              instead.
+              to skip this.
             </>
           )}
         </p>

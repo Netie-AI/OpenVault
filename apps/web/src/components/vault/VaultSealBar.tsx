@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -54,7 +55,7 @@ import {
   sessionUnsealed,
 } from "@/lib/vault/sessionUnseal";
 import { VAULT_DOWN, VAULT_UNREACHABLE } from "@/keys/copy";
-import { vaultActionError } from "@/keys/errors";
+import { isSignInRefusal, vaultActionError } from "@/keys/errors";
 
 type Tone = "info" | "success" | "error";
 type Notice = { tone: Tone; text: string } | null;
@@ -89,10 +90,13 @@ function reopenFromSession(st: VaultStatus): Promise<VaultStatus> {
 export function VaultSealBar({
   onStatus,
   onState,
+  pageShowsSignIn = false,
 }: {
   onStatus?: (status: VaultStatus) => void;
   /** Called with "sealed" / "open" on every status, and "unknown" when the check fails. */
   onState?: (state: VaultState) => void;
+  /** The page already shows a sign-in box, so this bar does not add a second one. */
+  pageShowsSignIn?: boolean;
 }) {
   const [status, setStatus] = useState<VaultStatus | null>(null);
   const [loadError, setLoadError] = useState<LoadError>(null);
@@ -107,6 +111,8 @@ export function VaultSealBar({
   const [unlockName, setUnlockName] = useState("Windows Hello");
   const [gateDismissed, setGateDismissed] = useState(() => sessionUnsealed());
   const [usePassphrase, setUsePassphrase] = useState(false);
+  // A lock, passphrase, passkey or backup action was refused: this browser is not signed in.
+  const [needsSignIn, setNeedsSignIn] = useState(false);
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   const onStateRef = useRef(onState);
@@ -136,6 +142,12 @@ export function VaultSealBar({
       tone,
       text: redactShown(text, [passphrase, newPhrase, sessionPassphrase(), readAdminSession()]),
     });
+  }
+
+  /** Show why an action other than unlocking failed, and offer sign-in when that is why. */
+  function failed(err: unknown, fallback: string) {
+    if (isSignInRefusal(err)) setNeedsSignIn(true);
+    note(actionError(err, fallback), "error");
   }
 
   /** Read the lock state, reopen this tab's session if it can. Returns null on failure. */
@@ -228,7 +240,7 @@ export function VaultSealBar({
       apply(st);
       note(st.sealed ? "Vault locked." : "The vault did not lock. Try again.", st.sealed ? "success" : "error");
     } catch (err) {
-      note(actionError(err, "Could not lock the vault."), "error");
+      failed(err, "Could not lock the vault.");
     } finally {
       setBusy(null);
     }
@@ -255,7 +267,7 @@ export function VaultSealBar({
         note("Passphrase saved. The vault will ask for it after OpenVault restarts.", "success");
       }
     } catch (err) {
-      note(actionError(err, "Could not save the passphrase."), "error");
+      failed(err, "Could not save the passphrase.");
     } finally {
       setBusy(null);
     }
@@ -299,7 +311,7 @@ export function VaultSealBar({
         note("The passkey was not saved. Try again.", "error");
       }
     } catch (err) {
-      note(actionError(err, "Could not set up the passkey."), "error");
+      failed(err, "Could not set up the passkey.");
     } finally {
       setBusy(null);
     }
@@ -321,7 +333,7 @@ export function VaultSealBar({
         st.webauthn_registered ? "error" : "success",
       );
     } catch (err) {
-      note(actionError(err, "Could not turn off passkey unlock."), "error");
+      failed(err, "Could not turn off passkey unlock.");
     } finally {
       setBusy(null);
     }
@@ -347,7 +359,7 @@ export function VaultSealBar({
         st.plaintext_backup_present ? "error" : "success",
       );
     } catch (err) {
-      note(actionError(err, "Could not remove the unprotected copy. Check the passphrase."), "error");
+      failed(err, "Could not remove the unprotected copy. Check the passphrase.");
     } finally {
       setBusy(null);
     }
@@ -799,6 +811,17 @@ export function VaultSealBar({
       ) : null}
 
       {!showGate ? noticeEl : null}
+
+      {needsSignIn && !pageShowsSignIn ? (
+        <AdminRequiredNotice
+          title="Sign in this browser to change the vault"
+          message="Locking the vault and changing its passphrase or passkey need this browser signed in. You sign in once."
+          onSignedIn={() => {
+            setNeedsSignIn(false);
+            note("Signed in. Press the button again.");
+          }}
+        />
+      ) : null}
     </div>
   );
 }

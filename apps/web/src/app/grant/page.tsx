@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { apiGet, isApiError } from "@/lib/api/client";
+import { adminRequiredMessage } from "@/keys/errors";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
@@ -25,9 +26,7 @@ const POLL_MS = 5_000;
 
 function describeError(err: unknown): string {
   if (isApiError(err)) {
-    if (err.status === 401) {
-      return "OpenVault wants the admin key for this. Open the console on this computer, or paste the admin token on the Providers page.";
-    }
+    if (err.status === 401) return adminRequiredMessage();
     if (err.status === 403) {
       // app.py _require_loopback: the list only answers on this computer.
       return "OpenVault only shows app requests on the computer it runs on. Open the console on that computer.";

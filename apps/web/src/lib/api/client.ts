@@ -15,9 +15,12 @@
  *
  * Admin routes attach `X-OpenVault-Admin` from the Providers session when the
  * caller did not set it. The token is not logged.
+ * Browser requests to this console also carry this browser's sign-in
+ * (`X-OpenVault-Console`, see consoleSession.ts); the middleware strips it.
  */
 
 import { mergeAdminHeader, readAdminSession } from "./adminSession";
+import { consoleSessionHeaders } from "./consoleSession";
 
 /** Where a request went wrong. `http` means the server answered and refused. */
 export type ApiFailureKind = "http" | "network" | "timeout" | "aborted" | "parse";
@@ -238,7 +241,7 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
 
   const headers: Record<string, string> = mergeAdminHeader(
     path,
-    { Accept: "application/json", ...options.headers },
+    { Accept: "application/json", ...consoleSessionHeaders(url), ...options.headers },
     readAdminSession(),
   );
   let payload: string | undefined;
