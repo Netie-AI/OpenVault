@@ -429,13 +429,20 @@ class UsageStore:
         return float(row["usd"])
 
     def ask_escalations(self, *, service_id: str, ask_id: str, role: str) -> int:
-        """How many requests of this ask already walked ``role`` as an escalation."""
+        """How many escalations of this ask to ``role`` were served.
+
+        Only a served hop (status below 400) uses the escalation. A refusal
+        that never reached a provider (a cap 402, a limiter 429, an upstream
+        5xx) leaves the one escalation for a retry.
+        """
         if not service_id or not ask_id:
             return 0
         with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute(
-                "SELECT COUNT(*) AS n FROM route_spend "
-                "WHERE service_id=? AND ask_id=? AND route_role=? AND route_tier=?",
+                "SELECT COUNT(*) AS n FROM route_spend r "
+                "JOIN usage_events u ON u.event_id = r.event_id "
+                "WHERE r.service_id=? AND r.ask_id=? AND r.route_role=? AND r.route_tier=? "
+                "AND u.status < 400",
                 (service_id, ask_id, role, "escalated"),
             ).fetchone()
         return int(row["n"])
@@ -458,7 +465,7 @@ class UsageStore:
                 "MIN(created_at) AS first_at, MAX(created_at) AS last_at "
                 "FROM route_spend WHERE ask_id != ? AND created_at >= ? "
                 "AND (? IS NULL OR service_id = ?) "
-                "GROUP BY service_id, ask_id ORDER BY first_at ASC LIMIT ?",
+                "GROUP BY service_id, ask_id ORDER BY first_at DESC LIMIT ?",
                 (
                     COST_UNKNOWN,
                     "escalated",

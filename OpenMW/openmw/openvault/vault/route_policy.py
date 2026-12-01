@@ -352,7 +352,7 @@ def parse_ask_id(value: str | None) -> str | None:
     text = value.strip()
     if not text:
         return None
-    if not _ASK_ID_RE.match(text):
+    if not _ASK_ID_RE.fullmatch(text):
         raise ValueError("ask id")
     return text
 
@@ -419,6 +419,12 @@ _ESCALATING_LOCK = threading.Lock()
 #: the ledger check before either row is written. Bounded, oldest dropped.
 _ESCALATING: dict[tuple[str, str, str], None] = {}
 _ESCALATING_MAX = 10_000
+
+
+def release_escalation(caller_id: str, ask_id: str, role: str) -> None:
+    """Give the escalation back: the escalated request did not serve."""
+    with _ESCALATING_LOCK:
+        _ESCALATING.pop((caller_id, ask_id, role), None)
 
 
 def reset_escalations() -> None:
@@ -1065,6 +1071,7 @@ __all__ = [
     "parse_ask_id",
     "parse_route_role",
     "policy_invalid_body",
+    "release_escalation",
     "requested_completions",
     "reset_escalations",
     "reset_pending",

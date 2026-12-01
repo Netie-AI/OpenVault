@@ -535,6 +535,33 @@ def test_retry_heavier_walks_the_heavy_list_once_per_ask(
     assert other.status_code == 200, other.text
 
 
+def _upstream_error() -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = 500
+    resp.text = '{"error": {"message": "upstream down"}}'
+    resp.headers = {}
+    resp.json = MagicMock(return_value={"error": {"message": "upstream down"}})
+    return resp
+
+
+def test_an_escalation_that_did_not_serve_is_not_used_up(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    client = _client(vault)
+    headers = {"X-OV-Ask-Id": "q-11", "X-OV-Escalate": "retry_heavier"}
+    failed = _post(client, _Recorder(*[_upstream_error() for _ in range(8)]), "sql_light", headers)
+    assert failed.status_code >= 400, failed.text
+    assert UsageStore().ask_escalations(service_id=_CALLER, ask_id="q-11", role="sql") == 0
+
+    retry = _post(client, _Recorder(_ok(_HEAVY)), "sql_light", headers)
+    assert retry.status_code == 200, retry.text
+    assert retry.headers["X-OV-Route-Tier"] == "escalated"
+    assert UsageStore().ask_escalations(service_id=_CALLER, ask_id="q-11", role="sql") == 1
+    assert _post(client, _Recorder(), "sql_light", headers).status_code == 409
+
+
 def test_escalation_is_counted_from_the_ledger_after_a_restart(
     vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
 ) -> None:

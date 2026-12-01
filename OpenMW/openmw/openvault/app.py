@@ -191,6 +191,7 @@ from openmw.openvault.vault.route_policy import (
     load_route_policy,
     parse_route_role,
     policy_invalid_body,
+    release_escalation,
     role_conflict_body,
     unknown_role_body,
     usage_pair,
@@ -854,7 +855,8 @@ class ChatBody(BaseModel):
     role: Any = Field(
         default=None,
         description=(
-            "Route role: sql | tool | reason | summarize | grain | ontology | escalate. "
+            "Route role: sql | tool | reason | summarize | grain | ontology | plan | "
+            "codegen | early_clarify | sql_light | reason_light | escalate. "
             "Picks the ordered model list "
             "from the route policy (free first) and falls back down it in order. "
             "escalate is empty unless an operator route policy lists hops for it. "
@@ -3898,6 +3900,9 @@ def create_app(
                 # The row now carries this spend; the in-flight hold must go.
                 if not keep_hold:
                     spend.release()
+                if status >= 400 and spend.route_tier == "escalated" and spend.ask is not None:
+                    # Nothing served: the one escalation for this ask stays unused.
+                    release_escalation(spend.caller_id, spend.ask.ask_id, spend.route_role)
 
         def _stamped(
             result: dict[str, Any], *, tokens_in: int | None = None, tokens_out: int | None = None
