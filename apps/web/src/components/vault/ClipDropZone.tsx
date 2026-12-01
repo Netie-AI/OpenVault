@@ -35,7 +35,7 @@ export function ClipDropZone({
   knownProviderIds,
   providerNames,
   disabled = false,
-  disabledHint = "Unlock the vault above to add keys.",
+  disabledHint = "Unlock the vault to add keys.",
 }: Props) {
   const [hint, setHint] = useState<string | null>(null);
   const [chip, setChip] = useState<string | null>(null);
@@ -109,7 +109,7 @@ export function ClipDropZone({
     if (disabled) return;
     try {
       if (!navigator.clipboard?.readText) {
-        setHint(`This browser does not allow reading the clipboard. Press ${shortcut} instead.`);
+        setHint(`This browser cannot read the clipboard. Press ${shortcut} instead.`);
         return;
       }
       const text = await navigator.clipboard.readText();
@@ -117,13 +117,13 @@ export function ClipDropZone({
         setChip(null);
         setHint(
           text.trim()
-            ? "What you copied does not look like an API key. Copy the key again, then try once more."
-            : "Your clipboard is empty. Copy the key first, then try again.",
+            ? "That is not an API key. Copy the key and try again."
+            : "Your clipboard is empty. Copy the key first.",
         );
       }
     } catch {
       setChip(null);
-      setHint(`The browser blocked reading the clipboard. Press ${shortcut} on this page instead.`);
+      setHint(`The browser blocked the clipboard. Press ${shortcut} instead.`);
     }
   }
 
@@ -134,15 +134,15 @@ export function ClipDropZone({
     const text =
       e.dataTransfer.getData("text/plain") || e.dataTransfer.getData("text") || "";
     if (offer(text, true)) return;
-    setHint("That does not look like an API key. Drop the key text itself.");
+    setHint("That is not an API key. Drop the key text itself.");
     setChip(null);
   }
 
   const lead = disabled
     ? disabledHint
     : hero
-      ? `Press ${shortcut} anywhere on this page, or drag a key here. We ask before saving it.`
-      : `Have a key copied? Press ${shortcut} on this page or drag it here.`;
+      ? `Copy a key, then press ${shortcut} or drop it here.`
+      : `Copied a key? Press ${shortcut} or drop it here.`;
 
   const pasteButton = (
     <Button
@@ -152,7 +152,7 @@ export function ClipDropZone({
       disabled={disabled}
     >
       <ClipboardPaste aria-hidden />
-      Paste from clipboard
+      Paste key
     </Button>
   );
 
@@ -170,34 +170,37 @@ export function ClipDropZone({
       data-glass
       className={
         (hero
-          ? "ov-clipdrop rounded-2xl border-2 border-dashed px-5 py-10 text-center sm:px-6 sm:py-12 "
-          : "ov-clipdrop flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-3 text-sm ") +
-        (dragOver ? "border-foreground bg-accent/40 " : hero ? "border-border bg-card " : "border-border bg-card/60 ") +
+          ? "ov-clipdrop rounded-2xl border-2 border-dashed px-5 py-10 text-center sm:px-6 "
+          : "ov-clipdrop flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed px-4 py-2.5 text-sm ") +
+        (dragOver ? "border-foreground bg-accent/40 " : "border-border ") +
         "outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
       }
       data-pulse={pulsing ? "1" : undefined}
     >
       {hero ? (
         <>
-          <p className="text-base font-medium text-foreground">Paste a key to add it</p>
-          <p className="mx-auto mt-2 max-w-md text-sm text-muted-foreground">{lead}</p>
-          {chip ? (
-            <p
-              key={chip}
-              className="ov-chip-in mx-auto mt-3 inline-block rounded-full border border-border px-2.5 py-0.5 text-xs text-foreground"
-            >
-              {chip}
-            </p>
-          ) : null}
-          {hint ? <p className="mx-auto mt-3 max-w-md text-xs text-warning">{hint}</p> : null}
-          <div className="mt-5 flex justify-center">{pasteButton}</div>
+          <p className="mx-auto max-w-md text-sm text-muted-foreground">{lead}</p>
+          <div role="status" aria-live="polite">
+            {chip ? (
+              <p
+                key={chip}
+                className="ov-chip-in mx-auto mt-3 inline-block rounded-full border border-border px-2.5 py-0.5 text-xs text-foreground"
+              >
+                {chip}
+              </p>
+            ) : null}
+            {hint ? <p className="mx-auto mt-3 max-w-md text-xs text-warning">{hint}</p> : null}
+          </div>
+          <div className="mt-4 flex justify-center">{pasteButton}</div>
         </>
       ) : (
         <>
           <div className="min-w-0 flex-1">
             <p className="text-sm text-muted-foreground">{lead}</p>
-            {chip ? <p className="mt-1 text-xs text-foreground">{chip}</p> : null}
-            {hint ? <p className="mt-1 text-xs text-warning">{hint}</p> : null}
+            <div role="status" aria-live="polite">
+              {chip ? <p className="mt-1 text-xs text-foreground">{chip}</p> : null}
+              {hint ? <p className="mt-1 text-xs text-warning">{hint}</p> : null}
+            </div>
           </div>
           {pasteButton}
         </>

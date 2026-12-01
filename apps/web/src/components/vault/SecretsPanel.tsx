@@ -20,6 +20,7 @@ import DropdownMenu, { type MenuAction } from "@/components/ui/DropdownMenu";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Modal } from "@/components/ui/Modal";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { needsAdminToken, vaultErrorText, wasAborted } from "@/lib/api/keys";
 import {
   createCard,
@@ -165,7 +166,7 @@ export function SecretsPanel({
           setLoadError(null);
           return;
         }
-        setLoadError(vaultErrorText(err, "Could not load your passwords and cards."));
+        setLoadError(vaultErrorText(err, "Could not load your passwords and cards. Try again."));
       }
     })();
     return () => ac.abort();
@@ -226,14 +227,19 @@ export function SecretsPanel({
 
   async function runRow(row: SecretRow, action: () => Promise<unknown>, done: string, fallback: string) {
     setBusy(row.id);
+    setNotice(null);
     noteFor(row.id, null);
     hide(row.id);
     try {
-      await action();
-      await refresh();
+      try {
+        await action();
+      } catch (err) {
+        noteFor(row.id, { tone: "error", text: failed(err, fallback) });
+        return;
+      }
+      // The action worked; a failed list reload must not report it as failed.
       setNotice({ tone: "ok", text: done });
-    } catch (err) {
-      noteFor(row.id, { tone: "error", text: failed(err, fallback) });
+      await refresh().catch(() => setReloadTick((n) => n + 1));
     } finally {
       setBusy(null);
     }
@@ -255,7 +261,7 @@ export function SecretsPanel({
         showValue(row.id, secret);
       }
     } catch (err) {
-      noteFor(row.id, { tone: "error", text: failed(err, "Could not show this item.") });
+      noteFor(row.id, { tone: "error", text: failed(err, "Could not show this item. Try again.") });
     } finally {
       setBusy(null);
     }
@@ -270,7 +276,7 @@ export function SecretsPanel({
     } catch {
       noteFor(row.id, {
         tone: "error",
-        text: "The browser blocked copying. Select the text and copy it yourself.",
+        text: "Copy was blocked. Select the text and copy it.",
       });
     }
   }
@@ -311,7 +317,7 @@ export function SecretsPanel({
       setNotice({ tone: "ok", text: "Password saved." });
       await refresh().catch(() => setReloadTick((n) => n + 1));
     } catch (err) {
-      setFormError(failed(err, "Could not save the password."));
+      setFormError(failed(err, "Could not save the password. Try again."));
     } finally {
       setBusy(null);
     }
@@ -352,7 +358,7 @@ export function SecretsPanel({
       setNotice({ tone: "ok", text: "Card saved." });
       await refresh().catch(() => setReloadTick((n) => n + 1));
     } catch (err) {
-      setFormError(failed(err, "Could not save the card."));
+      setFormError(failed(err, "Could not save the card. Try again."));
     } finally {
       setBusy(null);
     }
@@ -388,10 +394,10 @@ export function SecretsPanel({
       setRotateValue("");
       setRotateMonth("");
       setRotateYear("");
-      setNotice({ tone: "ok", text: `Replaced ${row.label}. The old value is kept as history.` });
+      setNotice({ tone: "ok", text: `Replaced ${row.label}.` });
       await refresh().catch(() => setReloadTick((n) => n + 1));
     } catch (err) {
-      setFormError(failed(err, "Could not replace it."));
+      setFormError(failed(err, "Could not replace it. Try again."));
     } finally {
       setBusy(null);
     }
@@ -400,12 +406,19 @@ export function SecretsPanel({
   async function confirmAction() {
     if (!confirm) return;
     const { kind, row } = confirm;
-    setConfirm(null);
+    // The dialog stays open with busy text until the call ends; a failure shows on the row.
     if (kind === "delete") {
-      await runRow(row, () => deleteSecret(row.id), `Deleted ${row.label}.`, "Could not delete it.");
+      await runRow(row, () => deleteSecret(row.id), `Deleted ${row.label}.`, "Could not delete it. Try again.");
     } else {
-      await runRow(row, () => revokeSecret(row.id), `Retired ${row.label}.`, "Could not retire it.");
+      await runRow(row, () => revokeSecret(row.id), `Retired ${row.label}.`, "Could not retire it. Try again.");
     }
+    setConfirm(null);
+  }
+
+  function openCreate(mode: Exclude<CreateMode, null>) {
+    resetCreateForms();
+    setNotice(null);
+    setCreateMode(mode);
   }
 
   const q = filter.trim().toLowerCase();
@@ -435,10 +448,12 @@ export function SecretsPanel({
   const rotateValid =
     Boolean(rotateValue.trim()) && !rotateErrors.pan && !rotateErrors.month && !rotateErrors.year;
 
+
   const groupProps = {
     revealed,
     busy,
     sealed,
+    addDisabled,
     rowNotice,
     onReveal: (row: SecretRow) => void toggleReveal(row),
     onCopy: (row: SecretRow) => void copyValue(row),
@@ -446,60 +461,28 @@ export function SecretsPanel({
     onRetire: (row: SecretRow) => setConfirm({ kind: "retire", row }),
     onDelete: (row: SecretRow) => setConfirm({ kind: "delete", row }),
   };
+  const confirmBusy = confirm != null && busy === confirm.row.id;
+  const rotateBusy = rotateTarget != null && busy === `rotate-${rotateTarget.id}`;
+  // A dialog stays open while it saves, so a failure is shown in it, not lost.
+  const createBusy = busy === "create-pw" || busy === "create-card" || busy === "create-totp";
+  const closeCreateIfIdle = () => {
+    if (!createBusy) closeCreate();
+  };
+  const closeRotateIfIdle = () => {
+    if (!rotateBusy) setRotateTarget(null);
+  };
 
   return (
     <section className="mt-10 space-y-4" aria-labelledby="vault-secrets-title">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="min-w-0">
-          <h2 id="vault-secrets-title" className="text-base font-semibold text-foreground">
-            Passwords and cards
-          </h2>
-          <p className="mt-0.5 text-sm text-muted-foreground">
-            Website passwords, sign-in codes and payment cards, kept in the same encrypted vault.
-            Values stay hidden until you click Show.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={addDisabled}
-            onClick={() => {
-              resetCreateForms();
-              setCreateMode("password");
-            }}
-          >
-            Add password
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={addDisabled}
-            onClick={() => {
-              resetCreateForms();
-              setCreateMode("totp");
-            }}
-          >
-            Add sign-in code
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={addDisabled}
-            onClick={() => {
-              resetCreateForms();
-              setCreateMode("card");
-            }}
-          >
-            Add card
-          </Button>
-        </div>
+      <div className="min-w-0">
+        <h2 id="vault-secrets-title" className="text-base font-semibold text-foreground">
+          Passwords and cards
+        </h2>
+        <p className="mt-0.5 text-sm text-muted-foreground">Hidden until you click Show.</p>
       </div>
 
       {sealState === true ? (
-        <p className="text-xs text-muted-foreground">
-          Unlock the vault above to add or show passwords and cards.
-        </p>
+        <p className="text-sm text-muted-foreground">Unlock the vault to add or show items.</p>
       ) : null}
 
       {(secrets?.length ?? 0) > 8 ? (
@@ -513,20 +496,19 @@ export function SecretsPanel({
       ) : null}
 
       {notice ? (
-        <p role="status" className={`text-sm ${TONE_CLASS[notice.tone]}`}>
+        <p role="status" aria-live="polite" className={`text-sm ${TONE_CLASS[notice.tone]}`}>
           {notice.text}
         </p>
       ) : null}
 
       {adminNeeded && adminNoticeAbove ? (
         <p role="status" className="text-sm text-muted-foreground">
-          Passwords and cards load once this browser is signed in. Use the sign-in box at the top
-          of this page.
+          Sign in at the top of this page to see them.
         </p>
       ) : adminNeeded ? (
         <AdminTokenNotice
-          title="Sign in this browser to see passwords and cards"
-          body="Passwords and cards stay hidden until this browser is signed in. You sign in once."
+          title="Sign in to see passwords and cards"
+          body="They stay hidden until this browser is signed in. You sign in once."
           onSignedIn={() => setReloadTick((n) => n + 1)}
         />
       ) : loadError ? (
@@ -534,42 +516,49 @@ export function SecretsPanel({
           data-glass
           className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-destructive/40 bg-destructive/10 p-4"
         >
-          <p className="min-w-0 flex-1 text-sm text-destructive">{loadError}</p>
+          <p role="alert" className="min-w-0 flex-1 text-sm text-destructive">
+            {loadError}
+          </p>
           <Button variant="outline" size="sm" onClick={() => setReloadTick((n) => n + 1)}>
             Try again
           </Button>
         </div>
       ) : secrets === null ? (
-        <div
-          data-glass
-          aria-busy
-          className="space-y-3 rounded-2xl border border-border bg-card p-4"
-        >
-          <p className="text-sm text-muted-foreground">Loading passwords and cards…</p>
+        <div data-glass aria-busy className="space-y-3 rounded-2xl border border-border bg-card p-4">
+          <p className="text-sm text-muted-foreground">Loading…</p>
           <div className="h-3 w-2/3 animate-pulse rounded bg-muted" />
           <div className="h-3 w-1/2 animate-pulse rounded bg-muted" />
         </div>
       ) : (
-        <>
+        <div data-glass className="divide-y divide-border rounded-2xl border border-border bg-card">
           <SecretGroup
             title="Passwords"
-            empty="No passwords yet. Click Add password to save one."
+            addLabel="Add password"
+            empty="No passwords yet."
             rows={passwords}
+            onAdd={() => openCreate("password")}
             {...groupProps}
           />
-          {totps.length > 0 ? (
-            <SecretGroup title="Sign-in codes" empty="" rows={totps} {...groupProps} />
-          ) : null}
+          <SecretGroup
+            title="Sign-in codes"
+            addLabel="Add sign-in code"
+            empty="No sign-in codes yet."
+            rows={totps}
+            onAdd={() => openCreate("totp")}
+            {...groupProps}
+          />
           <SecretGroup
             title="Payment cards"
-            empty="No cards yet. Click Add card to save one."
+            addLabel="Add card"
+            empty="No cards yet."
             rows={cards}
+            onAdd={() => openCreate("card")}
             {...groupProps}
           />
-        </>
+        </div>
       )}
 
-      <Modal isOpen={createMode === "password"} onClose={closeCreate} maxWidth="28rem" minWidth="min(20rem, 92vw)">
+      <Modal isOpen={createMode === "password"} onClose={closeCreateIfIdle} maxWidth="28rem" minWidth="min(20rem, 92vw)">
         <form
           className="space-y-4 p-1"
           onSubmit={(e) => {
@@ -577,17 +566,14 @@ export function SecretsPanel({
             if (pwValid && busy !== "create-pw") void submitPassword();
           }}
         >
-          <div>
-            <h3 className="text-base font-semibold text-foreground">Add a password</h3>
-            <p className="mt-1 text-xs text-muted-foreground">Fields marked * are required.</p>
-          </div>
-          <Field id="pw-label" label="Name" value={pwLabel} onChange={setPwLabel} required placeholder="For example: Bank login" />
+          <h3 className="text-base font-semibold text-foreground">Add password</h3>
+          <Field id="pw-label" label="Name" value={pwLabel} onChange={setPwLabel} required placeholder="Bank login" />
           <Field id="pw-user" label="Username or email" value={pwUser} onChange={setPwUser} />
           <Field id="pw-url" label="Website" value={pwUrl} onChange={setPwUrl} inputMode="url" placeholder="https://example.com" />
           <Field id="pw-secret" label="Password" value={pwSecret} onChange={setPwSecret} type="password" required />
           {formError ? <p role="alert" className="text-sm text-destructive">{formError}</p> : null}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={closeCreate}>
+            <Button type="button" variant="ghost" disabled={createBusy} onClick={closeCreate}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy === "create-pw" || !pwValid}>
@@ -597,7 +583,7 @@ export function SecretsPanel({
         </form>
       </Modal>
 
-      <Modal isOpen={createMode === "totp"} onClose={closeCreate} maxWidth="28rem" minWidth="min(20rem, 92vw)">
+      <Modal isOpen={createMode === "totp"} onClose={closeCreateIfIdle} maxWidth="28rem" minWidth="min(20rem, 92vw)">
         <form
           className="space-y-4 p-1"
           onSubmit={(e) => {
@@ -606,20 +592,19 @@ export function SecretsPanel({
           }}
         >
           <div>
-            <h3 className="text-base font-semibold text-foreground">Add a sign-in code</h3>
+            <h3 className="text-base font-semibold text-foreground">Add sign-in code</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              Paste the setup key from the site&apos;s two-step sign-in page, or its otpauth:// link.
-              OpenVault shows the current six digits when you click Show and never shows the setup
-              key again. Fields marked * are required.
+              Paste the setup key or otpauth:// link from the site&apos;s two-step sign-in page.
+              Show gives the current code; the setup key is never shown again.
             </p>
           </div>
-          <Field id="totp-label" label="Name" value={totpLabel} onChange={setTotpLabel} required placeholder="For example: GitHub" />
+          <Field id="totp-label" label="Name" value={totpLabel} onChange={setTotpLabel} required placeholder="GitHub" />
           <Field id="totp-user" label="Username or email" value={totpUser} onChange={setTotpUser} />
           <Field id="totp-url" label="Website" value={totpUrl} onChange={setTotpUrl} inputMode="url" placeholder="https://example.com" />
           <Field id="totp-seed" label="Setup key" value={totpSeed} onChange={setTotpSeed} type="password" required />
           {formError ? <p role="alert" className="text-sm text-destructive">{formError}</p> : null}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={closeCreate}>
+            <Button type="button" variant="ghost" disabled={createBusy} onClick={closeCreate}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy === "create-totp" || !totpValid}>
@@ -629,7 +614,7 @@ export function SecretsPanel({
         </form>
       </Modal>
 
-      <Modal isOpen={createMode === "card"} onClose={closeCreate} maxWidth="28rem" minWidth="min(20rem, 92vw)">
+      <Modal isOpen={createMode === "card"} onClose={closeCreateIfIdle} maxWidth="28rem" minWidth="min(20rem, 92vw)">
         <form
           className="space-y-4 p-1"
           onSubmit={(e) => {
@@ -638,13 +623,12 @@ export function SecretsPanel({
           }}
         >
           <div>
-            <h3 className="text-base font-semibold text-foreground">Add a payment card</h3>
+            <h3 className="text-base font-semibold text-foreground">Add card</h3>
             <p className="mt-1 text-xs text-muted-foreground">
-              Do not enter the security code (CVV). OpenVault never stores it. Fields marked * are
-              required.
+              Leave out the security code (CVV). It is never stored.
             </p>
           </div>
-          <Field id="card-label" label="Name" value={cardLabel} onChange={setCardLabel} required placeholder="For example: Personal Visa" />
+          <Field id="card-label" label="Name" value={cardLabel} onChange={setCardLabel} required placeholder="Personal Visa" />
           <Field
             id="card-pan"
             label="Card number"
@@ -682,7 +666,7 @@ export function SecretsPanel({
           </div>
           {formError ? <p role="alert" className="text-sm text-destructive">{formError}</p> : null}
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={closeCreate}>
+            <Button type="button" variant="ghost" disabled={createBusy} onClick={closeCreate}>
               Cancel
             </Button>
             <Button type="submit" disabled={busy === "create-card" || !cardValid}>
@@ -694,7 +678,7 @@ export function SecretsPanel({
 
       <Modal
         isOpen={rotateTarget != null}
-        onClose={() => setRotateTarget(null)}
+        onClose={closeRotateIfIdle}
         maxWidth="28rem"
         minWidth="min(20rem, 92vw)"
       >
@@ -703,14 +687,12 @@ export function SecretsPanel({
             className="space-y-4 p-1"
             onSubmit={(e) => {
               e.preventDefault();
-              if (rotateValid && busy !== `rotate-${rotateTarget.id}`) void submitRotate();
+              if (rotateValid && !rotateBusy) void submitRotate();
             }}
           >
             <div>
               <h3 className="text-base font-semibold text-foreground">Replace {rotateTarget.label}</h3>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Saves the new value and keeps the old one in the list as replaced.
-              </p>
+              <p className="mt-1 text-xs text-muted-foreground">The old value stays in the list, marked replaced.</p>
             </div>
             {rotateTarget.kind === "password" ? (
               <Field
@@ -759,18 +741,25 @@ export function SecretsPanel({
             )}
             {formError ? <p role="alert" className="text-sm text-destructive">{formError}</p> : null}
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="ghost" onClick={() => setRotateTarget(null)}>
+              <Button type="button" variant="ghost" disabled={rotateBusy} onClick={() => setRotateTarget(null)}>
                 Cancel
               </Button>
-              <Button type="submit" disabled={busy === `rotate-${rotateTarget.id}` || !rotateValid}>
-                {busy === `rotate-${rotateTarget.id}` ? "Replacing…" : "Replace"}
+              <Button type="submit" disabled={rotateBusy || !rotateValid}>
+                {rotateBusy ? "Replacing…" : "Replace"}
               </Button>
             </div>
           </form>
         ) : null}
       </Modal>
 
-      <Modal isOpen={confirm != null} onClose={() => setConfirm(null)} maxWidth="26rem" minWidth="min(20rem, 92vw)">
+      <Modal
+        isOpen={confirm != null}
+        onClose={() => {
+          if (!confirmBusy) setConfirm(null);
+        }}
+        maxWidth="26rem"
+        minWidth="min(20rem, 92vw)"
+      >
         {confirm ? (
           <div className="space-y-4 p-1">
             <h3 className="text-base font-semibold text-foreground">
@@ -778,18 +767,25 @@ export function SecretsPanel({
             </h3>
             <p className="text-sm text-muted-foreground">
               {confirm.kind === "delete"
-                ? "This removes it from the vault for good. You cannot undo this."
-                : "It stays in the list as a record, marked as no longer in use. You cannot undo this."}
+                ? "It is removed for good. This cannot be undone."
+                : "It stays in the list, marked retired. This cannot be undone."}
             </p>
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={() => setConfirm(null)}>
+              <Button variant="ghost" disabled={confirmBusy} onClick={() => setConfirm(null)}>
                 Cancel
               </Button>
               <Button
                 variant={confirm.kind === "delete" ? "destructive" : "default"}
+                disabled={confirmBusy}
                 onClick={() => void confirmAction()}
               >
-                {confirm.kind === "delete" ? "Delete" : "Retire"}
+                {confirm.kind === "delete"
+                  ? confirmBusy
+                    ? "Deleting…"
+                    : "Delete"
+                  : confirmBusy
+                    ? "Retiring…"
+                    : "Retire"}
               </Button>
             </div>
           </div>
@@ -851,14 +847,33 @@ function Field({
   );
 }
 
+/** Short facts under a row's name, shown side by side instead of joined with dots. */
+function rowFacts(row: SecretRow): string[] {
+  if (row.kind !== "payment_card") {
+    return [row.username || "No username", row.url].filter(Boolean);
+  }
+  const brand =
+    row.brand && row.brand !== "unknown" ? row.brand.charAt(0).toUpperCase() + row.brand.slice(1) : "Card";
+  return [
+    row.last4 ? `${brand} ending ${row.last4}` : brand,
+    row.exp_month != null && row.exp_year != null
+      ? `Expires ${String(row.exp_month).padStart(2, "0")}/${row.exp_year}`
+      : "",
+    row.cardholder ?? "",
+  ].filter(Boolean);
+}
+
 function SecretGroup({
   title,
+  addLabel,
   empty,
   rows,
   revealed,
   busy,
   sealed,
+  addDisabled,
   rowNotice,
+  onAdd,
   onReveal,
   onCopy,
   onRotate,
@@ -866,12 +881,15 @@ function SecretGroup({
   onDelete,
 }: {
   title: string;
+  addLabel: string;
   empty: string;
   rows: SecretRow[];
   revealed: Record<string, string>;
   busy: string | null;
   sealed: boolean;
+  addDisabled: boolean;
   rowNotice: Record<string, Notice>;
+  onAdd: () => void;
   onReveal: (row: SecretRow) => void;
   onCopy: (row: SecretRow) => void;
   onRotate: (row: SecretRow) => void;
@@ -879,21 +897,23 @@ function SecretGroup({
   onDelete: (row: SecretRow) => void;
 }) {
   return (
-    <div data-glass className="rounded-2xl border border-border bg-card">
+    <div>
       <div className="flex items-center gap-2 px-4 py-3">
-        <span className="text-sm font-semibold text-foreground">{title}</span>
-        <span className="ml-auto rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground">
-          {rows.length}
-        </span>
+        <h3 className="text-sm font-semibold text-foreground">{title}</h3>
+        <span className="text-xs text-muted-foreground">{rows.length}</span>
+        <Button variant="outline" size="sm" className="ml-auto" disabled={addDisabled} onClick={onAdd}>
+          {addLabel}
+        </Button>
       </div>
       {rows.length === 0 ? (
-        <p className="border-t border-border px-4 py-5 text-sm text-muted-foreground">{empty}</p>
+        <p className="px-4 pb-4 text-sm text-muted-foreground">{empty}</p>
       ) : (
         <ul>
           {rows.map((row) => {
             const active = row.lifecycle === "active";
             const shown = revealed[row.id];
             const note = rowNotice[row.id];
+            const rowBusy = busy === row.id;
             const isTotp = row.kind === "totp";
             const menu: MenuAction[] = [
               // A sign-in code has no Replace: save a new one instead.
@@ -903,21 +923,21 @@ function SecretGroup({
                     {
                       id: "replace",
                       label: "Replace…",
-                      disabled: sealed || !active || busy === row.id,
+                      disabled: !active || rowBusy,
                       onClick: () => onRotate(row),
                     },
                   ]),
               {
                 id: "retire",
                 label: "Retire…",
-                disabled: sealed || !active || busy === row.id,
+                disabled: !active || rowBusy,
                 onClick: () => onRetire(row),
               },
               {
                 id: "delete",
                 label: "Delete…",
                 variant: "danger",
-                disabled: sealed || busy === row.id,
+                disabled: rowBusy,
                 onClick: () => onDelete(row),
               },
             ];
@@ -930,49 +950,31 @@ function SecretGroup({
                   <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-foreground">
                     <span className="break-words">{row.label}</span>
                     {!active ? (
-                      <span className="rounded-full border border-border px-2 py-0.5 text-[11px] font-normal text-muted-foreground">
+                      <StatusBadge tone={row.lifecycle === "compromised" ? "danger" : "neutral"}>
                         {LIFECYCLE_WORDS[row.lifecycle as Exclude<SecretLifecycle, "active">] ?? "Not in use"}
-                      </span>
+                      </StatusBadge>
                     ) : null}
                   </p>
-                  <p className="mt-0.5 break-words text-xs text-muted-foreground">
-                    {row.kind !== "payment_card" ? (
-                      <>
-                        {row.username || "No username"}
-                        {row.url ? ` · ${row.url}` : ""}
-                      </>
-                    ) : (
-                      <>
-                        {row.brand && row.brand !== "unknown"
-                          ? row.brand.charAt(0).toUpperCase() + row.brand.slice(1)
-                          : "Card"}
-                        {row.last4 ? ` ending ${row.last4}` : ""}
-                        {row.exp_month != null && row.exp_year != null
-                          ? ` · Expires ${String(row.exp_month).padStart(2, "0")}/${row.exp_year}`
-                          : ""}
-                        {row.cardholder ? ` · ${row.cardholder}` : ""}
-                      </>
-                    )}
+                  <p className="mt-0.5 flex flex-wrap gap-x-3 break-words text-xs text-muted-foreground">
+                    {rowFacts(row).map((fact, i) => (
+                      <span key={i}>{fact}</span>
+                    ))}
                   </p>
                   {shown ? (
-                    <div className="mt-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
-                      <p className="break-all font-mono text-xs text-foreground">{shown}</p>
-                      <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                        <button
-                          type="button"
-                          className="font-medium text-foreground underline-offset-2 hover:underline"
-                          onClick={() => onCopy(row)}
-                        >
-                          Copy
-                        </button>
-                        <span>{isTotp ? "Current code. " : ""}Hidden again in 15 seconds.</span>
-                      </div>
+                    <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-1.5">
+                      <p className="min-w-0 flex-1 break-all font-mono text-xs text-foreground">{shown}</p>
+                      <Button variant="ghost" size="sm" onClick={() => onCopy(row)}>
+                        Copy
+                      </Button>
+                      <span className="text-[11px] text-muted-foreground">
+                        {isTotp ? "Current code. " : ""}Hides in {REVEAL_TTL_MS / 1000} s
+                      </span>
                     </div>
                   ) : (
                     <p className="mt-0.5 font-mono text-xs text-muted-foreground">{row.masked || "••••••••"}</p>
                   )}
                   {note ? (
-                    <p role="status" className={`mt-1.5 text-xs ${TONE_CLASS[note.tone]}`}>
+                    <p role="status" aria-live="polite" className={`mt-1.5 text-xs ${TONE_CLASS[note.tone]}`}>
                       {note.text}
                     </p>
                   ) : null}
@@ -984,16 +986,18 @@ function SecretGroup({
                     disabled={sealed || busy === `reveal-${row.id}`}
                     onClick={() => onReveal(row)}
                   >
-                    {busy === `reveal-${row.id}` ? "Showing…" : shown ? "Hide" : "Show"}
+                    {busy === `reveal-${row.id}`
+                      ? "Showing…"
+                      : shown
+                        ? "Hide"
+                        : isTotp
+                          ? "Show code"
+                          : "Show"}
                   </Button>
                   <DropdownMenu
                     actions={menu}
-                    trigger={
-                      <span className="inline-flex h-8 items-center rounded-lg px-3 text-xs font-medium text-foreground/60 hover:bg-accent hover:text-accent-foreground">
-                        More
-                        <span className="sr-only"> actions for {row.label}</span>
-                      </span>
-                    }
+                    disabled={sealed}
+                    triggerAriaLabel={`More actions for ${row.label}`}
                   />
                 </div>
               </li>

@@ -1,18 +1,19 @@
 "use client";
 
 /**
- * Keys: get, bring, or connect the AI keys OpenVault uses.
+ * Keys: get, save, or connect the AI keys OpenVault uses.
  *
  * Product lock:
  *  1. Subscribe shows a Cortex API key only. The issued `ov_` token is framed
  *     as a Cortex key; no hop vendor or fake vendor string on that screen.
  *  2. Your own key shows the provider name the user pasted (honest labels).
  *  3. Free keys are two short steps: Register, then Install.
- *  4. Per-upstream status stays on /vault, not here.
+ *  4. Per-provider status stays on /vault, not here.
  *
- * The subscribe section is literal copy on purpose. It is kept in lockstep with
- * src/keys/copy.ts and OpenMW/openmw/openvault/vault/key_ui_copy.py, and
- * OpenMW/tests/test_key_ui.py reads this file's source to lock it.
+ * The subscribe section is literal copy on purpose: OpenMW/tests/test_key_ui.py
+ * reads this file's source between the subscribe and byok section ids and
+ * requires "Cortex API key", "Safety:", "Powered by top-tier AI", "$10" and
+ * "$8" there, with no hop vendor name.
  */
 
 import {
@@ -22,6 +23,7 @@ import {
   useMemo,
   useState,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
@@ -29,7 +31,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { Tabs, type TabDef } from "@/components/ui/Tabs";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { cn } from "@/lib/utils";
 import { apiPost } from "@/lib/api/client";
 import {
@@ -131,13 +135,39 @@ const MSG_TONE = {
 const CARD = "rounded-2xl border border-border bg-card p-5 sm:p-6";
 const H2 = "text-lg font-semibold tracking-tight text-foreground";
 const LEAD = "mt-1 text-sm text-muted-foreground";
-const LOCKED_NOTE =
-  "mt-4 rounded-lg border border-warning-border bg-warning-bg px-3 py-2 text-sm text-warning";
+const LINK = "font-medium text-foreground underline underline-offset-2 hover:no-underline";
+
+/**
+ * Result line for an action. Always in the DOM so screen readers hear the
+ * change; `extra` follows the text only after a success.
+ */
+function StatusLine({
+  msg,
+  extra,
+  className,
+}: {
+  msg: Msg;
+  extra?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <p
+      role="status"
+      aria-live="polite"
+      className={cn("text-sm", msg ? [MSG_TONE[msg.tone], className] : "sr-only")}
+    >
+      {msg?.text}
+      {msg?.tone === "success" && extra ? <> {extra}</> : null}
+    </p>
+  );
+}
 
 export default function KeysPage() {
   // null until the URL hash is read, so a #free link never flashes Subscribe first.
   const [path, setPath] = useState<KeyPath | null>(null);
-  const [busy, setBusy] = useState<"issue" | "byok" | null>(null);
+  // Separate flags: finishing one action must not re-enable the other mid-flight.
+  const [issuing, setIssuing] = useState(false);
+  const [savingByok, setSavingByok] = useState(false);
   const [vault, setVault] = useState<VaultState>("checking");
 
   const [issued, setIssued] = useState("");
@@ -183,7 +213,7 @@ export default function KeysPage() {
 
   useEffect(() => {
     const ac = new AbortController();
-    // Price chips are extra; the price sentence below stands on its own if this fails.
+    // Pack chips are extra; the price line stands on its own if this fails.
     listRoutePacks(ac.signal)
       .then(setPacks)
       .catch(() => undefined);
@@ -195,7 +225,7 @@ export default function KeysPage() {
       const keys = await listKeys(signal);
       setCortexKeys(keys.filter(isIssuedCortexKey));
     } catch {
-      /* locked or unreachable: the tab falls back to the "no key yet" line */
+      /* locked or unreachable: the tab shows "No key yet" */
     }
   }, []);
 
@@ -217,22 +247,23 @@ export default function KeysPage() {
   );
 
   async function issueCortex() {
-    setBusy("issue");
+    if (issuing) return;
+    setIssuing(true);
     setSubscribeMsg(null);
     try {
       const res = await apiPost<{ token?: string }>("/api/keys/cortex");
       setIssued(res.token ?? "");
-      setSubscribeMsg({ tone: "success", text: "Your new Cortex API key is ready. Copy it now." });
+      setSubscribeMsg({ tone: "success", text: "Your new key is ready." });
       setSignInFor(null);
       void refreshCortexKeys();
     } catch (err) {
       if (needsAdminToken(err)) setSignInFor("issue");
       setSubscribeMsg({
         tone: "error",
-        text: keyActionError(err, "Could not get a Cortex API key. Try again."),
+        text: keyActionError(err, "Could not get a key. Try again."),
       });
     } finally {
-      setBusy(null);
+      setIssuing(false);
     }
   }
 
@@ -277,6 +308,7 @@ export default function KeysPage() {
 
   async function storeByok(e: FormEvent) {
     e.preventDefault();
+    if (savingByok) return;
     const secret = byokSecret.trim();
     if (sealed) {
       setByokMsg({ tone: "error", text: BYOK.sealed });
@@ -310,11 +342,11 @@ export default function KeysPage() {
       setByokMsg({ tone: "error", text: BYOK.sitePassword });
       return;
     }
-    setBusy("byok");
+    setSavingByok(true);
     setByokMsg(null);
     try {
       await createKey({ label, provider, secret, role: "backup", base_url: baseUrl });
-      setByokMsg({ tone: "success", text: `Saved. Your ${label} key is in the vault.` });
+      setByokMsg({ tone: "success", text: `Saved your ${label} key.` });
       setSignInFor(null);
       setByokSecret("");
       setByokName("");
@@ -322,27 +354,37 @@ export default function KeysPage() {
       setByokBaseUrl("");
     } catch (err) {
       if (needsAdminToken(err)) setSignInFor("byok");
-      setByokMsg({ tone: "error", text: keyActionError(err, "Could not save that key. Try again.") });
+      setByokMsg({ tone: "error", text: keyActionError(err, "Could not save the key. Try again.") });
     } finally {
-      setBusy(null);
+      setSavingByok(false);
     }
   }
 
   const hasCortex = cortexKeys.length > 0;
+  const haveKey = hasCortex || issued !== "";
+  const checking = vault === "checking";
+
+  // One line under the provider field: the saved name once a key is pasted, else the hint.
+  const nameHint = !byokSecret.trim() ? (
+    <span className="text-muted-foreground">{BYOK.nameHint}</span>
+  ) : honestLabel ? (
+    <span className="text-muted-foreground">
+      {BYOK.previewPrefix} <strong className="font-medium text-foreground">{honestLabel}</strong>
+    </span>
+  ) : (
+    <span className="text-warning">{BYOK.unknownProvider}</span>
+  );
 
   return (
     <PageContainer>
-      <PageHeader
-        title="Keys"
-        description="Add the AI keys OpenVault uses: get a Cortex API key, save a key you already have, or connect free providers."
-      />
+      <PageHeader title="Keys" description="Add the AI keys OpenVault uses." />
 
       <VaultSealBar onState={setVault} pageShowsSignIn={showSignIn} />
 
       {showSignIn ? (
         <AdminRequiredNotice
-          title="Sign in this browser to add keys"
-          message="Saving your own key, free keys and getting a Cortex API key need this browser signed in. You sign in once; anything you typed stays in the form."
+          title="Sign in to add keys"
+          message="Adding keys needs this browser signed in. What you typed stays."
           className="mb-5"
           onSignedIn={() => {
             const next: Msg = { tone: "info", text: "Signed in. Press the button again." };
@@ -354,7 +396,13 @@ export default function KeysPage() {
         />
       ) : null}
 
-      <Tabs<KeyPath | ""> tabs={TABS} value={path ?? ""} onChange={activate} className="mb-6" />
+      <Tabs<KeyPath | "">
+        tabs={TABS}
+        value={path ?? ""}
+        onChange={activate}
+        ariaLabel="Ways to add a key"
+        className="mb-6"
+      />
 
       {path === null ? (
         <div className="max-w-2xl" aria-hidden>
@@ -365,83 +413,82 @@ export default function KeysPage() {
       {path === "subscribe" && (
         <section id="keypath-subscribe" data-testid="subscribe-screen" className="max-w-2xl">
           <div className={CARD}>
-            <h2 className={H2}>Your Cortex API key</h2>
-            <p className={LEAD}>
-              Get a Cortex API key to use with Cortex. OpenVault keeps it safe in your vault.
-            </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className={H2}>Cortex API key</h2>
+                <p className={LEAD}>Get a key for Cortex. OpenVault keeps it safe.</p>
+              </div>
+              {haveKey ? (
+                <StatusBadge tone="success">
+                  {cortexKeys.length > 1 ? `${cortexKeys.length} saved` : "Saved"}
+                </StatusBadge>
+              ) : sealed ? (
+                <StatusBadge tone="warning">Locked</StatusBadge>
+              ) : checking ? null : (
+                <StatusBadge tone="neutral">No key yet</StatusBadge>
+              )}
+            </div>
+
             {issued ? (
-              <div className="my-4 rounded-xl border border-dashed border-border p-4">
-                <p className="text-sm font-medium text-foreground">Cortex API key</p>
+              <div className="mt-4 rounded-xl border border-dashed border-border p-4">
+                <p className="text-sm font-medium text-foreground">Your new Cortex API key</p>
                 <code className="mt-1.5 block break-all text-xs text-foreground">{issued}</code>
                 <p className="mt-2 text-xs text-muted-foreground">
-                  Copy this Cortex API key now. OpenVault will not show the full key again.
+                  Copy it now. It will not be shown again.
                 </p>
               </div>
             ) : hasCortex ? (
-              <div className="my-4 rounded-xl border border-border bg-muted/40 p-4">
-                <p className="flex items-center gap-2 text-sm font-medium text-foreground">
-                  <span aria-hidden className="size-2 shrink-0 rounded-full bg-success-solid" />
-                  {cortexKeys.length === 1
-                    ? "You already have a Cortex API key in your vault."
-                    : `You already have ${cortexKeys.length} Cortex API keys in your vault.`}
-                </p>
-                <ul className="mt-2 flex flex-wrap gap-2">
+              <div className="mt-4">
+                <ul className="flex flex-wrap gap-2" aria-label="Saved Cortex API keys">
                   {cortexKeys.slice(0, 3).map((key) => (
                     <li key={key.id}>
-                      <code className="rounded-md bg-background px-2 py-0.5 text-xs text-muted-foreground">
+                      <code className="rounded-md bg-muted px-2 py-0.5 text-xs text-muted-foreground">
                         {key.masked_secret || "saved"}
                       </code>
                     </li>
                   ))}
                 </ul>
                 <p className="mt-2 text-xs text-muted-foreground">
-                  Get a new one only if you lost it. You can see them all on the{" "}
-                  <Link href="/vault" className="text-foreground underline-offset-2 hover:underline">
-                    Vault page
+                  Get a new one only if you lost yours.{" "}
+                  <Link href="/vault" className={LINK}>
+                    See all keys
                   </Link>
-                  .
                 </p>
               </div>
-            ) : (
-              <p className="my-4 text-sm text-muted-foreground">
-                You do not have a Cortex API key yet. Press Get Cortex API key to make one.
-              </p>
-            )}
-            <div className="flex flex-wrap gap-2">
-              <Button
-                variant={issued ? "outline" : "default"}
-                onClick={() => void issueCortex()}
-                disabled={busy === "issue" || writesOff}
-              >
-                {busy === "issue"
-                  ? "Getting key…"
-                  : hasCortex || issued
-                    ? "Get a new Cortex API key"
-                    : "Get Cortex API key"}
-              </Button>
+            ) : null}
+
+            <div className="mt-4 flex flex-wrap items-center gap-2">
               {issued ? <Button onClick={() => void copyCortex()}>Copy key</Button> : null}
+              <Button
+                variant={haveKey ? "outline" : "default"}
+                onClick={() => void issueCortex()}
+                disabled={issuing || writesOff}
+                aria-describedby={writesOff ? "subscribe-locked" : undefined}
+              >
+                {issuing ? "Getting key…" : haveKey ? "Get new key" : "Get key"}
+              </Button>
+              {writesOff ? (
+                <p
+                  id="subscribe-locked"
+                  className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}
+                >
+                  {sealed ? "Unlock the vault to get a key." : "Checking the vault…"}
+                </p>
+              ) : null}
             </div>
-            {sealed ? (
-              <p className={LOCKED_NOTE}>
-                The vault is locked. Unlock it at the top of the page to get a key.
-              </p>
-            ) : null}
-            {subscribeMsg ? (
-              <p role="status" className={cn("mt-3 text-sm", MSG_TONE[subscribeMsg.tone])}>
-                {subscribeMsg.text}
-              </p>
-            ) : null}
-            <p className="mt-4 text-sm text-muted-foreground" data-testid="subscribe-disclosure">
-              Safety: Cortex uses this key. OpenVault keeps it in one vault. Do not share it.
-              Shipping code or sending data off this computer still has to pass the Gate check.
-              Powered by top-tier AI.
+            <StatusLine msg={subscribeMsg} className="mt-3" />
+
+            <p className="mt-4 text-xs text-muted-foreground" data-testid="subscribe-disclosure">
+              Safety: do not share this key. Powered by top-tier AI.
             </p>
+
             <div className="mt-5 border-t border-border pt-4">
-              <p className="text-sm font-medium text-foreground">Prepaid credit</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-medium text-foreground">Prepaid credit</h3>
+                <StatusBadge tone="neutral">Coming soon</StatusBadge>
+              </div>
               <p className="mt-1 text-sm text-muted-foreground">
-                Start with $10, which gives about $8 of AI usage. Bigger packs cost $30, $100 and
-                $500. If your credit runs out, you can keep going with free providers or your own
-                key. Payments are not live yet, so no card is charged.
+                $10 gets about $8 of AI use. Packs up to $500.
               </p>
               {packs.length > 0 && (
                 <ul className="mt-3 flex flex-wrap gap-2">
@@ -450,7 +497,7 @@ export default function KeysPage() {
                       key={pack.id}
                       className="rounded-full border border-border px-3 py-1 text-xs text-muted-foreground"
                     >
-                      ${pack.price_usd} {pack.title}: about ${pack.api_credit_usd} of usage
+                      ${pack.price_usd} {pack.title}: about ${pack.api_credit_usd} of use
                     </li>
                   ))}
                 </ul>
@@ -485,10 +532,18 @@ export default function KeysPage() {
                 id="byokProviderName"
                 autoComplete="off"
                 placeholder={BYOK.namePlaceholder}
+                aria-describedby="byokProviderHint"
                 value={byokName}
                 onChange={(e) => onNameChange(e.target.value)}
               />
-              <p className="text-xs text-muted-foreground">{BYOK.nameHint}</p>
+              <p
+                id="byokProviderHint"
+                className="text-xs"
+                aria-live="polite"
+                data-testid="byok-honest-label"
+              >
+                {nameHint}
+              </p>
             </div>
             {needsAddress ? (
               <div className="space-y-1.5" data-testid="byok-address">
@@ -500,48 +555,43 @@ export default function KeysPage() {
                   autoComplete="off"
                   spellCheck={false}
                   placeholder={BYOK.addressPlaceholder}
+                  aria-describedby="byokBaseUrlHint"
                   value={byokBaseUrl}
                   onChange={(e) => {
                     setByokBaseUrl(e.target.value);
                     setByokMsg(null);
                   }}
                 />
-                <p className="text-xs text-muted-foreground">{BYOK.addressHint}</p>
+                <p id="byokBaseUrlHint" className="text-xs text-muted-foreground">
+                  {BYOK.addressHint}
+                </p>
               </div>
             ) : null}
-            {byokSecret.trim() ? (
-              honestLabel ? (
-                <p className="text-sm text-muted-foreground" data-testid="byok-honest-label">
-                  {BYOK.previewPrefix} <strong className="text-foreground">{honestLabel}</strong>
-                </p>
-              ) : (
-                <p className="text-sm text-warning" data-testid="byok-honest-label">
-                  {BYOK.unknownProvider}
-                </p>
-              )
-            ) : null}
-            {sealed ? <p className={LOCKED_NOTE}>{BYOK.sealed}</p> : null}
-            <div className="flex flex-wrap gap-2">
-              <Button type="submit" disabled={busy === "byok" || writesOff}>
-                {busy === "byok" ? BYOK.busyButton : BYOK.storeButton}
+            <div className="flex flex-wrap items-center gap-3">
+              <Button
+                type="submit"
+                disabled={savingByok || writesOff}
+                aria-describedby={writesOff ? "byok-locked" : undefined}
+              >
+                {savingByok ? BYOK.busyButton : BYOK.storeButton}
               </Button>
+              {writesOff ? (
+                <p
+                  id="byok-locked"
+                  className={cn("text-xs", sealed ? "text-warning" : "text-muted-foreground")}
+                >
+                  {sealed ? BYOK.sealed : "Checking the vault…"}
+                </p>
+              ) : null}
             </div>
-            {byokMsg ? (
-              <p role="status" className={cn("text-sm", MSG_TONE[byokMsg.tone])}>
-                {byokMsg.text}
-                {byokMsg.tone === "success" ? (
-                  <>
-                    {" "}
-                    <Link
-                      href="/vault"
-                      className="font-medium text-foreground underline-offset-2 hover:underline"
-                    >
-                      See it on the Vault page
-                    </Link>
-                  </>
-                ) : null}
-              </p>
-            ) : null}
+            <StatusLine
+              msg={byokMsg}
+              extra={
+                <Link href="/vault" className={LINK}>
+                  View in Vault
+                </Link>
+              }
+            />
           </form>
         </section>
       )}
@@ -559,43 +609,43 @@ export default function KeysPage() {
         <section id="keypath-operator" data-testid="operator-screen" className="max-w-2xl">
           <div className={CARD}>
             <h2 className={H2}>Advanced</h2>
-            <p className={LEAD}>Manage every key in your vault, and the apps that ask to use them.</p>
-            <ul className="mt-4 list-disc space-y-2 ps-5 text-sm text-muted-foreground">
-              <li>
-                The Vault page lists every saved key. There you can test a key, show it, and choose
-                the order OpenVault tries them in.
+            <p className={LEAD}>Manage saved keys and the apps that use them.</p>
+            <ul className="mt-4 divide-y divide-border">
+              <li className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">Saved keys</p>
+                  <p className="text-xs text-muted-foreground">Test, show and reorder them.</p>
+                </div>
+                <Button asChild size="sm">
+                  <Link href="/vault">Open Vault</Link>
+                </Button>
               </li>
-              <li>
-                When another app on this computer asks for a key, approve or deny it on the App
-                requests page.
+              <li className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-foreground">App requests</p>
+                  <p className="text-xs text-muted-foreground">
+                    Approve or deny apps that ask for a key.
+                  </p>
+                </div>
+                <Button asChild size="sm" variant="outline">
+                  <Link href="/grant">Review requests</Link>
+                </Button>
               </li>
             </ul>
-            <div className="mt-5 flex flex-wrap gap-2">
-              <Button asChild>
-                <Link href="/vault">Open the Vault page</Link>
-              </Button>
-              <Button asChild variant="outline">
-                <Link href="/grant">Review app requests</Link>
-              </Button>
-            </div>
-            <details className="mt-5 text-xs text-muted-foreground">
-              <summary className="cursor-pointer select-none hover:text-foreground">
-                Technical details
-              </summary>
-              <div className="mt-2 space-y-2 rounded-lg bg-muted/50 p-3">
+            <TechnicalDetails className="mt-4">
+              <div className="space-y-2 rounded-lg bg-muted/50 p-3">
                 <p>
-                  An app on this computer asks for its own key with{" "}
+                  An app asks for its own key with{" "}
                   <code className="text-foreground">openvault grant request --client Name</code>.
-                  You approve it on App requests.
                 </p>
                 <p>
                   Agents read keys and website passwords with{" "}
                   <code className="text-foreground">openvault secret get</code>. Payment cards are
                   never handed out this way.
                 </p>
-                <p>The Vault page shows which upstream provider answers each request.</p>
+                <p>The Vault page shows which provider answers each request.</p>
               </div>
-            </details>
+            </TechnicalDetails>
           </div>
         </section>
       )}

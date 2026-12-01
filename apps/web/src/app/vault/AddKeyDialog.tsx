@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Modal } from "@/components/ui/Modal";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import {
   ACCEPTED_PROVIDERS,
   createKey,
@@ -125,21 +126,12 @@ export function AddKeyDialog({
 
   const canSubmit = Boolean(secret.trim() && providerId && label.trim()) && !busy;
 
-  const title =
-    manualProvider && spec
-      ? `Add ${withArticle(spec.name)} key`
-      : spec && guess.providerId === spec.id
-        ? `${spec.name} key found`
-        : spec
-          ? `Add your ${spec.name} key`
-          : initialSecret
-            ? "API key found"
-            : "Add a key";
+  const title = spec ? `Add ${withArticle(spec.name)} key` : "Add a key";
 
   const subtitle =
     fromRegister && pendingRegister && spec
-      ? `You signed up for ${spec.name} ${formatRegisterAgo(pendingRegister.clickedAt)}. Paste the key you got.`
-      : "Paste your key. We work out the provider, save it encrypted on this computer, and test it.";
+      ? `You signed up for ${spec.name} ${formatRegisterAgo(pendingRegister.clickedAt)}. Paste that key.`
+      : "We save it encrypted on this computer, then test it.";
 
   let hint: { tone: "ok" | "warn"; text: string } | null = null;
   if (secret.trim()) {
@@ -147,16 +139,24 @@ export function AddKeyDialog({
       hint =
         guess.confidence === "weak"
           ? { tone: "warn", text: `${guess.reason}.` }
-          : { tone: "ok", text: `Recognised as ${withArticle(spec.name)} key.` };
+          : { tone: "ok", text: `Looks like ${withArticle(spec.name)} key.` };
     } else if (spec && guessSpec && guessSpec.id !== spec.id) {
       hint = {
         tone: "warn",
-        text: `This key looks like ${withArticle(guessSpec.name)} key, not ${spec.name}. Check the provider.`,
+        text: `This looks like ${withArticle(guessSpec.name)} key, not ${spec.name}.`,
       };
     } else if (!spec) {
-      hint = { tone: "warn", text: guess.reason || "Pick the provider below." };
+      // inferProvider names a vendor it recognised but cannot save; keep only that first sentence.
+      const seen = guess.reason.startsWith("This looks like") ? guess.reason.split(". ")[0] : "";
+      hint = {
+        tone: "warn",
+        text: seen ? `${seen}. Pick a provider below.` : "We could not tell the provider. Pick one below.",
+      };
     }
   }
+
+  // Why Save is off, when the hint above does not already say it.
+  const blocked = busy || !secret.trim() || !providerId ? null : !label.trim() ? "Enter a name." : null;
 
   async function store() {
     if (!canSubmit || !providerId) return;
@@ -176,7 +176,7 @@ export function AddKeyDialog({
         base_url: spec?.base_url || undefined,
       });
     } catch (err) {
-      setError(vaultErrorText(err, "Could not save the key."));
+      setError(vaultErrorText(err, "Could not save the key. Check it and try again."));
       setBusy(false);
       return;
     }
@@ -193,7 +193,14 @@ export function AddKeyDialog({
   }
 
   return (
-    <Modal isOpen={isOpen} onClose={onClose} maxWidth="34rem" minWidth="min(30rem, 92vw)">
+    <Modal
+      isOpen={isOpen}
+      onClose={() => {
+        if (!busy) onClose();
+      }}
+      maxWidth="34rem"
+      minWidth="min(30rem, 92vw)"
+    >
       <form
         className="space-y-4 p-1"
         onSubmit={(e) => {
@@ -218,39 +225,32 @@ export function AddKeyDialog({
             value={secret}
             onChange={(e) => setSecret(e.target.value)}
           />
-          {hint ? (
-            <p className={`text-xs ${hint.tone === "ok" ? "text-success" : "text-warning"}`}>
-              {hint.text}
-            </p>
-          ) : null}
+          <p
+            role="status"
+            aria-live="polite"
+            className={`text-xs empty:hidden ${hint?.tone === "ok" ? "text-success" : "text-warning"}`}
+          >
+            {hint?.text}
+          </p>
         </div>
 
         {spec && !showAdvanced ? (
-          <div className="rounded-xl border border-border bg-card/50 p-3 text-xs">
-            <dl className="space-y-1">
-              <div className="flex justify-between gap-4">
-                <dt className="text-muted-foreground">Name</dt>
-                <dd className="truncate text-foreground">{label}</dd>
-              </div>
-              <div className="flex justify-between gap-4">
-                <dt className="text-muted-foreground">Role</dt>
-                <dd className="text-right text-foreground">
-                  {KEY_ROLE_INFO[role].name}
-                  <span className="text-muted-foreground"> ({KEY_ROLE_INFO[role].blurb.toLowerCase()})</span>
-                </dd>
-              </div>
-            </dl>
-            {spec.base_url ? (
-              <details className="mt-2 text-muted-foreground">
-                <summary className="cursor-pointer select-none">Technical details</summary>
-                <p className="mt-1 break-all">Address: {spec.base_url}</p>
-              </details>
-            ) : null}
-          </div>
+          <dl className="space-y-1 text-xs">
+            <div className="flex justify-between gap-4">
+              <dt className="text-muted-foreground">Name</dt>
+              <dd className="truncate text-foreground">{label}</dd>
+            </div>
+            <div className="flex justify-between gap-4">
+              <dt className="text-muted-foreground">Role</dt>
+              <dd className="text-right text-foreground" title={KEY_ROLE_INFO[role].blurb}>
+                {KEY_ROLE_INFO[role].name}
+              </dd>
+            </div>
+          </dl>
         ) : null}
 
         {showAdvanced ? (
-          <div className="space-y-3 rounded-xl border border-border p-3">
+          <div className="space-y-3">
             <div className="space-y-1.5">
               <Label htmlFor="vault-provider">Provider</Label>
               <select
@@ -294,10 +294,14 @@ export function AddKeyDialog({
           </div>
         ) : null}
 
+        {spec?.base_url ? <TechnicalDetails rows={[["Address", spec.base_url]]} /> : null}
+
         {error ? (
           <p role="alert" className="text-sm text-destructive">
             {error}
           </p>
+        ) : blocked ? (
+          <p className="text-xs text-muted-foreground">{blocked}</p>
         ) : null}
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -305,9 +309,10 @@ export function AddKeyDialog({
             type="button"
             variant="ghost"
             size="sm"
+            aria-expanded={showAdvanced}
             onClick={() => setShowAdvanced((v) => !v)}
           >
-            {showAdvanced ? "Hide these options" : "Change name or provider"}
+            {showAdvanced ? "Hide details" : "Edit details"}
           </Button>
           <div className="ml-auto flex gap-2">
             <Button type="button" variant="ghost" onClick={onClose} disabled={busy}>

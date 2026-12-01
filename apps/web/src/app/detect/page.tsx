@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { Cpu, HardDrive, MonitorSmartphone, RefreshCw, type LucideIcon } from "lucide-react";
 import { apiGet, isApiError } from "@/lib/api/client";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
+import { StatusBadge } from "@/components/ui/StatusBadge";
 import { WarningCallout } from "@/components/ui/WarningCallout";
 import { cn } from "@/lib/utils";
 
@@ -76,67 +78,13 @@ type Via = "health" | "sentinel";
 
 type Tone = "success" | "warning" | "danger" | "info" | "neutral";
 
-const TONE: Record<Tone, { box: string; dot: string; bar: string }> = {
-  success: {
-    box: "border-success-border bg-success-bg text-success",
-    dot: "bg-success",
-    bar: "bg-success-solid",
-  },
-  warning: {
-    box: "border-warning-border bg-warning-bg text-warning",
-    dot: "bg-warning",
-    bar: "bg-warning-solid",
-  },
-  danger: {
-    box: "border-danger-border bg-danger-bg text-danger",
-    dot: "bg-danger",
-    bar: "bg-danger-solid",
-  },
-  info: {
-    box: "border-info-border bg-info-bg text-info",
-    dot: "bg-info",
-    bar: "bg-info-solid",
-  },
-  neutral: {
-    box: "border-border bg-muted/40 text-muted-foreground",
-    dot: "bg-muted-foreground/60",
-    bar: "bg-muted-foreground/60",
-  },
+const BAR: Record<Tone, string> = {
+  success: "bg-success-solid",
+  warning: "bg-warning-solid",
+  danger: "bg-danger-solid",
+  info: "bg-info-solid",
+  neutral: "bg-muted-foreground/60",
 };
-
-function StatusBadge({ tone, children }: { tone: Tone; children: ReactNode }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium",
-        TONE[tone].box,
-      )}
-    >
-      <span aria-hidden className={cn("size-1.5 rounded-full", TONE[tone].dot)} />
-      {children}
-    </span>
-  );
-}
-
-function TechnicalDetails({ rows }: { rows: Array<[string, string | null | undefined]> }) {
-  const shown = rows.filter((row): row is [string, string] => Boolean(row[1]));
-  if (shown.length === 0) return null;
-  return (
-    <details className="mt-4 text-xs text-muted-foreground">
-      <summary className="cursor-pointer select-none font-medium text-foreground/80 hover:text-foreground">
-        Technical details
-      </summary>
-      <dl className="mt-2 space-y-1.5">
-        {shown.map(([k, v]) => (
-          <div key={k} className="min-w-0">
-            <dt className="inline text-muted-foreground">{k}: </dt>
-            <dd className="inline break-all font-mono text-foreground">{v}</dd>
-          </div>
-        ))}
-      </dl>
-    </details>
-  );
-}
 
 const KIND: Record<string, { label: string; icon: LucideIcon }> = {
   nvme: { label: "Disk", icon: HardDrive },
@@ -180,7 +128,7 @@ function deviceStatus(d: Device): { tone: Tone; label: string } {
   if (["critical", "bad", "fail", "failing", "error"].includes(s)) {
     return { tone: "danger", label: "Failing" };
   }
-  return { tone: "neutral", label: "Health not read" };
+  return { tone: "neutral", label: "Not read" };
 }
 
 function healthTone(pct: number): Tone {
@@ -268,7 +216,7 @@ function sourceBadge(
       label: "Live",
       note:
         via === "sentinel"
-          ? "Only disk details could be read, so no health scores are shown."
+          ? "Only disk details could be read, so there are no health scores."
           : null,
     };
   }
@@ -276,14 +224,14 @@ function sourceBadge(
     return {
       tone: "warning",
       label: "Estimated",
-      note: "Some parts could not be read, so typical values are shown.",
+      note: "Some parts could not be read. Typical values are shown.",
     };
   }
   if (src === "fallback_flag" || health.demo_mode) {
     return {
       tone: "info",
       label: "Sample data",
-      note: "These are example numbers, not readings from your hardware.",
+      note: "Example numbers, not readings from your hardware.",
     };
   }
   return { tone: "neutral", label: "Unknown", note: null };
@@ -291,7 +239,7 @@ function sourceBadge(
 
 function plainDegraded(reason: string | null | undefined): string | null {
   if (!reason) return null;
-  if (/fixture|test vector/i.test(reason)) return "This is a test device, not your real disk.";
+  if (/fixture|test vector/i.test(reason)) return "This is a test device, not your disk.";
   return "Some readings could not be taken.";
 }
 
@@ -366,42 +314,38 @@ export default function DetectPage() {
     observe && (observe.hop_timeline?.length ?? 0) > 0 ? observe : health?.path_trace ?? null;
   const traceSample = observe ? observe.source === "mock" : Boolean(health?.demo_mode);
 
+  const summary =
+    healthBusy && !health
+      ? "Reading your hardware..."
+      : names || (devices.length ? devices.map((d) => d.name).join(" and ") : "");
+
   return (
     <PageContainer>
       <PageHeader
         title="Device health"
-        description="How healthy this computer's disk, graphics card and processor are. Click Refresh after you change hardware."
+        description="How your disk, graphics card and processor are doing."
+        actions={
+          <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={busy}>
+            <RefreshCw aria-hidden="true" className={cn(busy && "animate-spin")} />
+            {busy ? "Checking..." : "Refresh"}
+          </Button>
+        }
       />
 
-      <section
-        data-glass
-        aria-label="Summary"
-        className="mb-6 rounded-2xl border border-border bg-card p-5"
-      >
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-foreground">
-              {healthBusy && !health
-                ? "Reading your hardware..."
-                : names || (devices.length ? devices.map((d) => d.name).join(" and ") : "No hardware details yet")}
-            </p>
-            {p.nvme_seq_read_gbps != null ? (
-              <p className="mt-1 text-sm text-muted-foreground">
-                Disk reads at {Number(p.nvme_seq_read_gbps).toFixed(1)} GB/s.
-              </p>
-            ) : null}
-            {badge.note ? <p className="mt-1 text-sm text-muted-foreground">{badge.note}</p> : null}
-            {degradedText ? <p className="mt-1 text-sm text-warning">{degradedText}</p> : null}
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
-            <Button type="button" variant="outline" size="sm" onClick={refresh} disabled={busy}>
-              <RefreshCw className={cn("size-3.5", busy && "animate-spin")} />
-              {busy ? "Checking..." : "Refresh"}
-            </Button>
-          </div>
+      <section aria-label="Summary" aria-live="polite" className="mb-6">
+        <div className="flex flex-wrap items-center gap-2">
+          <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
+          {summary ? <p className="min-w-0 text-sm font-medium text-foreground">{summary}</p> : null}
         </div>
+        {p.nvme_seq_read_gbps != null ? (
+          <p className="mt-2 text-sm text-muted-foreground">
+            Disk reads at {Number(p.nvme_seq_read_gbps).toFixed(1)} GB/s.
+          </p>
+        ) : null}
+        {badge.note ? <p className="mt-1 text-sm text-muted-foreground">{badge.note}</p> : null}
+        {degradedText ? <p className="mt-1 text-sm text-warning">{degradedText}</p> : null}
         <TechnicalDetails
+          className="mt-3"
           rows={[
             ["Data source", health?.profile_source],
             [
@@ -422,10 +366,10 @@ export default function DetectPage() {
         <WarningCallout
           tone="danger"
           title="Could not read device health"
-          description="Check that OpenVault is running, then click Refresh."
+          description="Make sure OpenVault is running, then refresh."
           className="mb-6"
         >
-          <TechnicalDetails rows={[["Error", healthErr]]} />
+          <TechnicalDetails className="mt-2" rows={[["Error", healthErr]]} />
         </WarningCallout>
       ) : null}
 
@@ -433,7 +377,7 @@ export default function DetectPage() {
         <WarningCallout
           tone="info"
           title="No devices found"
-          description="Click Refresh. To read the disk directly, run OpenVault as Administrator."
+          description="Run OpenVault as Administrator to read disks, then refresh."
           className="mb-6"
         />
       ) : null}
@@ -484,7 +428,7 @@ export default function DetectPage() {
                       aria-valuenow={pct}
                     >
                       <div
-                        className={cn("h-full rounded-full", TONE[healthTone(pct)].bar)}
+                        className={cn("h-full rounded-full", BAR[healthTone(pct)])}
                         style={{ width: `${pct}%` }}
                       />
                     </div>
@@ -511,7 +455,7 @@ export default function DetectPage() {
         aria-labelledby="trace-title"
         className="rounded-2xl border border-border bg-card p-5"
       >
-        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 id="trace-title" className="text-sm font-semibold text-foreground">
             Where the time goes
           </h2>
@@ -523,21 +467,22 @@ export default function DetectPage() {
             )
           ) : null}
         </div>
-        <p className="mb-4 text-sm text-muted-foreground">
-          How long each step takes when an AI model loads data from the disk.
+        <p className="mt-1 text-sm text-muted-foreground">
+          Time per step when an AI model loads data from disk.
         </p>
 
-        {!trace ? (
-          <p className="text-sm text-muted-foreground">
-            {observeBusy || healthBusy
-              ? "Measuring..."
-              : "Timing data is not available right now. Click Refresh to try again."}
-          </p>
-        ) : (
-          <TraceView trace={trace} sample={traceSample} />
-        )}
+        <div aria-live="polite" className="mt-4">
+          {!trace ? (
+            <p className="text-sm text-muted-foreground">
+              {observeBusy || healthBusy ? "Measuring..." : "No timing data yet. Refresh to try again."}
+            </p>
+          ) : (
+            <TraceView trace={trace} sample={traceSample} />
+          )}
+        </div>
 
         <TechnicalDetails
+          className="mt-4"
           rows={[
             ["Trace source", observe?.source],
             ["Device", observe?.device_path],
@@ -569,7 +514,7 @@ function TraceView({ trace, sample }: { trace: PathTrace; sample: boolean }) {
       ) : null}
       {sample ? (
         <p className="mt-1 text-sm text-muted-foreground">
-          These timings are an example. To measure your real disk, run OpenVault as Administrator.
+          Run OpenVault as Administrator to measure your disk.
         </p>
       ) : null}
       {hops.length > 0 ? (
@@ -590,7 +535,7 @@ function TraceView({ trace, sample }: { trace: PathTrace; sample: boolean }) {
                   <div
                     className={cn(
                       "h-full rounded-full",
-                      isSlowest ? TONE.warning.bar : "bg-muted-foreground/50",
+                      isSlowest ? BAR.warning : "bg-muted-foreground/50",
                     )}
                     style={{ width: `${Math.max(2, (ms / max) * 100)}%` }}
                   />

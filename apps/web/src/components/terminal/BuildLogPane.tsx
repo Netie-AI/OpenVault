@@ -11,8 +11,12 @@ import {
 } from "@/lib/sse/useSSEStream";
 import { createBuildMessageProcessor, type BuildMessage } from "@/lib/sse/messages";
 import { BUILD_PHASES, type StepStatus } from "@/lib/sse/steps";
+import { StatusBadge, type StatusTone } from "@/components/ui/StatusBadge";
+import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
+import { Button } from "@/components/ui/button";
 
-type PaneStatus = "idle" | "connecting" | "streaming" | "succeeded" | "failed" | "cancelled";
+/** `offline`: the log could not be reached; the deploy itself may be fine. */
+type PaneStatus = "idle" | "connecting" | "streaming" | "succeeded" | "failed" | "cancelled" | "offline";
 
 interface BuildLogPaneProps {
   /** SSE endpoint. Omit to render an idle terminal (nothing connects). */
@@ -28,20 +32,22 @@ interface BuildLogPaneProps {
 
 const STATUS_LABEL: Record<PaneStatus, string> = {
   idle: "Waiting",
-  connecting: "Connecting…",
+  connecting: "Connecting...",
   streaming: "Running",
-  succeeded: "Finished",
+  succeeded: "Done",
   failed: "Failed",
   cancelled: "Stopped",
+  offline: "Not connected",
 };
 
-const STATUS_DOT: Record<PaneStatus, string> = {
-  idle: "bg-muted-foreground/40",
-  connecting: "bg-info-solid animate-pulse",
-  streaming: "bg-info-solid animate-pulse",
-  succeeded: "bg-success-solid",
-  failed: "bg-danger-solid",
-  cancelled: "bg-warning-solid",
+const STATUS_TONE: Record<PaneStatus, StatusTone> = {
+  idle: "neutral",
+  connecting: "info",
+  streaming: "info",
+  succeeded: "success",
+  failed: "danger",
+  cancelled: "warning",
+  offline: "warning",
 };
 
 type StepStates = Partial<Record<string, StepStatus>>;
@@ -57,11 +63,10 @@ function mergeStep(prev: StepStatus | undefined, next: StepStatus): StepStatus {
   return next;
 }
 
-const NOT_FOUND_TEXT = "We can't find the log for this deploy. The link may be wrong.";
-const UNREACHABLE_TEXT =
-  "Could not load the deploy log. Check OpenVault is running, then reload this page.";
-const NO_VERDICT_TEXT = "The deploy log ended without a result. Check the steps above.";
-const IDLE_TEXT = "The deploy log stopped sending updates. Reload this page to try again.";
+const NOT_FOUND_TEXT = "We can't find this deploy's log. Check the link.";
+const UNREACHABLE_TEXT = "Could not load the log. Check OpenVault is running, then press Retry.";
+const NO_VERDICT_TEXT = "The log ended without a result. Check the steps above.";
+const IDLE_TEXT = "The log stopped updating. Press Retry.";
 
 /**
  * Live build/deploy log pane: xterm + the SSE build-message contract + the
@@ -88,6 +93,8 @@ export default function BuildLogPane({
   const [error, setError] = useState<string | null>(null);
   const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const [hasOutput, setHasOutput] = useState(false);
+  /** Bumped by Retry: the effect below resets the pane and reopens the stream. */
+  const [attempt, setAttempt] = useState(0);
 
   /**
    * Frames are deduped on the server-assigned monotonic `eventId`, which is
@@ -131,12 +138,15 @@ export default function BuildLogPane({
     for (const chunk of queued) terminal.write(chunk);
   }, []);
 
-  const fail = useCallback((message: string, detail?: string) => {
-    verdictRef.current = true;
-    setStatus("failed");
-    setError(message);
-    setErrorDetail(detail && detail !== message ? detail : null);
-  }, []);
+  const fail = useCallback(
+    (message: string, detail?: string, kind: "failed" | "offline" = "failed") => {
+      verdictRef.current = true;
+      setStatus(kind);
+      setError(message);
+      setErrorDetail(detail && detail !== message ? detail : null);
+    },
+    [],
+  );
 
   const messageProcessor = useMemo(
     () =>
@@ -195,7 +205,7 @@ export default function BuildLogPane({
             fail(NOT_FOUND_TEXT);
           } else if (!message || /finished with issues/i.test(message)) {
             // The engine's summary line; say it in words and point at the steps.
-            fail("The deploy finished with problems. Check the steps above.");
+            fail("The deploy had problems. Check the steps above.");
           } else {
             fail(message);
           }
@@ -205,11 +215,11 @@ export default function BuildLogPane({
           if (verdictRef.current) return;
           verdictRef.current = true;
           setStatus("cancelled");
-          setError(message || "Deploy cancelled.");
+          setError(message || "Deploy stopped.");
         },
         onContainerExit: (exitCode, message) => {
           if (verdictRef.current) return;
-          fail(message || `The deploy stopped with an error (code ${exitCode}).`);
+          fail(message || "The deploy stopped with an error.", `Exit code ${exitCode}`);
         },
       }),
     [write, fail],
@@ -226,7 +236,7 @@ export default function BuildLogPane({
       if (err instanceof SSEConnectError && err.status === 404) {
         fail(NOT_FOUND_TEXT);
       } else {
-        fail(UNREACHABLE_TEXT, err.message);
+        fail(UNREACHABLE_TEXT, err.message, "offline");
       }
     },
     [fail],
@@ -235,7 +245,8 @@ export default function BuildLogPane({
     (reason: SSEDisconnectReason) => {
       // `aborted` is us leaving the page or reconnecting; not a result.
       if (verdictRef.current || reason === "aborted") return;
-      fail(reason === "idle" ? IDLE_TEXT : NO_VERDICT_TEXT);
+      if (reason === "idle") fail(IDLE_TEXT, undefined, "offline");
+      else fail(NO_VERDICT_TEXT);
     },
     [fail],
   );
@@ -267,10 +278,12 @@ export default function BuildLogPane({
     void connect(streamUrl);
 
     return () => disconnect();
-  }, [streamUrl, autoStart, connect, disconnect]);
+  }, [streamUrl, autoStart, connect, disconnect, attempt]);
 
   const live = status === "connecting" || status === "streaming";
-  const ended = status === "succeeded" || status === "failed" || status === "cancelled";
+  const finished = status === "succeeded" || status === "failed" || status === "cancelled";
+  const ended = finished || status === "offline";
+  const warn = status === "cancelled" || status === "offline";
 
   return (
     <div className={`flex flex-col gap-3 ${className}`}>
@@ -324,24 +337,38 @@ export default function BuildLogPane({
       </ol>
 
       <div className="flex items-center justify-between text-xs">
-        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-          <span aria-hidden className={`size-2 rounded-full ${STATUS_DOT[status]}`} />
-          {STATUS_LABEL[status]}
+        <span aria-live="polite">
+          <StatusBadge tone={STATUS_TONE[status]} className={live ? "animate-pulse" : undefined}>
+            {STATUS_LABEL[status]}
+          </StatusBadge>
         </span>
-        <span className="text-muted-foreground tabular-nums">{progress}%</span>
+        <span className="text-muted-foreground tabular-nums">
+          <span aria-hidden>{progress}%</span>
+          <span className="sr-only">{progress} percent done</span>
+        </span>
       </div>
 
       {error ? (
-        <div className="rounded-xl border border-danger-border bg-danger-bg px-3 py-2">
-          <p className="text-xs text-danger break-words">{error}</p>
-          {errorDetail ? (
-            <p className="mt-0.5 text-[11px] text-muted-foreground break-words">{errorDetail}</p>
-          ) : null}
+        <div
+          role="alert"
+          className={`rounded-xl border px-3 py-2 ${
+            warn ? "border-warning-border bg-warning-bg" : "border-danger-border bg-danger-bg"
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className={`min-w-0 break-words text-xs ${warn ? "text-warning" : "text-danger"}`}>{error}</p>
+            {status === "offline" && streamUrl ? (
+              <Button size="sm" variant="outline" onClick={() => setAttempt((n) => n + 1)}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+          {errorDetail ? <TechnicalDetails className="mt-1.5" value={errorDetail} /> : null}
         </div>
       ) : null}
 
-      {ended && !hasOutput ? (
-        <p className="text-xs text-muted-foreground">No log lines were recorded for this deploy.</p>
+      {finished && !hasOutput ? (
+        <p className="text-xs text-muted-foreground">No log lines for this deploy.</p>
       ) : null}
 
       <div
