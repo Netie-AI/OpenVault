@@ -439,6 +439,9 @@ export default function PeersPage() {
                         {hs.name && hs.name !== name && (
                           <p className="break-words text-xs text-muted-foreground">{hs.name}</p>
                         )}
+                        {hs.base_url && (
+                          <p className="break-all font-mono text-sm text-foreground">{hs.base_url}</p>
+                        )}
                       </div>
                       <div className="flex shrink-0 gap-2">
                         <Button

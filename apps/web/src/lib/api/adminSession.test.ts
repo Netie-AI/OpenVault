@@ -43,6 +43,16 @@ test("vault unseal and key add take the admin header", () => {
   assert.equal(kept[ADMIN_HEADER], "caller");
 });
 
+test("handshake decide and mesh config take the admin header; siblings do not", () => {
+  assert.equal(pathNeedsAdmin("/api/local/handshake/abc/decide"), true);
+  assert.equal(pathNeedsAdmin("/api/local/handshake/abc/decide?x=1"), true);
+  assert.equal(pathNeedsAdmin("/api/local/mesh/config"), true);
+  assert.equal(mergeAdminHeader("/api/local/mesh/config", {}, TOKEN)[ADMIN_HEADER], TOKEN);
+  assert.equal(pathNeedsAdmin("/api/local/handshake"), false);
+  assert.equal(pathNeedsAdmin("/api/local/handshake/x/decide/extra"), false);
+  assert.equal(pathNeedsAdmin("/api/local/mesh"), false);
+});
+
 test("Lock removes openvault.admin; re-entry still authorizes unseal", () => {
   const mem = new Map<string, string>();
   const orig = globalThis.sessionStorage;

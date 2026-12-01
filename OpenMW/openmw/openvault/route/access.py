@@ -167,9 +167,18 @@ def _load_mesh_view() -> _MeshRecord:
     for key, row in raw.get("peers", {}).items():
         state.peers[str(key)] = _PeerRecord(**row)
     base = _default_mesh()
+    if int(raw.get("schema") or 1) < 2:
+        # A file from before OpenVault#189, not yet migrated by local_mesh:
+        # an approval there may have come from any unauthenticated handshake.
+        for kind, peer in state.peers.items():
+            seeded = base.peers.get(kind)
+            if seeded is None or peer.base_url.rstrip("/") != seeded.base_url.rstrip("/"):
+                peer.approved = False
     for kind, peer in base.peers.items():
         if kind not in state.peers:
             state.peers[kind] = peer
+    # The self URL is this process, never what a file says.
+    state.peers["openvault"] = base.peers["openvault"]
     return state
 
 
@@ -317,7 +326,7 @@ def build_registry(
                 id=f"component.{peer_kind}",
                 label=display.get(peer_kind, peer.name or peer_kind),
                 owner=peer_kind,
-                base_url=peer.base_url,
+                base_url=_peer_url(mesh, peer_kind),
                 detail=peer.detail or f"mesh peer, status={peer.status}",
                 reachable=_peer_reachable(mesh, peer_kind),
                 meta={"approved": peer.approved, "status": peer.status},
@@ -606,7 +615,7 @@ def uptime_payload(
             {
                 "id": peer_kind,
                 "label": peer.name or peer_kind,
-                "base_url": peer.base_url,
+                "base_url": _peer_url(mesh, peer_kind),
                 "up": up,
                 "status": peer.status,
                 "last_seen": peer.last_seen,

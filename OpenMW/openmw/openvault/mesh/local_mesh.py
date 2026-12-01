@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -97,9 +101,11 @@ class LocalMeshState:
     handshakes: dict[str, HandshakeRequest] = field(default_factory=dict)
     auto_approve_loopback: bool = True
     updated_at: float = field(default_factory=time.time)
+    schema: int = 2
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "schema": self.schema,
             "peers": {k: v.to_dict() for k, v in self.peers.items()},
             "handshakes": {k: v.to_dict() for k, v in self.handshakes.items()},
             "auto_approve_loopback": self.auto_approve_loopback,
@@ -107,9 +113,32 @@ class LocalMeshState:
         }
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+#: Every mesh read-modify-write holds this (OpenVault#189). Probes run outside
+#: it, so a slow peer never blocks an operator decision.
+_MESH_LOCK = threading.RLock()
+
+
+@contextmanager
+def mesh_lock() -> Iterator[None]:
+    with _MESH_LOCK:
+        yield
+
+
 def _is_loopback(url: str) -> bool:
-    u = url.lower()
-    return "127.0.0.1" in u or "localhost" in u or "[::1]" in u
+    """The parsed host is loopback. Not a substring: localhost.evil.example fails."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
+
+
+def _default_url(kind: str) -> str | None:
+    """The operator's URL for a kind (env or default port), or None for no default."""
+    peer = default_mesh().peers.get(kind)
+    return peer.base_url.rstrip("/") if peer is not None else None
 
 
 def default_mesh() -> LocalMeshState:
@@ -163,18 +192,45 @@ def load_mesh() -> LocalMeshState:
         state.peers[key] = Peer(**row)
     for key, row in raw.get("handshakes", {}).items():
         state.handshakes[key] = HandshakeRequest(**row)
-    # Ensure required peers always exist
     base = default_mesh()
+    if int(raw.get("schema") or 1) < 2:
+        _migrate_v1(state, base)
+    # Ensure required peers always exist
     for k, peer in base.peers.items():
         if k not in state.peers:
             state.peers[k] = peer
+    # The self URL is this process, never what a file says (OpenVault#189).
+    state.peers["openvault"] = base.peers["openvault"]
     return state
 
 
+def _migrate_v1(state: LocalMeshState, base: LocalMeshState) -> None:
+    """A file from before #189: any handshake could approve any URL.
+
+    A peer whose URL is not the operator's default for its kind loses its
+    approval; the operator re-approves it in the console. Runs once: the next
+    save writes schema 2.
+    """
+    for kind, peer in state.peers.items():
+        if kind == "openvault":
+            continue
+        default = base.peers.get(kind)
+        if default is None or peer.base_url.rstrip("/") != default.base_url.rstrip("/"):
+            if peer.approved:
+                log.warning("local_mesh_migrate_unapproved", kind=kind)
+            peer.approved = False
+            if peer.status == "approved":
+                peer.status = "pending_approve"
+
+
 def save_mesh(state: LocalMeshState) -> Path:
+    """Atomic: a reader never sees half a file."""
     state.updated_at = time.time()
+    state.schema = 2
     path = mesh_path()
-    path.write_text(json.dumps(state.to_dict(), indent=2), encoding="utf-8")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(state.to_dict(), indent=2), encoding="utf-8")
+    os.replace(tmp, path)
     return path
 
 
@@ -218,42 +274,63 @@ def probe_peer(peer: Peer) -> Peer:
 
 
 def refresh_mesh(state: LocalMeshState | None = None) -> LocalMeshState:
-    state = state if state is not None else load_mesh()
-    for key, peer in list(state.peers.items()):
+    """Probe every peer, then merge only what a probe learns.
+
+    Probes run outside the lock. The merge re-reads the file under it and
+    writes status/detail/last_seen only for a peer whose URL is unchanged, so
+    a decision made during the probes is never undone. A peer is approved
+    here only at the operator's own default URL for its kind.
+    """
+    snapshot = state if state is not None else load_mesh()
+    probed: dict[str, Peer] = {}
+    for key, peer in snapshot.peers.items():
         if key == "openvault":
-            peer.status = "online"
-            peer.approved = True
-            peer.last_seen = time.time()
-            peer.detail = "self"
             continue
-        probe_peer(peer)
-        # Keep approval bit; pending peers stay pending unless approved
-        if (
-            peer.status == "online"
-            and not peer.approved
-            and state.auto_approve_loopback
-            and _is_loopback(peer.base_url)
-        ):
-            peer.approved = True
-            peer.status = "approved"
-            peer.detail = f"{peer.detail}; auto-approved loopback"
-    save_mesh(state)
+        probed[key] = probe_peer(replace(peer))
+    with mesh_lock():
+        current = load_mesh()
+        for key, peer in current.peers.items():
+            if key == "openvault":
+                peer.status = "online"
+                peer.approved = True
+                peer.last_seen = time.time()
+                peer.detail = "self"
+                continue
+            seen = probed.get(key)
+            if seen is None or seen.base_url != peer.base_url:
+                continue
+            peer.status, peer.detail, peer.last_seen = seen.status, seen.detail, seen.last_seen
+            if (
+                peer.status == "online"
+                and not peer.approved
+                and current.auto_approve_loopback
+                and _is_loopback(peer.base_url)
+                and peer.base_url.rstrip("/") == _default_url(key)
+            ):
+                peer.approved = True
+                peer.status = "approved"
+                peer.detail = f"{peer.detail}; auto-approved operator default"
+        save_mesh(current)
     log.info(
         "local_mesh_refresh",
-        peers={k: v.status for k, v in state.peers.items()},
+        peers={k: v.status for k, v in current.peers.items()},
     )
-    return state
+    return current
 
 
-#: Pending handshakes kept on disk. An unauthenticated loopback caller can
-#: announce, so the list is bounded; the oldest pending entries go first.
+#: Handshake records kept on disk, per status group. An unauthenticated
+#: loopback caller can announce, so both lists are bounded; oldest go first.
 MAX_PENDING_HANDSHAKES = 64
+MAX_DECIDED_HANDSHAKES = 64
 
 
-def _trim_pending(state: LocalMeshState) -> None:
+def _trim_handshakes(state: LocalMeshState) -> None:
     pending = [k for k, hs in state.handshakes.items() if hs.status == "pending"]
-    for key in pending[: max(0, len(pending) - MAX_PENDING_HANDSHAKES)]:
-        del state.handshakes[key]
+    decided = [k for k, hs in state.handshakes.items() if hs.status != "pending"]
+    for keys, cap in ((pending, MAX_PENDING_HANDSHAKES), (decided, MAX_DECIDED_HANDSHAKES)):
+        keys.sort(key=lambda k: state.handshakes[k].created_at)
+        for key in keys[: max(0, len(keys) - cap)]:
+            del state.handshakes[key]
 
 
 def announce_peer(
@@ -269,42 +346,48 @@ def announce_peer(
     A handshake is a request, never a write (OpenVault#189). It does not
     touch ``state.peers``, so it cannot change the URL OpenVault advertises.
     Approval comes from the operator: ``decide_handshake`` behind loopback
-    plus X-OpenVault-Admin. Two cases approve at once:
-    - the kind is already approved at this exact URL (a re-announce), or
+    plus X-OpenVault-Admin. Two cases answer "approved" at once:
+    - the kind is already approved at this exact URL (a re-announce). Nothing
+      is written: not the caller's name or capabilities, not a record.
     - the caller presented the admin token, the operator's
       ``auto_approve_loopback`` is on, and the URL is loopback.
-    The caller cannot ask for approval itself.
+    The caller cannot ask for approval itself. ``peer`` in the reply is the
+    caller's approved peer, or None while the request is pending.
     """
-    state = load_mesh()
     caps = capabilities or []
     url = base_url.rstrip("/")
-    req_id = uuid.uuid4().hex[:12]
     hs = HandshakeRequest(
-        request_id=req_id,
+        request_id=uuid.uuid4().hex[:12],
         peer_kind=peer_kind,
         name=name,
         base_url=url,
         capabilities=caps,
         created_at=time.time(),
     )
-    current = state.peers.get(peer_kind)
-    reannounce = current is not None and current.approved and current.base_url == url
-    operator_ok = admin and state.auto_approve_loopback and _is_loopback(url)
-    if reannounce or operator_ok:
-        hs.status = "approved"
-        hs.note = "re-announce of the approved peer" if reannounce else "auto-approved loopback"
-        peer = _approve(state, hs)
-    else:
-        hs.status = "pending"
-        peer = current
-    state.handshakes[req_id] = hs
-    _trim_pending(state)
-    save_mesh(state)
-    return {
-        "handshake": hs.to_dict(),
-        "peer": peer.to_dict() if peer else None,
-        "connect_pack": build_connect_pack(state),
-    }
+    with mesh_lock():
+        state = load_mesh()
+        current = state.peers.get(peer_kind)
+        if current is not None and current.approved and current.base_url == url:
+            hs.status = "approved"
+            hs.note = "re-announce of the approved peer"
+            return {
+                "handshake": hs.to_dict(),
+                "peer": current.to_dict(),
+                "connect_pack": build_connect_pack(state),
+            }
+        peer: Peer | None = None
+        if admin and state.auto_approve_loopback and _is_loopback(url):
+            hs.status = "approved"
+            hs.note = "auto-approved loopback (admin)"
+            peer = _approve(state, hs)
+        state.handshakes[hs.request_id] = hs
+        _trim_handshakes(state)
+        save_mesh(state)
+        return {
+            "handshake": hs.to_dict(),
+            "peer": peer.to_dict() if peer else None,
+            "connect_pack": build_connect_pack(state),
+        }
 
 
 def _approve(state: LocalMeshState, hs: HandshakeRequest) -> Peer:
@@ -317,26 +400,32 @@ def _approve(state: LocalMeshState, hs: HandshakeRequest) -> Peer:
     peer.base_url = hs.base_url
     peer.meta = {**peer.meta, "capabilities": hs.capabilities}
     peer.approved = True
-    probe_peer(peer)
-    if peer.status == "online":
-        peer.status = "approved"
-    elif "approved" not in peer.detail:
-        peer.detail = f"{peer.detail}; approved (offline until process starts)"
+    # No probe under the mesh lock; the next refresh_mesh fills in status.
+    peer.status = "approved"
+    peer.detail = "approved; not probed yet"
     return peer
 
 
+class HandshakeDecidedError(ValueError):
+    """The request was already approved or rejected."""
+
+
 def decide_handshake(request_id: str, *, approve: bool, note: str = "") -> dict[str, Any]:
-    """Operator decision. A reject leaves the current peer exactly as it was."""
-    state = load_mesh()
-    hs = state.handshakes.get(request_id)
-    if hs is None:
-        raise KeyError(request_id)
-    hs.status = "approved" if approve else "rejected"
-    hs.note = note
-    peer = _approve(state, hs) if approve else state.peers.get(hs.peer_kind)
-    state.handshakes[request_id] = hs
-    save_mesh(state)
-    return {"handshake": hs.to_dict(), "peer": peer.to_dict() if peer else None}
+    """Operator decision on a pending request. A reject leaves the peer as it was."""
+    with mesh_lock():
+        state = load_mesh()
+        hs = state.handshakes.get(request_id)
+        if hs is None:
+            raise KeyError(request_id)
+        if hs.status != "pending":
+            raise HandshakeDecidedError(request_id)
+        hs.status = "approved" if approve else "rejected"
+        hs.note = note
+        peer = _approve(state, hs) if approve else state.peers.get(hs.peer_kind)
+        state.handshakes[request_id] = hs
+        _trim_handshakes(state)
+        save_mesh(state)
+        return {"handshake": hs.to_dict(), "peer": peer.to_dict() if peer else None}
 
 
 def _rust_auth_ui(rust: Peer | None) -> str | None:
@@ -476,14 +565,17 @@ def openide_invoke(
     if openide is None or not openide.approved:
         return {
             "ok": False,
-            "error": "FreeIDE not approved — POST /api/local/handshake first",
+            "error": (
+                "FreeIDE not approved: POST /api/local/handshake, then an operator "
+                "approves it in the OpenVault console"
+            ),
             "connect_pack": build_connect_pack(state),
         }
     action = action.strip().lower()
-    rust = state.peers.get("rust_console")
+    rust = _advertised(state, "rust_console")
     rust_ui = _rust_auth_ui(rust)
     rust_status = rust.status if rust else "unknown"
-    cortex_peer = state.peers.get("cortex")
+    cortex_peer = _advertised(state, "cortex")
     ov = state.peers["openvault"]
     if action == "complete_signin":
         return {

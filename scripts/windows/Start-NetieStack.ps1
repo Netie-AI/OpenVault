@@ -167,17 +167,11 @@ if ($needStart) {
 
 # Mesh handshake FreeIDE peer (Netie/AirGPT shell on :8765)
 try {
-  Invoke-RestMethod -Method Put -Uri "$OpenVaultUrl/api/local/mesh/config" -ContentType "application/json" -Body (@{
-    auto_approve_loopback = $true
-    cortex_url = $CortexUrl
-    openide_url = $AirGptUrl
-  } | ConvertTo-Json) | Out-Null
   Invoke-RestMethod -Method Post -Uri "$OpenVaultUrl/api/local/handshake" -ContentType "application/json" -Body (@{
     peer_kind = "openide"
     name = "Netie Space / AirGPT"
     base_url = $AirGptUrl
     capabilities = @("netie-space", "chat", "keyvault", "airgpt", "preview")
-    auto_approve = $true
   } | ConvertTo-Json) | Out-Null
   Write-Host "==> Mesh handshake ok" -ForegroundColor Green
 } catch {

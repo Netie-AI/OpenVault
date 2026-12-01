@@ -33,11 +33,14 @@ from openmw.openvault.health.devices import devices_payload
 from openmw.openvault.mesh.cortex_client import CortexClient
 from openmw.openvault.mesh.local_mesh import (
     OPENIDE_DEFAULT_URL,
+    HandshakeDecidedError,
     announce_peer,
     build_connect_pack,
     cortex_base_url,
     decide_handshake,
+    default_mesh,
     load_mesh,
+    mesh_lock,
     openide_invoke,
     refresh_mesh,
     save_mesh,
@@ -1340,10 +1343,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        mesh = load_mesh()
-        mesh.peers["cortex"].base_url = cortex_url.rstrip("/")
-        mesh.peers["openide"].base_url = openide_url.rstrip("/")
-        save_mesh(mesh)
+        with mesh_lock():
+            mesh = load_mesh()
+            mesh.peers["cortex"].base_url = cortex_url.rstrip("/")
+            mesh.peers["openide"].base_url = openide_url.rstrip("/")
+            # OpenVault#189: the rust console URL is the operator's too.
+            rust_default = default_mesh().peers["rust_console"].base_url
+            mesh.peers["rust_console"].base_url = rust_default
+            save_mesh(mesh)
         refresh_mesh(mesh)
         if enable_precheck_loop:
             pre_loop = PrecheckLoop(state_vault, interval_s=precheck_interval_s)
@@ -1545,17 +1552,18 @@ def create_app(
         # (path_needs_admin); this handler adds the loopback check. A URL the
         # operator sets here is an approved peer.
         _require_loopback(request, "mesh config")
-        state = load_mesh()
-        state.auto_approve_loopback = body.auto_approve_loopback
-        for kind, url in (
-            ("cortex", body.cortex_url),
-            ("openide", body.openide_url),
-            ("rust_console", body.rust_console_url),
-        ):
-            if url:
-                state.peers[kind].base_url = url.rstrip("/")
-                state.peers[kind].approved = True
-        save_mesh(state)
+        with mesh_lock():
+            state = load_mesh()
+            state.auto_approve_loopback = body.auto_approve_loopback
+            for kind, url in (
+                ("cortex", body.cortex_url),
+                ("openide", body.openide_url),
+                ("rust_console", body.rust_console_url),
+            ):
+                if url:
+                    state.peers[kind].base_url = url.rstrip("/")
+                    state.peers[kind].approved = True
+            save_mesh(state)
         state = refresh_mesh(state)
         return {"mesh": state.to_dict(), "connect_pack": build_connect_pack(state)}
 
@@ -1583,6 +1591,8 @@ def create_app(
             return decide_handshake(request_id, approve=body.approve, note=body.note)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="handshake not found") from exc
+        except HandshakeDecidedError as exc:
+            raise HTTPException(status_code=409, detail="handshake already decided") from exc
 
     @app.post("/api/local/grants")
     def local_grants_start(body: GrantStartBody, request: Request) -> dict[str, Any]:
