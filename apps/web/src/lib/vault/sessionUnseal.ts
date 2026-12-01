@@ -44,8 +44,11 @@ export function clearSessionPassphrase(): void {
 
 /**
  * If this tab already unsealed and the server is sealed again, reopen once.
- * Windows Hello wins when this session used it, and when the vault reports
- * webauthn_registered and no passphrase is cached. The passphrase cache is
+ * Windows Hello wins when this session used it. A caller that passes
+ * `unsealWithPasskey` also gets one Windows Hello try when the vault reports
+ * webauthn_registered and no passphrase is cached. VaultSealBar passes it only
+ * after this tab unlocked with a passkey, so a fresh page load shows the
+ * unlock row instead of opening a prompt by itself. The passphrase cache is
  * the fallback. The passphrase is not returned.
  */
 export async function reopenSealedVault<

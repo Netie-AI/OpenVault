@@ -26,6 +26,7 @@ from openmw.openvault.vault.local_hop import inject_served_into_sse_chunk
 from openmw.openvault.vault.providers import models_for
 from openmw.openvault.vault.ratelimit import SseUsageCapture
 from openmw.openvault.vault.route_policy import (
+    ALL_ROLES,
     BUDGET_ERROR_TYPE,
     BUDGET_EXCEEDED,
     DEFAULT_POLICY_PATH,
@@ -460,7 +461,7 @@ def test_unknown_role_is_a_named_422(vault: KeyVault, bad: Any) -> None:
     assert resp.status_code == 422
     err = resp.json()["error"]
     assert err["type"] == "openvault_unknown_role"
-    assert err["allowed"] == list(ROUTE_ROLES)
+    assert err["allowed"] == list(ALL_ROLES)
     assert err["role"] == bad
     _assert_stamped(resp.json())
     assert rec.urls == []
@@ -921,13 +922,15 @@ def test_old_db_gains_route_spend_and_usage_events_keep_limited_by(tmp_path: Pat
     with sqlite3.connect(db) as conn:
         usage_cols = [r[1] for r in conn.execute("PRAGMA table_info(usage_events)").fetchall()]
         spend_cols = {r[1] for r in conn.execute("PRAGMA table_info(route_spend)")}
-    assert len(usage_cols) == 23
+    assert len(usage_cols) == 25
     assert usage_cols[18] == "limited_by"
     assert usage_cols[19:] == [
         "served_downgraded",
         "downgraded_from",
         "downgraded_to",
         "cost_status",
+        "ask_id",
+        "route_tier",
     ]
     assert {
         "service_id",

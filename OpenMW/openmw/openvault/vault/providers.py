@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any, Literal
 
 from openmw.openvault.vault.anthropic_messages import CHAT_MODELS as _ANTHROPIC_CHAT_MODELS
+from openmw.openvault.vault.anthropic_messages import DEFAULT_MAX_TOKENS as ANTHROPIC_OUTPUT_FLOOR
 
 ProviderTier = Literal["free", "freemium", "paid", "local"]
 
@@ -135,8 +136,9 @@ PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
         status_page="https://status.anthropic.com/",
         # Strongest first. Ids live in anthropic_messages.CHAT_MODELS so the
         # proxy and the catalog cannot drift. openai_compatible stays false:
-        # the pooled /v1 walk does not spend this key. An explicit route_policy
-        # hop is the only way onto the Messages adapter.
+        # the pooled /v1 walk does not spend this key, so it is not "spendable".
+        # An explicit route_policy hop is the only way onto the Messages adapter
+        # (F110, BANK-03).
         chat_models=_ANTHROPIC_CHAT_MODELS,
     ),
     ProviderSpec(
@@ -628,12 +630,13 @@ def spendable_for_freeroute() -> list[dict[str, Any]]:
 
     OmniRoute/9router list hundreds of names. We only list ids that are
     OpenAI-compatible *and* have a cited chat_models pool, so a vaulted key
-    is not skipped as 'no catalogued model'.
+    is not skipped as 'no catalogued model'. LiteLLM is an optional local
+    :4000 slot, not a pooled spend hop.
     """
     return [
         (_with_runtime_local(spec) if spec.local_hop else spec).to_dict()
         for spec in PROVIDER_CATALOG
-        if spec.openai_compatible and spec.chat_models
+        if spec.openai_compatible and spec.chat_models and spec.id != "litellm"
     ]
 
 
@@ -835,12 +838,23 @@ def is_reasoning_model(provider: str, model: str) -> bool:
     return bool(spec and model in spec.reasoning_models)
 
 
+#: Providers whose replies truncate (finish_reason=length) below a floor, with
+#: or without a named budget. Claude's adaptive thinking draws from the same
+#: ``max_tokens`` as the answer, and the Messages API requires one, so a hop
+#: with none sent (or the 1024 a spend cap reserves by default) would cut off.
+PROVIDER_OUTPUT_FLOORS: dict[str, int] = {"anthropic": ANTHROPIC_OUTPUT_FLOOR}
+
+
 def budget_for(provider: str, model: str, requested: int | None) -> int | None:
     """Raise a too-small completion budget to the floor a reasoning model needs.
 
     Returns the budget to send, or None to leave the caller's body untouched. Never
-    lowers a budget - the caller may have a cost reason for a large one.
+    lowers a budget - the caller may have a cost reason for a large one. A provider
+    in ``PROVIDER_OUTPUT_FLOORS`` also gets the floor when no budget was named.
     """
+    provider_floor = PROVIDER_OUTPUT_FLOORS.get(provider)
+    if provider_floor is not None:
+        return provider_floor if requested is None or requested < provider_floor else None
     if requested is None or not is_reasoning_model(provider, model):
         return None
     if requested >= MIN_REASONING_BUDGET:

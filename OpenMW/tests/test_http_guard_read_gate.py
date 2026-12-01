@@ -58,6 +58,12 @@ _MUST_BE_CLOSED = (
     "/api/sentinel/devices",
     "/api/route/targets",
     "/api/slots",
+    # GET routes main added after READY-02 was written (#170, #208).
+    "/api/usage/asks",
+    "/api/secrets",
+    "/api/secrets/{secret_id}/current-code",
+    "/api/secrets/{secret_id}/reveal",
+    "/api/vault/env-scan",
 )
 _PARAM = re.compile(r"\{[^}]+\}")
 
@@ -143,7 +149,7 @@ def test_head_without_credential_is_closed_too(app: FastAPI) -> None:
     try:
         client = TestClient(app, client=("127.0.0.1", 5555))
         for path in _MUST_BE_CLOSED:
-            assert client.head(path).status_code == 401, path
+            assert client.head(_concrete(path)).status_code == 401, path
     finally:
         inject_admin_credential.reset(token)
 
@@ -202,6 +208,13 @@ def test_issued_key_keeps_its_scoped_usage_read(app: FastAPI) -> None:
         remote = TestClient(app, client=("8.8.8.8", 5555))
         assert remote.get("/api/usage", headers=headers).status_code == 200
         assert remote.get("/api/usage").status_code == 401
+        # COST-ROUTER-01's ask ledger: same rule, the holder sees its own asks.
+        asks = loop.get("/api/usage/asks", headers=headers)
+        assert asks.status_code == 200, asks.text
+        assert asks.json()["ok"] is True
+        assert loop.get("/api/usage/asks").status_code == 401
+        assert remote.get("/api/usage/asks", headers=headers).status_code == 200
+        assert remote.get("/api/usage/asks").status_code == 401
     finally:
         inject_admin_credential.reset(token)
 

@@ -9,15 +9,17 @@ const buttonVariants = cva(
     variants: {
       variant: {
         default:
-          "bg-primary text-primary-foreground hover:bg-primary/80",
+          "bg-primary text-primary-foreground hover:bg-primary/90",
         destructive:
           "bg-destructive text-destructive-foreground hover:bg-destructive/90",
+        // Full-strength text: a working outline or ghost button must not look
+        // like a disabled one (disabled is opacity-50 above).
         outline:
-          "border border-input bg-background text-foreground/60 hover:bg-accent hover:text-accent-foreground",
+          "border border-input bg-background text-foreground hover:bg-accent hover:text-accent-foreground",
         secondary:
           "bg-secondary text-secondary-foreground hover:bg-secondary/80",
         ghost:
-          "text-foreground/60 hover:bg-accent hover:text-accent-foreground",
+          "text-foreground/80 hover:bg-accent hover:text-accent-foreground",
         link:
           "text-foreground underline-offset-4 hover:underline",
       },
@@ -25,7 +27,7 @@ const buttonVariants = cva(
         default: "h-10 px-4 py-2",
         sm: "h-8 rounded-lg px-3 text-xs",
         lg: "h-12 rounded-xl px-8 text-[15px]",
-        icon: "h-9 w-9 rounded-xl",
+        icon: "h-10 w-10 rounded-xl",
       },
     },
     defaultVariants: {

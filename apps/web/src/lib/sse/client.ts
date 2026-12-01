@@ -3,15 +3,17 @@
  * FastAPI and hand raw chunks to a caller-supplied `onMessage`.
  *
  * Prefer `useSSEStream` in components: it owns frame reassembly, base64 log
- * decoding and terminal writes. These helpers exist for the non-React paths
- * (and to keep one place that knows the stream URLs).
+ * decoding and terminal writes. `buildStreamUrl` is the one place that knows
+ * the stream URL. `connectToSSE` / `connectToBuildLogs` are for non-React
+ * callers; no page uses them today.
  *
- * No `credentials: "include"` anywhere: the UI is served from :3010 and the API
- * from :5000, so every call is cross-origin. Sending credentials would force
- * the API into `Access-Control-Allow-Credentials` + an exact-origin echo, and
- * a desktop app on loopback gains nothing from it.
+ * In the browser every stream goes through the same-origin `/ov-api` rewrite
+ * (next.config.mjs), so there is no CORS and no `credentials: "include"`.
+ * The stream is a backend GET, which needs the console session (READY-02), so
+ * a same-origin stream URL carries the X-OpenVault-Console header.
  */
 
+import { consoleSessionHeaders } from "@/lib/api/consoleSession";
 import { OPENVAULT_API } from "@/lib/config";
 import { classifyFrame, flushFrames, parseFrames, type RawSSEFrame } from "./frames";
 
@@ -70,6 +72,7 @@ export const connectToSSE = async (url: string, options: SSEClientOptions) => {
     method: "GET",
     headers: {
       Accept: "text/event-stream",
+      ...consoleSessionHeaders(url),
       ...options.headers,
     },
   });
@@ -86,21 +89,21 @@ export const connectToSSE = async (url: string, options: SSEClientOptions) => {
 /** Human-readable reason for a terminal-error frame, for the NoRetryError. */
 const terminalErrorMessage = (frame: RawSSEFrame | null): string => {
   const data = frame?.data;
-  if (!data) return "Build ended with an error";
+  if (!data) return "The deploy ended with an error.";
 
   const error = typeof data.error === "string" ? data.error : undefined;
   const message = typeof data.message === "string" ? data.message : undefined;
   if (error || message) return (error || message) as string;
 
-  if (data.type === "cancelled") return "Build cancelled";
+  if (data.type === "cancelled") return "Deploy cancelled.";
   if (data.type === "complete" && data.success === undefined) {
     // Contract violation, surfaced rather than papered over — see frames.ts.
-    return "Build ended without reporting success or failure";
+    return "The deploy ended without saying whether it worked. Treat it as failed and check the steps.";
   }
   if (typeof data.exitCode === "number" && data.exitCode !== 0) {
-    return `Process exited with code ${data.exitCode}`;
+    return `The deploy stopped with an error (code ${data.exitCode}).`;
   }
-  return "Build ended with an error";
+  return "The deploy ended with an error.";
 };
 
 const processSSEStream = async (response: Response, options: SSEClientOptions) => {

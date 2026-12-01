@@ -2,6 +2,9 @@
  * Honest BYOK labels from a pasted secret.
  *
  * Strong prefixes only. Never invent a vendor. Never label an ov_ token as OpenAI.
+ * A bare `sk-` key is not guessed: several providers use that prefix, so the
+ * user types the name. GitHub tokens are not guessed either; GitHub Models is
+ * retired, and a GitHub token is not an AI provider key.
  */
 
 export interface ByokGuess {
@@ -25,8 +28,7 @@ const RULES: ReadonlyArray<{
   { id: "cerebras", name: "Cerebras", test: /^csk-/i },
   { id: "fireworks", name: "Fireworks", test: /^fw_/ },
   { id: "together", name: "Together AI", test: /^tgp_v1_/ },
-  { id: "github_models", name: "GitHub Models", test: /^(ghp_|gho_|ghu_|ghs_|github_pat_)/ },
-  { id: "openai", name: "OpenAI", test: /^sk-(proj-)?[A-Za-z0-9_-]{16,}$/ },
+  { id: "openai", name: "OpenAI", test: /^sk-(proj|svcacct)-[A-Za-z0-9_-]{16,}$/ },
 ];
 
 export function guessByokProvider(secret: string): ByokGuess {

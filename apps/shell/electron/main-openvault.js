@@ -21,7 +21,12 @@ const path = require("path");
 const fs = require("fs");
 const { spawn } = require("child_process");
 const { killProcessTree } = require("./processTree");
-const { waitForServer, htmlVerdict } = require("./lib/waitForServer");
+const {
+  waitForServer,
+  htmlVerdict,
+  missingServerShouldStart,
+} = require("./lib/waitForServer");
+const { signInUrl } = require("./lib/consoleSignIn");
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -37,6 +42,10 @@ const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 const OPENMW_DIR = path.join(REPO_ROOT, "OpenMW");
 const WEB_DIR = path.join(REPO_ROOT, "apps", "web");
 const ASSETS_PATH = path.join(__dirname, "..", "assets");
+// One vault home for the API, the console and the sign-in link. The console
+// reads the admin token from here, so it must match the API's.
+const OPENVAULT_HOME = process.env.OPENVAULT_HOME || path.join(REPO_ROOT, ".openvault");
+const SERVER_ENV = { ...process.env, OPENVAULT_HOME };
 
 const API_HOST = "127.0.0.1";
 const API_PORT = 5000;
@@ -48,6 +57,10 @@ let mainWindow = null;
 let tray = null;
 let apiServer = null;
 let webServer = null;
+let webWatchdog = null;
+let lastWebRestartAt = 0;
+const WEB_WATCHDOG_MS = 20000;
+const WEB_RESTART_COOLDOWN_MS = 10000;
 let serversStopped = false;
 let clipboardTimer = null;
 let lastClipboardText = "";
@@ -285,6 +298,13 @@ function attachProcessLogging(proc, label) {
     console.log(`[OpenVault] ${label} exited with code:`, code);
     if (code) lastProcessExit[label] = code;
     sendToRenderer("server-status", { status: "stopped", service: label, code });
+    if (label === "web" && proc === webServer) {
+      webServer = null;
+      void maybeRestartWeb();
+    }
+    if (label === "api" && proc === apiServer) {
+      apiServer = null;
+    }
   });
 }
 
@@ -318,11 +338,7 @@ function startApiServer() {
       // PowerShell scripts - and which one you get depends on who won :5000
       // first. Start-NetieStack.ps1 has pinned this since it was written; the
       // pin was simply never copied here.
-      env: {
-        ...process.env,
-        OPENVAULT_HOME:
-          process.env.OPENVAULT_HOME || path.join(REPO_ROOT, ".openvault"),
-      },
+      env: SERVER_ENV,
       stdio: "pipe",
       windowsHide: true,
       shell: USE_SHELL,
@@ -347,12 +363,41 @@ function startWebServer() {
 
   webServer = spawn("npm", ["--prefix", WEB_DIR, "run", npmScript], {
     cwd: REPO_ROOT,
-    env: { ...process.env },
+    env: SERVER_ENV,
     stdio: "pipe",
     windowsHide: true,
     shell: USE_SHELL,
   });
   attachProcessLogging(webServer, "web");
+}
+
+async function maybeRestartWeb() {
+  // Reused :3010 is not our child. If that process dies, the window stays open
+  // on a dead port unless we spawn. Never spawn over compiling/stalled.
+  if (serversStopped || app.isQuitting) return;
+  if (webServer) return;
+  const now = Date.now();
+  if (now - lastWebRestartAt < WEB_RESTART_COOLDOWN_MS) return;
+  const result = await waitForServer(WEB_URL, 3000, { expectHtml: true });
+  if (!missingServerShouldStart(result.reason)) return;
+  if (serversStopped || webServer) return;
+  lastWebRestartAt = Date.now();
+  console.log("[OpenVault] Web is gone; starting it again.");
+  startWebServer();
+}
+
+function startWebWatchdog() {
+  if (webWatchdog) return;
+  webWatchdog = setInterval(() => {
+    void maybeRestartWeb();
+  }, WEB_WATCHDOG_MS);
+}
+
+function stopWebWatchdog() {
+  if (webWatchdog) {
+    clearInterval(webWatchdog);
+    webWatchdog = null;
+  }
 }
 
 function stopServers() {
@@ -451,9 +496,10 @@ function createWindow() {
     ...platformWindowOptions,
   });
 
-  const startPath = pendingGrantPath || "";
+  const startPath = pendingGrantPath || "/";
   pendingGrantPath = "";
-  mainWindow.loadURL(WEB_URL + startPath);
+  // Sign the window in on first load; it then stays signed in for 30 days.
+  mainWindow.loadURL(signInUrl(WEB_URL, startPath, SERVER_ENV));
 
   if (process.env.OPENVAULT_DEVTOOLS === "1") {
     mainWindow.webContents.openDevTools({ mode: "detach" });
@@ -533,7 +579,7 @@ function createTray() {
     },
     {
       label: "Open in Browser",
-      click: () => shell.openExternal(WEB_URL),
+      click: () => shell.openExternal(signInUrl(WEB_URL, "/", SERVER_ENV)),
     },
     { type: "separator" },
     {
@@ -671,6 +717,7 @@ app.whenReady().then(async () => {
     return;
   }
   sendToRenderer("server-status", { status: "running", service: "web", port: WEB_PORT });
+  startWebWatchdog();
 
   createWindow();
   createTray();
@@ -691,6 +738,8 @@ app.on("before-quit", async (event) => {
   if ((apiServer || webServer) && !serversStopped) {
     event.preventDefault();
     app.isQuitting = true;
+    serversStopped = true;
+    stopWebWatchdog();
 
     const apiToStop = apiServer;
     const webToStop = webServer;
@@ -698,10 +747,11 @@ app.on("before-quit", async (event) => {
 
     await Promise.all([waitForServerExit(apiToStop), waitForServerExit(webToStop)]);
 
-    serversStopped = true;
     app.quit();
   } else {
     app.isQuitting = true;
+    serversStopped = true;
+    stopWebWatchdog();
   }
 });
 
