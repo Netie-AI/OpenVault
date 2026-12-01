@@ -11,6 +11,7 @@ import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -98,26 +99,59 @@ def _looks_like_site_login_target(wanted: str) -> bool:
     return bool(_SITE_TARGET_RE.search((wanted or "").strip()))
 
 
-def _admin_call(
-    transport: HttpFn, root: str
-) -> Callable[[str, str, dict[str, str] | None], tuple[int, dict[str, Any], str]]:
-    """Bind the transport to the loopback root and the admin header every route here needs."""
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _admin_call(transport: HttpFn, root: str) -> Callable[..., tuple[int, dict[str, Any], str]]:
+    """Bind the transport to the loopback root and the admin header every route here needs.
+
+    The admin token is only ever sent to a loopback host. A ``--base-url`` that
+    names any other host is refused before the token file is read.
+    """
+    host = (urllib.parse.urlsplit(root).hostname or "").lower()
+    if host not in _LOOPBACK_HOSTS:
+        raise RetrieveError("base url must be a loopback host (127.0.0.1, localhost or ::1)")
 
     def call(
-        method: str, path: str, headers: dict[str, str] | None = None
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
     ) -> tuple[int, dict[str, Any], str]:
         merged = dict(headers or {})
         merged[ADMIN_HEADER] = read_admin_token()
-        return transport(method, f"{root}{path}", merged, None)
+        if body is not None:
+            merged.setdefault("Content-Type", "application/json")
+        return transport(method, f"{root}{path}", merged, body)
 
     return call
 
 
-def _sweep_site_password_hops(
-    call: Callable[[str, str, dict[str, str] | None], tuple[int, dict[str, Any], str]],
-) -> None:
-    """Move leftover SITE_/password hops into SecretStore. Ignore if sealed/old."""
-    call("POST", "/api/vault/migrate-site-passwords", None)
+def migrate_site_passwords(
+    base_url: str, *, confirm: bool = False, http: HttpFn | None = None
+) -> dict[str, Any]:
+    """List, then (only with ``confirm``) move SITE_/password hops into secrets.
+
+    The sweep is an explicit operator action. ``secret get`` and ``secret list``
+    never run it.
+    """
+    transport = http or (lambda method, url, headers, body: urllib_http(method, url, headers, body))
+    call = _admin_call(transport, base_url.rstrip("/"))
+    path = "/api/vault/migrate-site-passwords"
+    status, payload, text = call("POST", path, None, json.dumps({"dry_run": True}).encode())
+    if status != 200:
+        raise RetrieveError(_detail(payload, text, "migrate dry run failed"), status=status)
+    if not confirm:
+        return payload
+    status, payload, text = call(
+        "POST",
+        path,
+        {"X-OpenVault-Confirm": "migrate"},
+        json.dumps({"dry_run": False}).encode(),
+    )
+    if status != 200:
+        raise RetrieveError(_detail(payload, text, "migrate failed"), status=status)
+    return payload
 
 
 def _normalize_agent_kind(kind_hint: str | None) -> str:
@@ -157,8 +191,6 @@ def list_secrets(
         raise RetrieveError(_detail(payload, text, "vault status failed"), status=status)
     if payload.get("sealed") is True:
         raise RetrieveError("vault is sealed; POST /api/vault/unseal with the passphrase first")
-
-    _sweep_site_password_hops(call)
 
     status, payload, text = call("GET", "/api/secrets")
     if status != 200:
@@ -221,8 +253,6 @@ def retrieve_secret(
     if payload.get("sealed") is True:
         raise RetrieveError("vault is sealed; POST /api/vault/unseal with the passphrase first")
 
-    _sweep_site_password_hops(call)
-
     wanted = target.strip()
     if not wanted:
         raise RetrieveError("secret id or label is required")
@@ -246,7 +276,8 @@ def retrieve_secret(
         return _reveal_password_row(call, password)
     if _looks_like_site_login_target(wanted):
         raise RetrieveError(
-            f"site login not in secrets: {wanted}. Use `openvault secret list --kind password`.",
+            f"site login not in secrets: {wanted}. Use `openvault secret list --kind password`; "
+            "a leftover SITE_ key moves with `openvault secret migrate --yes`.",
             status=404,
         )
     return _reveal_key(call, wanted)

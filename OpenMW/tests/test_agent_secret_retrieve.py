@@ -241,10 +241,20 @@ def test_site_target_does_not_fall_through_to_leftover_hop(
     http = _http(client)
     listed = {row["id"] for row in client.get("/api/keys").json()["keys"]}
     assert leftover.id not in listed
+    # ``secret get`` never sweeps: the hop stays put until an operator moves it.
+    with pytest.raises(retrieve.RetrieveError, match="site login not in secrets"):
+        retrieve.retrieve_secret("http://127.0.0.1:5000", "SITE_PASSWORD", http=http)
+    assert vault.get(leftover.id) is not None
+    dry = retrieve.migrate_site_passwords("http://127.0.0.1:5000", http=http)
+    assert dry["dry_run"] is True
+    assert [row["label"] for row in dry["candidates"]] == ["SITE_PASSWORD"]
+    assert vault.get(leftover.id) is not None
+    moved = retrieve.migrate_site_passwords("http://127.0.0.1:5000", confirm=True, http=http)
+    assert moved["migrated"] == 1
+    assert vault.get(leftover.id) is None
     got = retrieve.retrieve_secret("http://127.0.0.1:5000", "SITE_PASSWORD", http=http)
     assert got["kind"] == "password"
     assert got["secret"] == "leftover-site-as-hop"
-    assert leftover.id not in {row["id"] for row in client.get("/api/keys").json()["keys"]}
     with pytest.raises(retrieve.RetrieveError, match="site passwords are /api/secrets"):
         retrieve.retrieve_secret(
             "http://127.0.0.1:5000", "SITE_PASSWORD", kind_hint="key", http=http

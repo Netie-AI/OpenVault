@@ -6,6 +6,7 @@ Fixtures are fake. No live dumps. Loopback custody only.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ from openmw.openvault.vault.store import KeyVault
 FAKE_SITE_PW = "site-login-not-an-api-key"
 FAKE_GROQ = "gsk_test_not_a_live_key_0001"
 FAKE_CUSTOM_LLM = "sk-custom-llm-not-a-site-password"
+_CONFIRM = {"X-OpenVault-Confirm": "migrate"}
 
 
 @pytest.fixture()
@@ -209,7 +211,9 @@ def test_migrate_api_and_upsert_refuse(vault: KeyVault, secrets: SecretStore) ->
         base_url="",
     )
     client = _client(vault, secrets)
-    moved = client.post("/api/vault/migrate-site-passwords")
+    moved = client.post(
+        "/api/vault/migrate-site-passwords", json={"dry_run": False}, headers=_CONFIRM
+    )
     assert moved.status_code == 200, moved.text
     body = moved.json()
     assert body["migrated"] == 1
@@ -447,7 +451,11 @@ def test_migrate_api_reports_skipped_inactive(vault: KeyVault, secrets: SecretSt
         base_url="",
     )
     vault.revoke(dead.id)
-    body = _client(vault, secrets).post("/api/vault/migrate-site-passwords").json()
+    body = (
+        _client(vault, secrets)
+        .post("/api/vault/migrate-site-passwords", json={"dry_run": False}, headers=_CONFIRM)
+        .json()
+    )
     assert body["migrated"] == 1
     assert body["skipped_inactive"] == 1
     assert vault.get(dead.id) is not None
@@ -507,3 +515,130 @@ def test_same_password_other_account_is_a_conflict(vault: KeyVault, secrets: Sec
     kept = vault.get(hop.id)
     assert kept is not None
     assert kept.account_id == "acct-one"
+
+
+# --- explicit-only sweep (Security NO @ f4227155 item 1, grok DISAGREE @ 371c4311) ---
+
+
+def _site_hop(vault: KeyVault, label: str = "SITE_BANK_PASSWORD") -> str:
+    return vault.create(
+        label=label, provider="custom", secret=FAKE_SITE_PW, role="free", base_url=""
+    ).id
+
+
+def test_migrate_route_defaults_to_a_dry_run(vault: KeyVault, secrets: SecretStore) -> None:
+    hop = _site_hop(vault)
+    client = _client(vault, secrets)
+    for kwargs in ({}, {"json": {}}, {"json": {"dry_run": True}}):
+        body = client.post("/api/vault/migrate-site-passwords", **kwargs).json()
+        assert body["dry_run"] is True
+        assert body["count"] == 1
+        assert body["candidates"] == [{"key_ref": hop[:8], "label": "SITE_BANK_PASSWORD"}]
+    assert vault.get(hop) is not None
+    assert secrets.list_secrets(kind="password") == []
+
+
+def test_dry_run_reads_labels_while_sealed(vault: KeyVault, secrets: SecretStore) -> None:
+    _site_hop(vault)
+    vault.seal.lock()
+    body = _client(vault, secrets).post("/api/vault/migrate-site-passwords").json()
+    assert body["count"] == 1
+
+
+def test_real_move_needs_the_confirm_header(vault: KeyVault, secrets: SecretStore) -> None:
+    hop = _site_hop(vault)
+    client = _client(vault, secrets)
+    resp = client.post("/api/vault/migrate-site-passwords", json={"dry_run": False})
+    assert resp.status_code == 428, resp.text
+    bad = client.post(
+        "/api/vault/migrate-site-passwords",
+        json={"dry_run": False},
+        headers={"X-OpenVault-Confirm": "yes"},
+    )
+    assert bad.status_code == 428
+    assert vault.get(hop) is not None
+
+
+def test_unseal_does_not_migrate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unseal only unseals: the sweep is never a side effect of it."""
+    import openmw.openvault.app as app_mod
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        app_mod, "migrate_site_password_keys", lambda *a, **k: calls.append(a) or {}
+    )
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path))
+    first = TestClient(
+        app_mod.create_app(mock_health=True, enable_precheck_loop=False),
+        client=("127.0.0.1", 5555),
+    )
+    passphrase = "correct-horse-battery-staple"
+    assert first.post("/api/vault/passphrase", json={"passphrase": passphrase}).status_code == 200
+    restarted = TestClient(
+        app_mod.create_app(mock_health=True, enable_precheck_loop=False),
+        client=("127.0.0.1", 5555),
+    )
+    assert restarted.get("/api/vault/status").json()["sealed"] is True
+    resp = restarted.post("/api/vault/unseal", json={"passphrase": passphrase})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["sealed"] is False
+    assert calls == []
+
+
+def test_migrate_audit_carries_conflicts_and_refs(
+    home: Path, vault: KeyVault, secrets: SecretStore
+) -> None:
+    secrets.create_password(label="SITE_BANK_PASSWORD", password="a-different-fake-password")
+    kept = _site_hop(vault)
+    moved = _site_hop(vault, "SITE_SHOP_PASSWORD")
+    body = (
+        _client(vault, secrets)
+        .post("/api/vault/migrate-site-passwords", json={"dry_run": False}, headers=_CONFIRM)
+        .json()
+    )
+    assert body["conflicts"] == 1
+    assert body["conflict_refs"] == [kept[:8]]
+    assert body["moved_refs"] == [moved[:8]]
+    text = (home / "secret_audit.jsonl").read_text(encoding="utf-8")
+    rows = [json.loads(line) for line in text.splitlines() if line.strip()]
+    audit = [r for r in rows if r.get("event") == "site_password_migrate"]
+    assert audit, rows
+    assert audit[-1]["conflicts"] == 1
+    assert audit[-1]["conflict_refs"] == [kept[:8]]
+    assert audit[-1]["moved_refs"] == [moved[:8]]
+    assert FAKE_SITE_PW not in text
+
+
+@pytest.mark.parametrize(
+    "label",
+    ["passwordless-gateway hop", "my password manager llm", "PASSWORDLESS", "sitemap gpt"],
+)
+def test_label_that_only_contains_password_stays_an_llm_hop(
+    vault: KeyVault, secrets: SecretStore, label: str
+) -> None:
+    hop = vault.create(
+        label=label, provider="custom", secret=FAKE_CUSTOM_LLM, role="free", base_url=""
+    )
+    body = migrate_site_password_keys(vault, secrets)
+    assert body["migrated"] == 0
+    assert vault.get(hop.id) is not None
+
+
+@pytest.mark.parametrize(
+    "label", ["SITE_BANK", "site bank", "BANK_PASSWORD", "bank password", "bank-passwd"]
+)
+def test_password_shaped_labels_still_migrate(
+    vault: KeyVault, secrets: SecretStore, label: str
+) -> None:
+    _site_hop(vault, label)
+    assert migrate_site_password_keys(vault, secrets)["migrated"] == 1
+
+
+def test_vault_page_never_moves_passwords_on_load() -> None:
+    page = (
+        Path(__file__).resolve().parents[2] / "apps" / "web" / "src" / "app" / "vault" / "page.tsx"
+    ).read_text(encoding="utf-8")
+    effect_start = page.index("useEffect(() => {")
+    effect_end = page.index("}, [", effect_start)
+    assert "migrateSitePasswords(" not in page[effect_start:effect_end]
+    assert "window.confirm(" in page

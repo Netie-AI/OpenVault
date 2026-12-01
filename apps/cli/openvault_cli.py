@@ -613,6 +613,27 @@ def cmd_secret_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_secret_migrate(args: argparse.Namespace) -> int:
+    """Move SITE_/password hops into secrets. Lists first; moves only with --yes."""
+    cli_dir = str(Path(__file__).resolve().parent)
+    if cli_dir not in sys.path:
+        sys.path.insert(0, cli_dir)
+    from secret_retrieve import RetrieveError, migrate_site_passwords
+
+    if not (os.environ.get("OPENVAULT_ADMIN_TOKEN_PATH") or "").strip():
+        os.environ["OPENVAULT_ADMIN_TOKEN_PATH"] = str(_admin_token_path())
+    base = args.base_url or f"http://127.0.0.1:{API_PORT}"
+    try:
+        payload = migrate_site_passwords(base, confirm=bool(args.yes))
+    except RetrieveError as exc:
+        print(str(exc), file=sys.stderr)
+        return int(exc.status) if exc.status else 1
+    print(json.dumps(payload, indent=2))
+    if not args.yes and payload.get("count"):
+        print("Dry run only. Re-run with --yes to move these.", file=sys.stderr)
+    return 0
+
+
 def cmd_app(_: argparse.Namespace) -> int:
     if not (SHELL / "node_modules").is_dir():
         subprocess.check_call([_npm(), "install", "--no-audit", "--no-fund"], cwd=str(SHELL))
@@ -801,6 +822,20 @@ def main() -> int:
         help="custody API (default http://127.0.0.1:$OPENVAULT_API_PORT)",
     )
     secret_get.set_defaults(func=cmd_secret_get)
+
+    secret_migrate = secret_sub.add_parser(
+        "migrate",
+        help="Move SITE_* / *_PASSWORD hops into secrets (lists first; --yes moves)",
+    )
+    secret_migrate.add_argument(
+        "--yes", action="store_true", help="move them; without it this is a dry run"
+    )
+    secret_migrate.add_argument(
+        "--base-url",
+        default=None,
+        help="custody API (default http://127.0.0.1:$OPENVAULT_API_PORT)",
+    )
+    secret_migrate.set_defaults(func=cmd_secret_migrate)
 
     secret_list = secret_sub.add_parser(
         "list", help="Masked site passwords and TOTP (never cards, never decrypts)"

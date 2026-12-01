@@ -178,14 +178,37 @@ export function precheckAll(): Promise<unknown> {
   return apiPost("/api/keys/precheck-all", undefined, { timeoutMs: LONG_TIMEOUT_MS });
 }
 
-/** Sweep leftover SITE_/password hops into SecretStore. Loopback + unsealed. */
-export function migrateSitePasswords(signal?: AbortSignal): Promise<{
+export interface SitePasswordCandidates {
+  dry_run: true;
+  candidates: { key_ref: string; label: string }[];
+  inactive: { key_ref: string; label: string }[];
+  count: number;
+}
+
+export interface SitePasswordMigrateResult {
+  ok?: boolean;
+  migrated?: number;
   remaining_site_keys?: number;
   /** Revoked / rotated / compromised hops left in place, not migrated. */
   skipped_inactive?: number;
   conflicts?: number;
-}> {
-  return apiPost("/api/vault/migrate-site-passwords", {}, { signal });
+}
+
+/** What a site-password move would touch. Reads labels only; never decrypts. */
+export function listSitePasswordHops(signal?: AbortSignal): Promise<SitePasswordCandidates> {
+  return apiPost("/api/vault/migrate-site-passwords", { dry_run: true }, { signal });
+}
+
+/**
+ * Move SITE_/password hops into secrets. Only from an explicit click with a
+ * confirm: the backend refuses without the confirm header. Never on page load.
+ */
+export function migrateSitePasswords(): Promise<SitePasswordMigrateResult> {
+  return apiPost(
+    "/api/vault/migrate-site-passwords",
+    { dry_run: false },
+    { headers: { "X-OpenVault-Confirm": "migrate" } },
+  );
 }
 
 /**

@@ -25,6 +25,7 @@ import {
   ingestEnv,
   listKeys,
   listProviders,
+  listSitePasswordHops,
   migrateSitePasswords,
   precheckKey,
   revealSecret,
@@ -123,6 +124,7 @@ export default function VaultPage() {
   const [keys, setKeys] = useState<KeyRow[]>([]);
   const [providers, setProviders] = useState<ProviderSpec[]>([]);
   const [envCandidates, setEnvCandidates] = useState<EnvCandidate[]>([]);
+  const [sitePasswordHops, setSitePasswordHops] = useState(0);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState("");
@@ -142,10 +144,13 @@ export default function VaultPage() {
   useEffect(() => {
     const ac = new AbortController();
     void (async () => {
+      // Count only. Moving site passwords changes custody, so it waits for an
+      // explicit click with a confirm; opening this page never moves anything.
       try {
-        await migrateSitePasswords(ac.signal);
+        const found = await listSitePasswordHops(ac.signal);
+        if (!ac.signal.aborted) setSitePasswordHops(found.count);
       } catch {
-        // Sealed or older API: hop list still filters SITE_* client-side.
+        // Older API: the hop list still filters SITE_* client-side.
       }
       try {
         const [keyRows, catalog] = await Promise.all([
@@ -293,6 +298,31 @@ export default function VaultPage() {
     }
   }
 
+  async function moveSitePasswords() {
+    const n = sitePasswordHops;
+    const ok = window.confirm(
+      `Move ${n} site password${n === 1 ? "" : "s"} out of the key list into Secrets? ` +
+        "A password that differs from one already in Secrets is kept where it is.",
+    );
+    if (!ok) return;
+    setBusy("site-passwords");
+    try {
+      const result = await migrateSitePasswords();
+      const found = await listSitePasswordHops();
+      setSitePasswordHops(found.count);
+      await refresh();
+      setNotice(
+        result.conflicts
+          ? `Moved ${result.migrated ?? 0}. ${result.conflicts} kept: a different password already has that name.`
+          : `Moved ${result.migrated ?? 0} to Secrets.`,
+      );
+    } catch (err) {
+      setNotice(isApiError(err) ? err.message : "That did not work");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function importEnv() {
     setBusy("env");
     try {
@@ -427,6 +457,25 @@ export default function VaultPage() {
                 </li>
               ))}
           </ul>
+        </div>
+      ) : null}
+
+      {sitePasswordHops > 0 ? (
+        <div
+          data-glass
+          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-info-border bg-info-bg p-4"
+        >
+          <p className="min-w-0 text-sm font-medium text-foreground">
+            {sitePasswordHops} site password{sitePasswordHops === 1 ? " is" : "s are"} in the key
+            list
+          </p>
+          <Button
+            onClick={() => void moveSitePasswords()}
+            disabled={busy === "site-passwords" || vaultSealed !== false}
+            title={vaultSealed !== false ? "Unlock the vault first" : undefined}
+          >
+            {busy === "site-passwords" ? "Moving…" : "Move to Secrets"}
+          </Button>
         </div>
       ) : null}
 

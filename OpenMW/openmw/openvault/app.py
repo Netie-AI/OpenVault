@@ -145,7 +145,10 @@ from openmw.openvault.vault.http_guard import (
     install_lease_access_filter,
 )
 from openmw.openvault.vault.local_hop import downgrade_response_headers, served_response_headers
-from openmw.openvault.vault.migrate_passwords import migrate_site_password_keys
+from openmw.openvault.vault.migrate_passwords import (
+    migrate_site_password_keys,
+    site_password_candidates,
+)
 from openmw.openvault.vault.pm_import import ingest_import_dir, ingest_pm_csv
 from openmw.openvault.vault.precheck import PrecheckLoop, precheck_all, precheck_one
 from openmw.openvault.vault.providers import (
@@ -1021,6 +1024,12 @@ class DetectBody(BaseModel):
 class SeedBody(BaseModel):
     consumers: list[str] = Field(default_factory=lambda: ["cortex", "airgpt", "openvault"])
     include_local_placeholders: bool = True
+
+
+class SitePasswordMigrateBody(BaseModel):
+    #: True lists what would move without decrypting. False moves, and needs
+    #: the X-OpenVault-Confirm: migrate header.
+    dry_run: bool = True
 
 
 class EnvIngestBody(BaseModel):
@@ -3413,9 +3422,25 @@ def create_app(
         return result
 
     @app.post("/api/vault/migrate-site-passwords")
-    def vault_migrate_site_passwords(request: Request) -> dict[str, Any]:
-        """Move SITE_/password KeyVault rows into /api/secrets. Loopback + unsealed."""
+    def vault_migrate_site_passwords(
+        request: Request, body: SitePasswordMigrateBody | None = None
+    ) -> dict[str, Any]:
+        """Move SITE_/password KeyVault rows into /api/secrets. Loopback.
+
+        Defaults to a dry run that lists labels and 8-character refs without
+        decrypting anything. The move itself needs ``dry_run: false``, an
+        unsealed vault and ``X-OpenVault-Confirm: migrate``, so it only runs on
+        an operator's explicit action (the Vault page button or
+        ``openvault secret migrate --yes``), never on a page view or unseal.
+        """
         _require_loopback(request, "site password migrate")
+        if body is None or body.dry_run:
+            return site_password_candidates(state_vault)
+        if (request.headers.get("x-openvault-confirm") or "").strip() != "migrate":
+            raise HTTPException(
+                status_code=428,
+                detail="moving site passwords needs X-OpenVault-Confirm: migrate",
+            )
         _require_unsealed(state_seal, "site password migrate")
         try:
             result = migrate_site_password_keys(state_vault, state_secrets)
@@ -3427,8 +3452,14 @@ def create_app(
             migrated=result["migrated"],
             already_in_secrets=result["already_in_secrets"],
             failed=result["failed"],
+            conflicts=result["conflicts"],
             skipped_inactive=result["skipped_inactive"],
             remaining_site_keys=result["remaining_site_keys"],
+            moved_refs=result["moved_refs"],
+            already_refs=result["already_refs"],
+            conflict_refs=result["conflict_refs"],
+            skipped_refs=result["skipped_refs"],
+            failed_refs=result["failed_refs"],
         )
         return result
 
@@ -3477,12 +3508,8 @@ def create_app(
             state_seal.unseal(body.passphrase)
         except VaultCryptoError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
-        try:
-            migrate_site_password_keys(state_vault, state_secrets)
-        except VaultSealedError:
-            pass
-        except Exception as exc:
-            log.warning("openvault_site_password_migrate_unseal_hook", error=str(exc))
+        # Unseal only unseals. Moving site passwords is an explicit operator
+        # action on /api/vault/migrate-site-passwords, never a side effect.
         _audit_custody("vault_unseal", request, ok=True)
         return _vault_status_payload()
 
