@@ -2,6 +2,13 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-01 - The site-password sweep runs only when an operator confirms it (Refs #63, #64, #65)
+
+- `POST /api/vault/migrate-site-passwords` is a dry run by default: it lists labels and 8-character refs and decrypts nothing. The move needs `dry_run: false`, an unsealed vault and the header `X-OpenVault-Confirm: migrate` (428 otherwise).
+- Nothing sweeps as a side effect any more: not a Vault page view, not unseal, not `openvault secret get` or `secret list`. The Vault page shows a banner with a Move to Secrets button (with a confirm); the CLI gains `openvault secret migrate [--yes]`.
+- The password label rule is anchored like `is_password_env_key`: `SITE_*` or `*_PASSWORD` / `*_PASSWD`, with spaces, dashes and dots read as `_`. A label that only contains the word (`passwordless-gateway hop`) stays an LLM hop.
+- The audit row carries the conflict count and the moved, already, conflict, skipped and failed refs. The CLI refuses a non-loopback `--base-url` before it reads the admin token.
+
 ## 2026-11-28 - Uncapped paid hops fail closed, downgrades are stamped (Refs readiness sim 2026-11-28)
 
 - A paid hop with no `daily_usd` or `monthly_usd` on the vault key or the caller is 402 `paid_default` (`reason: budget_exceeded`), including when the request omits `role`. Before, that request took the pool walk and the hop served with no ceiling. Cap numbers are unchanged. A key that has a cap still serves while it is under that cap.
@@ -43,13 +50,6 @@ Append-only. Never edited, only added to. Newest first.
 
 - `role` also accepts `grain` and `ontology`. DMS sends these two (`ao_vendor/llm/ov_client.py` role `ontology`, `dms_executor/grain_ai.py` role `grain`). Before ROUTE-ROLE-BUDGET-01 an unknown role was ignored and the default pool walked with `model: "auto"`, so DeepSeek was reachable. Since it, they were 422 `openvault_unknown_role`, so ontology compile and grain AI could not run.
 - `grain`: groq `openai/gpt-oss-20b`, google `gemini-3.1-flash-lite`, openrouter `google/gemma-4-31b-it:free`. `ontology`: groq `openai/gpt-oss-120b`, openrouter `nvidia/nemotron-3-ultra-550b-a55b:free`, google `gemini-3.5-flash`. Only groq, google and openrouter, per the 2026-08-22 DMS pin decision. Any other role is still 422.
-
-## 2026-12-01 - The site-password sweep runs only when an operator confirms it (Refs #63, #64, #65)
-
-- `POST /api/vault/migrate-site-passwords` is a dry run by default: it lists labels and 8-character refs and decrypts nothing. The move needs `dry_run: false`, an unsealed vault and the header `X-OpenVault-Confirm: migrate` (428 otherwise).
-- Nothing sweeps as a side effect any more: not a Vault page view, not unseal, not `openvault secret get` or `secret list`. The Vault page shows a banner with a Move to Secrets button (with a confirm); the CLI gains `openvault secret migrate [--yes]`.
-- The password label rule is anchored like `is_password_env_key`: `SITE_*` or `*_PASSWORD` / `*_PASSWD`, with spaces, dashes and dots read as `_`. A label that only contains the word (`passwordless-gateway hop`) stays an LLM hop.
-- The audit row carries the conflict count and the moved, already, conflict, skipped and failed refs. The CLI refuses a non-loopback `--base-url` before it reads the admin token.
 
 ## 2026-10-30 - PR #170 security review fixes (Refs #63, #65)
 
