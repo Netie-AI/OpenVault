@@ -289,6 +289,8 @@ def main() -> int:
             from openmw.openvault.vault.seat_plane import reset_seat_policy_cache
 
             reset_seat_policy_cache()
+            # No last good parse: a seated request fails closed, nothing goes upstream.
+            before_bad = mock.post.await_count
             _need(
                 "bad-policy-chat",
                 client.post(
@@ -296,11 +298,15 @@ def main() -> int:
                     json={"model": "auto", "messages": [{"role": "user", "content": "seat ping"}]},
                     headers=left["keys"][1] if seats > 1 else left["keys"][0],
                 ),
-                200,
+                503,
             )
+            if mock.post.await_count != before_bad:
+                _fail("bad-policy-upstream", 503, "stub was called")
             reported = _need("policy", client.get("/api/system/tenant/policy"), 200)
             if not reported.get("policy_error"):
                 _fail("policy-error", 200, "bad file was not reported")
+            os.environ.pop("OV_SEAT_POLICY", None)
+            reset_seat_policy_cache()
             quiet = _need(
                 "questions-off",
                 client.get("/api/system/tenant/questions", headers=left["manager"]),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -886,3 +887,152 @@ def test_operator_mutations_need_the_admin_header(
     made = client.post(url, json=body, headers=admin_headers())
     assert made.status_code == 200, made.text
     assert client.get("/api/system/tenant/policy").status_code == 200
+
+
+def test_heal_holds_the_stale_mark_until_the_reset_commits(
+    client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _tenant_row, seat, key_id, _key_headers, _manager_headers = _seated(client, "healco")
+    _operator_caps(client, seat["seat_id"], ceiling_usd=100, daily_usd=5)
+    db = home / "keys.db"
+    store = UsageStore(db_path=db)
+    now = time.time()
+    _record(store, key_id, created_at=now, cost=1.0)
+    assert seat_block(key_id, "auto", None, db_path=db) is None
+
+    real_note = seat_plane.note_recorded
+
+    def _broken(conn: sqlite3.Connection, event: UsageEvent) -> None:
+        raise RuntimeError("counter bug")
+
+    monkeypatch.setattr(seat_plane, "note_recorded", _broken)
+    _record(store, key_id, created_at=now, cost=10.0)
+    monkeypatch.setattr(seat_plane, "note_recorded", real_note)
+
+    real_reset = seat_plane._reset_counters
+    during: list[Any] = []
+
+    def _slow_reset(conn: sqlite3.Connection) -> None:
+        # Another request arrives while the heal waits on the write lock.
+        worker = threading.Thread(
+            target=lambda: during.append(seat_block(key_id, "auto", None, db_path=db))
+        )
+        worker.start()
+        worker.join(timeout=30)
+        real_reset(conn)
+
+    monkeypatch.setattr(seat_plane, "_reset_counters", _slow_reset)
+    healed = seat_block(key_id, "auto", None, db_path=db)
+    monkeypatch.setattr(seat_plane, "_reset_counters", real_reset)
+    assert len(during) == 1
+    assert during[0] is not None
+    assert during[0].status == 503
+    assert healed is not None
+    assert healed.cap == "daily_usd"
+    again = seat_block(key_id, "auto", None, db_path=db)
+    assert again is not None
+    assert again.cap == "daily_usd"
+
+
+def test_manager_allowlist_only_narrows_the_operator_file(
+    client: TestClient, home: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    tenant, seat, key_id, _key_headers, manager = _seated(client, "listco")
+    seat_id = seat["seat_id"]
+    db = home / "keys.db"
+    policy = tmp_path / "seat-policy.json"
+    policy.write_text(
+        json.dumps({"seats": {seat_id: {"models": ["allowed-model"], "roles": ["sql"]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("OV_SEAT_POLICY", str(policy))
+    reset_seat_policy_cache()
+    allow = f"/api/system/tenant/seats/{seat_id}/allowlist"
+    widen_models = client.put(allow, json={"models": [], "roles": ["sql"]}, headers=manager)
+    assert widen_models.status_code == 400
+    widen_roles = client.put(
+        allow, json={"models": ["allowed-model"], "roles": []}, headers=manager
+    )
+    assert widen_roles.status_code == 400
+    swap = client.put(
+        allow, json={"models": ["gpt-4o-mini"], "roles": ["sql", "tool"]}, headers=manager
+    )
+    assert swap.status_code == 200, swap.text
+    # The manager's list is intersected with the file, not substituted for it.
+    other_model = seat_block(key_id, "gpt-4o-mini", "sql", db_path=db)
+    assert other_model is not None
+    assert other_model.reason == "model"
+    file_model = seat_block(key_id, "allowed-model", "sql", db_path=db)
+    assert file_model is not None
+    assert file_model.reason == "model"
+    other_role = seat_block(key_id, "gpt-4o-mini", "tool", db_path=db)
+    assert other_role is not None
+    assert other_role.status == 403
+    narrow = client.put(
+        allow, json={"models": ["allowed-model", "gpt-4o-mini"], "roles": ["sql"]}, headers=manager
+    )
+    assert narrow.status_code == 200, narrow.text
+    assert seat_block(key_id, "allowed-model", "sql", db_path=db) is None
+    blocked = seat_block(key_id, "gpt-4o-mini", "sql", db_path=db)
+    assert blocked is not None
+    assert blocked.reason == "model"
+
+    # A tenant-level list in the file bounds the seat the same way.
+    policy.write_text(
+        json.dumps({"tenants": {tenant["tenant_id"]: {"models": ["allowed-model"]}}}),
+        encoding="utf-8",
+    )
+    reset_seat_policy_cache()
+    tenant_widen = client.put(allow, json={"models": [], "roles": []}, headers=manager)
+    assert tenant_widen.status_code == 400
+    tenant_blocked = seat_block(key_id, "gpt-4o-mini", "sql", db_path=db)
+    assert tenant_blocked is not None
+    assert tenant_blocked.reason == "model"
+    assert seat_block(key_id, "allowed-model", "sql", db_path=db) is None
+
+
+def test_bad_policy_with_no_last_good_is_503_for_seated_keys(
+    client: TestClient,
+    home: Path,
+    vault: KeyVault,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("OV_SEAT_PLANE", "1")
+    _healthy(vault)
+    _tenant_row, _seat_row, _key_id, key_headers, _manager_headers = _seated(client, "fileco")
+    _free_key, free_headers = issue_key(client, label="fileco-unseated")
+    policy = tmp_path / "seat-policy.json"
+    policy.write_text("{", encoding="utf-8")
+    monkeypatch.setenv("OV_SEAT_POLICY", str(policy))
+    reset_seat_policy_cache()
+    mock = _mock_ok()
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        refused = client.post("/v1/chat/completions", json=_CHAT, headers=key_headers)
+    assert refused.status_code == 503
+    assert refused.json()["error"]["type"] == "openvault_seat_unavailable"
+    assert refused.json()["error"]["reason"] == "seat_policy"
+    assert mock.post.await_count == 0
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        unseated = client.post("/v1/chat/completions", json=_CHAT, headers=free_headers)
+    assert unseated.status_code == 200
+
+    # Bytes that are not UTF-8 are a bad file, not a 500.
+    policy.write_bytes(b'\xff\xfe{"seats": {}}')
+    reset_seat_policy_cache()
+    status = client.get("/api/system/tenant/policy")
+    assert status.status_code == 200
+    assert status.json()["using"] == "none"
+    assert "seat-policy.json" in status.json()["policy_error"]
+    before = mock.post.await_count
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        still = client.post("/v1/chat/completions", json=_CHAT, headers=key_headers)
+    assert still.status_code == 503
+    assert mock.post.await_count == before
+
+    policy.write_text(json.dumps({"seats": {}}), encoding="utf-8")
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        served = client.post("/v1/chat/completions", json=_CHAT, headers=key_headers)
+    assert served.status_code == 200

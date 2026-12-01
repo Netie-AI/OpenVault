@@ -7,9 +7,14 @@ Off unless ``OV_SEAT_PLANE`` is the single digit ``1``. Anything else, including
 Keys stay in ``api_keys``. A seat binding is a separate row. A manager token
 is ``ovm_`` and is stored only as SHA-256. It is not an issued ``ov_`` key.
 
-``OV_SEAT_POLICY`` is an optional JSON file. A bad file does not fail the
-gateway: the last good parse for that path stays in effect and the error is
-reported on the policy route. A bad file does not turn chat into 503.
+``OV_SEAT_POLICY`` is an optional JSON file. A bad file keeps the last good
+parse for that path in effect and the error is reported on the policy route.
+With no last good parse (for example after a restart), a seated request is 503:
+caps that live only in the file must not vanish. Unseated keys are unaffected.
+
+The file's model and role lists bound the seat. A manager's DB list can only
+narrow them (the effective list is the intersection), and a manager may not
+send an empty list where the file has one.
 
 Allowance, ceiling and markup are operator-only, and the file wins over a DB
 value for them. A manager sets daily and monthly caps, at most the ceiling.
@@ -77,6 +82,10 @@ _OPERATOR_CAP_FIELDS = frozenset({"allowance_usd", "ceiling_usd"})
 # Counters a failed note_recorded left behind. The next gate rebuilds them from
 # the ledger, or refuses with 503 when it cannot.
 _STALE_COUNTERS: set[str] = set()
+# Bumped on every stale mark, so a heal clears only the marks it covered.
+_STALE_GEN: dict[str, int] = {}
+# One heal per keys.db at a time. Other callers refuse (503) while it runs.
+_HEAL_LOCKS: dict[str, threading.Lock] = {}
 # Returned by a deferred read that found counters to fill.
 _NEEDS_FILL = object()
 
@@ -181,7 +190,7 @@ def _policy_name(path: Path) -> str:
 
 
 def current_policy() -> PolicyState:
-    """Last good file for this path. Never raises. Never a reason to 503."""
+    """Last good file for this path. Never raises. See ``_policy_unusable``."""
     raw = (os.environ.get(POLICY_ENV) or "").strip()
     if not raw:
         return PolicyState(body={}, error=None, using="none")
@@ -189,7 +198,7 @@ def current_policy() -> PolicyState:
     name = _policy_name(path)
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         log.warning("seat_policy_rejected", path=str(path), error_type=type(exc).__name__)
         return _policy_fallback(path, f"cannot read seat policy {name}")
     try:
@@ -200,6 +209,11 @@ def current_policy() -> PolicyState:
     with _LOCK:
         _LAST_GOOD[str(path)] = parsed
     return PolicyState(body=parsed, error=None, using="file")
+
+
+def _policy_unusable(state: PolicyState) -> bool:
+    """OV_SEAT_POLICY is set, the file is bad, and there is no last good parse."""
+    return state.error is not None and state.using == "none"
 
 
 def _policy_fallback(path: Path, error: str) -> PolicyState:
@@ -261,6 +275,10 @@ def _parse_tenant_file(raw: object, name: str) -> dict[str, Any]:
         out["question_capture"] = raw["question_capture"]
     if "retention_days" in raw:
         out["retention_days"] = _require_days(raw["retention_days"], name)
+    if "models" in raw:
+        out["models"] = _name_list(raw["models"], name)
+    if "roles" in raw:
+        out["roles"] = _role_list(raw["roles"], name)
     return out
 
 
@@ -548,8 +566,14 @@ def _path_key(db_path: Path) -> str:
 
 
 def mark_counters_stale(db_path: Path) -> None:
+    key = _path_key(db_path)
     with _LOCK:
-        _STALE_COUNTERS.add(_path_key(db_path))
+        _STALE_COUNTERS.add(key)
+        _STALE_GEN[key] = _STALE_GEN.get(key, 0) + 1
+
+
+class CounterHealBusyError(RuntimeError):
+    """Another caller is rebuilding these counters. Do not read them yet."""
 
 
 def _reset_counters(conn: sqlite3.Connection) -> None:
@@ -1000,17 +1024,30 @@ class SeatStore:
         self._run(_reset_counters)
 
     def heal_if_stale(self) -> None:
-        """Rebuild counters a failed ``note_recorded`` left behind. Raises if it cannot."""
+        """Rebuild counters a failed ``note_recorded`` left behind. Raises if it cannot.
+
+        The stale mark is cleared only after the reset commits. While one caller
+        heals, every other caller gets ``CounterHealBusyError`` (a 503 at the gate),
+        never the short ``ready=1`` counters.
+        """
         key = _path_key(self._db_path)
         with _LOCK:
             if key not in _STALE_COUNTERS:
                 return
-            _STALE_COUNTERS.discard(key)
+            lock = _HEAL_LOCKS.setdefault(key, threading.Lock())
+        if not lock.acquire(blocking=False):
+            raise CounterHealBusyError("seat counters are being rebuilt")
         try:
+            with _LOCK:
+                if key not in _STALE_COUNTERS:
+                    return
+                generation = _STALE_GEN.get(key, 0)
             self._run(_reset_counters)
-        except Exception:
-            mark_counters_stale(self._db_path)
-            raise
+            with _LOCK:
+                if _STALE_GEN.get(key, 0) == generation:
+                    _STALE_COUNTERS.discard(key)
+        finally:
+            lock.release()
         log.info("seat_counters_rebuilt")
 
     def billable(self, api_key_id: str) -> int:
@@ -1287,6 +1324,14 @@ class SeatStore:
 
         def _update(conn: sqlite3.Connection) -> dict[str, Any]:
             seat = _seat_for_actor(conn, actor, seat_id)
+            if actor.kind != "operator":
+                bounds = _file_lists(current_policy().body, seat)
+                for field, sent in (("models", model_list), ("roles", role_list)):
+                    if not sent and bounds[field] is not None:
+                        raise SeatError(
+                            f"{field} may not be empty: the operator policy lists {field} "
+                            "for this seat"
+                        )
             old = _allow_view(seat)
             new = {"models": model_list, "roles": role_list}
             conn.execute(
@@ -1586,9 +1631,17 @@ class SeatStore:
             if seat is None:
                 return None
             tenant = _tenant_row(conn, str(seat["tenant_id"]))
-            policy = current_policy().body
-            limits = _effective(seat, tenant, policy)
-            if limits.models and model not in limits.models:
+            state = current_policy()
+            if _policy_unusable(state):
+                return SeatBlock(
+                    status=503,
+                    error_type="openvault_seat_unavailable",
+                    message="seat policy could not be read; the request was not sent upstream",
+                    reason="seat_policy",
+                    seat_id=seat_id,
+                )
+            limits = _effective(seat, tenant, state.body)
+            if limits.models is not None and model not in limits.models:
                 return SeatBlock(
                     status=403,
                     error_type="openvault_seat_allowlist",
@@ -1596,7 +1649,7 @@ class SeatStore:
                     reason="model",
                     seat_id=seat_id,
                 )
-            if limits.roles and (not isinstance(role, str) or role not in limits.roles):
+            if limits.roles is not None and (not isinstance(role, str) or role not in limits.roles):
                 return SeatBlock(
                     status=403,
                     error_type="openvault_seat_allowlist",
@@ -1819,15 +1872,40 @@ def _json_list(raw: object) -> list[str] | None:
     return [str(item) for item in data]
 
 
+def _intersect(left: list[str] | None, right: list[str] | None) -> list[str] | None:
+    """None is no restriction. An empty list is no list. The result may deny all."""
+    left = left or None
+    right = right or None
+    if left is None:
+        return None if right is None else list(right)
+    if right is None:
+        return list(left)
+    return [item for item in left if item in right]
+
+
+def _file_lists(policy: dict[str, Any], seat: sqlite3.Row) -> dict[str, list[str] | None]:
+    """The operator's model and role bounds: seat entry and tenant entry, intersected."""
+    file_seat = _file_seat(policy, str(seat["seat_id"]))
+    file_tenant = _file_tenant(policy, str(seat["tenant_id"]))
+    return {
+        field: _intersect(file_seat.get(field), file_tenant.get(field))
+        for field in ("models", "roles")
+    }
+
+
+def _bounded(operator: list[str] | None, manager: list[str] | None) -> list[str] | None:
+    """A manager's DB list narrows the operator's file list. It never widens it."""
+    if operator is not None and not operator:
+        return []
+    return _intersect(operator, manager)
+
+
 def _effective(seat: sqlite3.Row, tenant: sqlite3.Row, policy: dict[str, Any]) -> Effective:
     file_seat = _file_seat(policy, str(seat["seat_id"]))
     allowance = _file_first(seat["allowance_usd"], file_seat, "allowance_usd")
-    models = _json_list(seat["models_json"])
-    if models is None and "models" in file_seat:
-        models = list(file_seat["models"])
-    roles = _json_list(seat["roles_json"])
-    if roles is None and "roles" in file_seat:
-        roles = list(file_seat["roles"])
+    bounds = _file_lists(policy, seat)
+    models = _bounded(bounds["models"], _json_list(seat["models_json"]))
+    roles = _bounded(bounds["roles"], _json_list(seat["roles_json"]))
     return Effective(
         allowance_usd=0.0 if allowance is None else allowance,
         ceiling_usd=_file_first(seat["ceiling_usd"], file_seat, "ceiling_usd"),
