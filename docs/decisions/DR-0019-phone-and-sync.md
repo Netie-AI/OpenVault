@@ -4,7 +4,7 @@ date: 2026-12-01
 decision-makers: founder
 ---
 
-# DR-0018 - Phone companion, compatibility, and sync between computers
+# DR-0019 - Phone companion, compatibility, and sync between computers
 
 ## Context and Problem Statement
 
