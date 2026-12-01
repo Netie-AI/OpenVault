@@ -697,3 +697,44 @@ test("localhost with a trailing dot is refused (documented fail-closed choice)",
     assert.equal(upstreamAdmin(res), null);
   });
 });
+
+test("another local port gets no CORS echo and no admin header on a bootstrap read", async () => {
+  await withTokenFile("token", async () => {
+    for (const p of ["/api/secrets", "/api/keys", "/api/vault/env-scan", "/api/keys/packs"]) {
+      const url = `http://127.0.0.1:3010/ov-api${p}`;
+      const otherPort = await call(url, "GET", { origin: "http://127.0.0.1:8080" });
+      assert.equal(otherPort.headers.get("access-control-allow-origin"), null, p);
+      assert.equal(upstreamAdmin(otherPort), null, p);
+      assertTokenNowhere(otherPort, TOKEN);
+
+      const sameSite = await call(url, "GET", { "sec-fetch-site": "same-site" });
+      assert.equal(upstreamAdmin(sameSite), null, p);
+      const crossSite = await call(url, "GET", { "sec-fetch-site": "cross-site" });
+      assert.equal(upstreamAdmin(crossSite), null, p);
+
+      // The console page itself, and a client that sends no browser headers.
+      const console = await call(url, "GET", {
+        origin: "http://127.0.0.1:3010",
+        "sec-fetch-site": "same-origin",
+      });
+      assert.equal(console.headers.get("access-control-allow-origin"), "http://127.0.0.1:3010");
+      assert.equal(upstreamAdmin(console), TOKEN, p);
+      const cli = await call(url, "GET");
+      assert.equal(cli.headers.get("access-control-allow-origin"), null, p);
+      assert.equal(upstreamAdmin(cli), TOKEN, p);
+    }
+
+    const preflight = await call("http://127.0.0.1:3010/ov-api/api/secrets", "OPTIONS", {
+      origin: "http://localhost:5173",
+      "access-control-request-method": "GET",
+    });
+    assert.equal(preflight.headers.get("access-control-allow-origin"), null);
+
+    const rebind = await call(`${BOUND_URL}/ov-api/api/secrets`, "GET", {
+      host: "evil.example:3010",
+      origin: "http://evil.example:3010",
+    });
+    assert.equal(rebind.headers.get("access-control-allow-origin"), null);
+    assert.equal(upstreamAdmin(rebind), null);
+  });
+});

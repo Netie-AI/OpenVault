@@ -26,6 +26,11 @@
  * any loopback Origin, so a page on another local port passes CSRF and is
  * refused here. A request with no Origin (curl, a Referer-only form) is refused.
  *
+ * Bootstrap GET reads do not need an Origin (curl and the CLI send none), but
+ * a browser read that says it came from another page (a foreign Origin, or
+ * Sec-Fetch-Site cross-site / same-site) does not attach either, and CORS is
+ * echoed only for the console origin.
+ *
  * The file is not read for any other method or path, and never when the Host
  * header is missing, empty, repeated, or not loopback. A trusted
  * X-Forwarded-For does not count. Other vault and key mutations stay without
@@ -170,6 +175,22 @@ export function consoleOriginMatches(
   return presented === `http://${host}` || presented === `https://${host}`;
 }
 
+/**
+ * True when a browser marked this request as coming from another page: an
+ * Origin that is not the console origin, or Sec-Fetch-Site other than
+ * same-origin / none. A client that sends neither header (curl, the CLI) is
+ * not a browser and is not refused here.
+ */
+export function browserSaysCrossOrigin(
+  origin: string | null | undefined,
+  fetchSite: string | null | undefined,
+  hostHeader: string | null | undefined,
+): boolean {
+  if (fetchSite != null && fetchSite !== "same-origin" && fetchSite !== "none") return true;
+  if (origin != null && !consoleOriginMatches(origin, null, hostHeader)) return true;
+  return false;
+}
+
 export interface LoopbackAttachRequest {
   method: string;
   pathname: string;
@@ -187,7 +208,13 @@ export interface LoopbackAttachRequest {
 export function loopbackAdminAllowed(input: LoopbackAttachRequest): boolean {
   if (!isLoopbackHost(input.urlHost)) return false;
   if (!hostHeaderIsLoopback(input.hostHeader)) return false;
-  if (isLoopbackVaultBootstrap(input.method, input.pathname)) return true;
+  if (isLoopbackVaultBootstrap(input.method, input.pathname)) {
+    // Bootstrap reads return data, so a browser read from another page gets no
+    // token. The unseal POSTs keep their old rule: they return no vault data
+    // and still need the passphrase or a Hello assertion.
+    if (input.method.toUpperCase() !== "GET") return true;
+    return !browserSaysCrossOrigin(input.origin, input.fetchSite, input.hostHeader);
+  }
   return (
     isLoopbackConsoleWrite(input.method, input.pathname) &&
     consoleOriginMatches(input.origin, input.fetchSite, input.hostHeader)
