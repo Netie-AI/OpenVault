@@ -22,12 +22,12 @@ So this module does three things, in descending order of how certain we are:
 3. **Refuse before spending when the prompt cannot fit.** Only fires where a
    context window is actually known.
 
-On (3): OpenVault does **not** ship invented context windows. ``ProviderSpec``
-carries the field, and ``PROVIDER_CATALOG`` populates it only from a cited
-source, the same discipline the model lists already follow ("Pinned from...",
-"Verified against..."). Until a verified table exists, operators supply one via
-``OPENVAULT_CONTEXT_WINDOWS`` and everything here stays inert rather than
-guessing a number that would read exactly like a measured one.
+On (3): a hop is refused only when that model has a cited context window.
+``CITED_CONTEXT_WINDOWS`` holds those numbers, each one read from the
+provider's own page and named in the comment beside it. A model that is not
+in the table stays at 0, and 0 never refuses. ``ProviderSpec.context_window``
+remains that unknown fallback. ``OPENVAULT_CONTEXT_WINDOWS`` still wins over
+the table.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from typing import Any
 
 import structlog
 
-from openmw.openvault.vault.providers import budget_for, get_provider
+from openmw.openvault.vault.providers import budget_for, cited_context_window, get_provider
 
 log = structlog.get_logger()
 
@@ -108,13 +108,17 @@ def _env_windows() -> dict[str, int]:
 def context_window_for(provider: str, model: str) -> int:
     """Known context window in tokens, or 0 when we do not know it.
 
-    Zero means "unknown", and every caller here treats unknown as "do not
-    refuse" — an assumed window would reject work that would have succeeded.
+    ``OPENVAULT_CONTEXT_WINDOWS`` wins over the cited table. Zero means
+    "unknown", and every caller here treats unknown as "do not refuse" — an
+    assumed window would reject work that would have succeeded.
     """
     windows = _env_windows()
     for key in (f"{provider}/{model}".lower(), provider.lower()):
         if key in windows:
             return windows[key]
+    cited = cited_context_window(provider, model)
+    if cited > 0:
+        return cited
     spec = get_provider(provider)
     return int(getattr(spec, "context_window", 0) or 0) if spec is not None else 0
 
@@ -255,13 +259,17 @@ def prepare_hop_body(
             # content. Sending it less produces an empty completion that
             # classify_attempt scores as SUCCESS, so the walk stops on a hop
             # that answered nothing. Skip to a provider with room instead.
+            # The context window is the cause only when the room left in it
+            # is what the floor cannot fit. A tighter per-request cap is a
+            # different skip and must not turn the whole walk into a 400.
+            room = max(_MIN_USEFUL_OUTPUT, window - estimate) if window else None
             return BudgetDecision(
                 body=None,
                 refusal=(
                     f"{provider}/{model} needs at least {floor} output tokens to answer, "
                     f"but only {ceiling} are available here"
                 ),
-                context_exceeded=window > 0,
+                context_exceeded=room is not None and floor > room,
             )
         requested = floor
         raised_to = floor
