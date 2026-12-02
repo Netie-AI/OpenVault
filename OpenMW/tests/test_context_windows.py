@@ -97,3 +97,34 @@ def test_cited_rows_are_catalog_models_and_the_rest_stay_unknown(
         assert spec is not None
         assert model in spec.chat_models
         assert CITED_CONTEXT_WINDOWS[(provider, model)] > 0
+
+
+def test_request_cap_below_the_floor_is_not_a_context_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cited window must not turn a token-cap skip into a 400."""
+    monkeypatch.delenv("OPENVAULT_CONTEXT_WINDOWS", raising=False)
+    decision = prepare_hop_body(
+        {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 32},
+        provider="groq",
+        model=_GROQ_MODEL,
+        request_cap=64,
+    )
+    assert decision.body is None
+    assert decision.context_exceeded is False
+    assert "needs at least" in decision.refusal
+
+
+def test_floor_that_does_not_fit_the_window_is_a_context_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENVAULT_CONTEXT_WINDOWS", raising=False)
+    window = context_window_for("groq", _GROQ_MODEL)
+    decision = prepare_hop_body(
+        {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 32},
+        provider="groq",
+        model=_GROQ_MODEL,
+        prompt_tokens=window - 100,
+    )
+    assert decision.body is None
+    assert decision.context_exceeded is True

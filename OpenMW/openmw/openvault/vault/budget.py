@@ -259,13 +259,17 @@ def prepare_hop_body(
             # content. Sending it less produces an empty completion that
             # classify_attempt scores as SUCCESS, so the walk stops on a hop
             # that answered nothing. Skip to a provider with room instead.
+            # The context window is the cause only when the room left in it
+            # is what the floor cannot fit. A tighter per-request cap is a
+            # different skip and must not turn the whole walk into a 400.
+            room = max(_MIN_USEFUL_OUTPUT, window - estimate) if window else None
             return BudgetDecision(
                 body=None,
                 refusal=(
                     f"{provider}/{model} needs at least {floor} output tokens to answer, "
                     f"but only {ceiling} are available here"
                 ),
-                context_exceeded=window > 0,
+                context_exceeded=room is not None and floor > room,
             )
         requested = floor
         raised_to = floor
