@@ -2,6 +2,10 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-02 - Image publish is a separate main-only job
+
+- PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.
+
 ## 2026-12-02 - Anthropic prompt cache: keep breakpoints, usage split, cache prices (Refs NL-67a)
 
 - The Messages adapter forwards caller `cache_control` (system message or text

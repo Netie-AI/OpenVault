@@ -215,10 +215,9 @@ jobs:
       - name: Audit gate
         run: python3 scripts/ci_audit.py
 
-  # Deploy image. Starts only after every job above succeeds. Does not change
-  # those jobs. Push is a main-branch push of this workflow, after that wait.
+  # After the test jobs. Pull requests build and smoke. They do not publish.
   # The smoke container does not publish :5000.
-  image:
+  image-smoke:
     needs:
       - lint
       - test-nvme-sentinel
@@ -231,25 +230,71 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Build deploy image
         run: |
           docker build \
             -f deploy/Dockerfile \
             -t "ghcr.io/netie-ai/openvault:${GITHUB_SHA}" \
+            -t ghcr.io/netie-ai/openvault:main \
             .
 
       - name: Smoke (wait for HEALTHCHECK healthy)
         run: sh deploy/ci-smoke.sh "ghcr.io/netie-ai/openvault:${GITHUB_SHA}"
 
-      - name: Push to GHCR
+      - name: Save smoked image
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker tag "ghcr.io/netie-ai/openvault:${GITHUB_SHA}" ghcr.io/netie-ai/openvault:main
+          set -euo pipefail
+          docker save \
+            "ghcr.io/netie-ai/openvault:${GITHUB_SHA}" \
+            ghcr.io/netie-ai/openvault:main \
+            | gzip -1 > /tmp/openvault-image.tar.gz
+
+      - name: Upload smoked image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: openvault-image
+          path: /tmp/openvault-image.tar.gz
+          retention-days: 1
+
+  publish-image:
+    # This job does not run on pull requests, so a PR token never has
+    # packages: write. It pushes the image the smoke job already ran.
+    needs:
+      - lint
+      - test-nvme-sentinel
+      - test-profiler
+      - test-shell
+      - test-openmw
+      - test-web
+      - audit
+      - image-smoke
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download smoked image
+        uses: actions/download-artifact@v4
+        with:
+          name: openvault-image
+          path: /tmp
+
+      - name: Push main and commit SHA
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gzip -dc /tmp/openvault-image.tar.gz | docker load
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           docker push "ghcr.io/netie-ai/openvault:${GITHUB_SHA}"
           docker push ghcr.io/netie-ai/openvault:main
