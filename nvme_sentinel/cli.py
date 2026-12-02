@@ -188,10 +188,7 @@ def _require_admin_or_elevate(device: str | None, *, auto_yes: bool = False) -> 
 
     typer.echo("  2. Auto-elevate via UAC prompt now")
 
-    if auto_yes:
-        choice = "y"
-    else:
-        choice = typer.prompt("Auto-elevate? [y/N]", default="n")
+    choice = "y" if auto_yes else typer.prompt("Auto-elevate? [y/N]", default="n")
 
     if choice.lower() == "y":
         exe = sys.executable
