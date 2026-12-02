@@ -144,7 +144,15 @@ def _probe_gpu() -> tuple[
         if match:
             cuda_version = match.group(1)
 
-    return vendor, gpu_class, model, cuda_version, utilization_pct, memory_used_mib, memory_total_mib
+    return (
+        vendor,
+        gpu_class,
+        model,
+        cuda_version,
+        utilization_pct,
+        memory_used_mib,
+        memory_total_mib,
+    )
 
 
 def _probe_rocm_version() -> str | None:
