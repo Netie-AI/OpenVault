@@ -11,6 +11,7 @@ What exists in this repo and where. Update when structure changes, not when stat
 | `Profiler/` | PathTrace + capability probe (library, own `uv sync` root) |
 | `OpenMW/openmw/openvault/` | App tiers (own `uv sync` root) — see table below |
 | `OpenMW/` | Custody API on `:5000` (redirects `/` to the app) |
+| `deploy/Dockerfile` | Custody API image `ghcr.io/netie-ai/openvault`. Vault data is the `OPENVAULT_HOME` volume. The root `Dockerfile` stays the nvme-sentinel test runner. |
 | `OpenMW/rust/openvault-console/` | Optional Rust sandbox on `:5055`. Builds; 2 tests. Not identity SoT (DR-0015 accepted). Connect-pack `auth_ui` is null when the probe is down |
 | `apps/web/` | OpenVault UI on `:3010` (Next 16, wired exclusively to `:5000` — see `docs/decisions/DR-0003-openship-app-plan.md`). FreeRoute is `/freeroute` only (`/proxy` redirects there). Also `/tool/register`, `/keys#free` Get free keys wizard (Groq-first); control: `/system` (loopback `/api/system/*`). `src/proxy.ts` is Next middleware, not a second Route page |
 | `apps/cli/` | `openvault_cli.py` — `add` / `up` / `demo` / `demo-path` / `app` / `doctor` / `home pack` / `home unpack` |

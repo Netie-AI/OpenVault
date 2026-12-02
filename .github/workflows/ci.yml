@@ -214,3 +214,42 @@ jobs:
 
       - name: Audit gate
         run: python3 scripts/ci_audit.py
+
+  # Deploy image. Starts only after every job above succeeds. Does not change
+  # those jobs. Push is a main-branch push of this workflow, after that wait.
+  # The smoke container does not publish :5000.
+  image:
+    needs:
+      - lint
+      - test-nvme-sentinel
+      - test-profiler
+      - test-shell
+      - test-openmw
+      - test-web
+      - audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build deploy image
+        run: |
+          docker build \
+            -f deploy/Dockerfile \
+            -t "ghcr.io/netie-ai/openvault:${GITHUB_SHA}" \
+            .
+
+      - name: Smoke (wait for HEALTHCHECK healthy)
+        run: sh deploy/ci-smoke.sh "ghcr.io/netie-ai/openvault:${GITHUB_SHA}"
+
+      - name: Push to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "ghcr.io/netie-ai/openvault:${GITHUB_SHA}" ghcr.io/netie-ai/openvault:main
+          docker push "ghcr.io/netie-ai/openvault:${GITHUB_SHA}"
+          docker push ghcr.io/netie-ai/openvault:main
