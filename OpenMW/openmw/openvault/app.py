@@ -173,6 +173,7 @@ from openmw.openvault.vault.providers import (
 from openmw.openvault.vault.proxy import (
     STRICT_PIN_HEADER,
     chat_completions,
+    drop_gateway_fields,
     prepare_chat_stream,
     strict_header_on,
 )
@@ -4123,8 +4124,7 @@ def create_app(
             trace.ask_id = spend.ask.ask_id if spend.ask is not None else ""
 
         payload = body.model_dump(exclude_none=True)
-        payload.pop("role", None)
-        payload.pop("service_id", None)
+        drop_gateway_fields(payload)
         requested_out, _present, _invalid = resolve_requested_budget(payload)
         token_block = spend.check_request_tokens(requested_out)
         if token_block is not None:
