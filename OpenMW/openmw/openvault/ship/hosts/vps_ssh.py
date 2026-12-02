@@ -976,6 +976,345 @@ class VpsSshAdapter:
             log=build.tail(2000),
         )
 
+    # -- rollback ----------------------------------------------------------
+
+    def rollback(self, project: str, *, hostname: str = "") -> DeployResult:
+        """Point the live site back at the previous colour.
+
+        A container site moves onto the other colour, started from an image
+        the last deploy kept. A static site flips ``current`` onto the
+        next-older release directory. Both artifacts are the last three the
+        deploy already left on the box. When no colour is serving, or that
+        artifact is gone, this returns a failure and does not touch the box.
+        """
+        if hostname and not normalize_hostname(hostname):
+            return DeployResult(ok=False, detail=f"{hostname!r} is not a valid hostname")
+
+        pre = self.preflight()
+        if not pre.ready:
+            return DeployResult(ok=False, detail=pre.blocker)
+
+        name = normalize_project_name(project)
+        site_text = self._read_site(name)
+        serving_files = "file_server" in site_text and "reverse_proxy" not in site_text
+        slots = self._running_slots(name)
+        if slots and not serving_files:
+            return self._rollback_colour(name, slots, hostname, site_text)
+        return self._rollback_release(name, hostname)
+
+    def _read_site(self, project: str) -> str:
+        path = f"{CADDY_SITE_DIR}/{project}.caddy"
+        return self._sh(f"cat {shlex.quote(path)} 2>/dev/null || true").stdout
+
+    def _running_slots(self, project: str) -> dict[str, tuple[str, int]]:
+        """Colour -> (image, replica count) for containers that are up."""
+        running = self._sh(
+            f"docker ps --format '{{{{.Names}}}}\\t{{{{.Image}}}}' "
+            f"--filter name=ov-{shlex.quote(project)}- 2>/dev/null || true"
+        )
+        slots: dict[str, tuple[str, int]] = {}
+        for line in running.stdout.splitlines():
+            name, _, image = line.strip().partition("\t")
+            if "-green-" in name:
+                colour = "green"
+            elif "-blue-" in name:
+                colour = "blue"
+            else:
+                continue
+            previous = slots.get(colour)
+            if previous is None:
+                slots[colour] = (image.strip(), 1)
+            else:
+                slots[colour] = (previous[0] or image.strip(), previous[1] + 1)
+        return slots
+
+    def _live_colour(
+        self, project: str, slots: Mapping[str, tuple[str, int]], site_text: str
+    ) -> str:
+        """The colour that is serving, or "" when the proxy does not say.
+
+        ``_current_colour`` is the idle slot the next deploy fills: blue when
+        a green container is up, green otherwise. That idle slot is the one a
+        rollback restarts, and only once ``docker ps`` shows a colour. With
+        both colours up, the proxy upstream ports pick the live one.
+        """
+        if len(slots) == 1:
+            return next(iter(slots))
+        ports = {int(port) for port in re.findall(r"127\.0\.0\.1:(\d+)", site_text)}
+        for colour in ("blue", "green"):
+            if colour not in slots:
+                continue
+            base = port_base(project, colour)
+            if any(base <= port < base + _COLOUR_STRIDE for port in ports):
+                return colour
+        return ""
+
+    def _kept_images(self, project: str) -> list[tuple[str, str]]:
+        """Oldest-first ``(created, ref)`` from the same listing the deploy prunes.
+
+        ``_deploy_container`` keeps the last three ``ov-<project>`` tags.
+        CreatedAt is ``YYYY-MM-DD HH:MM:SS ...``, so the text sorts in time order.
+        """
+        listed = self._sh(
+            "docker images --format '{{.Repository}}:{{.Tag}} {{.CreatedAt}}' "
+            f"| grep {shlex.quote('^ov-' + project + ':')} || true"
+        )
+        found: list[tuple[str, int, str]] = []
+        prefix = f"ov-{project}:"
+        for index, line in enumerate(listed.stdout.splitlines()):
+            text = line.strip()
+            if not text:
+                continue
+            ref, _, created = text.partition(" ")
+            if not ref.startswith(prefix) or ref.endswith(":<none>"):
+                continue
+            found.append((created, -index, ref))
+        found.sort()
+        return [(created, ref) for created, _, ref in found]
+
+    def _previous_image(self, project: str, live_image: str) -> str:
+        """Newest kept tag that is not the image serving now."""
+        refs = [ref for _, ref in self._kept_images(project)]
+        if live_image:
+            older = [ref for ref in refs if ref != live_image]
+        elif len(refs) < 2:
+            older = []
+        else:
+            older = refs[:-1]
+        return older[-1] if older else ""
+
+    def _app_port(self, container: str) -> int:
+        inspected = self._sh(
+            "docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "
+            f"{shlex.quote(container)} 2>/dev/null || true"
+        )
+        for line in inspected.stdout.splitlines():
+            port = line[5:].strip() if line.startswith("PORT=") else ""
+            if port.isdigit():
+                return int(port)
+        return 3000
+
+    def _site_target(self, hostname: str, site_text: str) -> tuple[str, str]:
+        """``(site_address, hostname)`` from the live Caddy file, else the argument."""
+        address = ""
+        for line in site_text.splitlines():
+            stripped = line.strip()
+            if stripped.endswith("{") and not stripped.startswith("#"):
+                address = stripped[:-1].strip()
+                break
+        if address.startswith(("http://", "https://")):
+            return address, ""
+        if address:
+            return address, address
+        host = normalize_hostname(hostname)
+        if host:
+            return host, host
+        ip = self.server_ip()
+        if ip:
+            return f"http://{ip}", ""
+        return "", ""
+
+    def _start_colour(
+        self,
+        project: str,
+        colour: str,
+        image: str,
+        ports: Sequence[int],
+        app_port: int,
+    ) -> RunResult:
+        env_path = f"{REMOTE_ROOT}/{project}/env"
+        exists = self._sh(f"test -f {shlex.quote(env_path)} && echo yes || echo no")
+        env_flag = f" --env-file {shlex.quote(env_path)}" if exists.out == "yes" else ""
+        lines = [
+            f"docker rm -f ov-{project}-{colour}-{index} >/dev/null 2>&1 || true\n"
+            f"docker run -d --name ov-{project}-{colour}-{index} "
+            f"--restart unless-stopped -p 127.0.0.1:{host_port}:{app_port} "
+            f"-e PORT={app_port}{env_flag} {shlex.quote(image)}"
+            for index, host_port in enumerate(ports)
+        ]
+        return self._root("\n".join(lines), timeout_s=_BUILD_TIMEOUT_S)
+
+    def _drop_colour(self, project: str, colour: str) -> None:
+        self._root(
+            f"docker rm -f $(docker ps -aq --filter name=ov-{project}-{colour}-) "
+            ">/dev/null 2>&1 || true"
+        )
+
+    def _rollback_colour(
+        self,
+        project: str,
+        slots: Mapping[str, tuple[str, int]],
+        hostname: str,
+        site_text: str,
+    ) -> DeployResult:
+        live = self._live_colour(project, slots, site_text)
+        if not live:
+            return DeployResult(
+                ok=False,
+                detail=(
+                    "no previous colour — both colours are running and the proxy "
+                    "does not point at either, so rollback changed nothing"
+                ),
+            )
+        previous = other_colour(live)
+        if previous in slots:
+            image = slots[previous][0]
+            replicas = slots[previous][1]
+            started = False
+        else:
+            image = self._previous_image(project, slots[live][0])
+            if not image:
+                return DeployResult(
+                    ok=False,
+                    detail=(
+                        "no kept image for the previous colour — rollback did not "
+                        "start a container or switch traffic"
+                    ),
+                )
+            replicas = slots[live][1]
+            started = True
+        site_address, host = self._site_target(hostname, site_text)
+        if not site_address:
+            return DeployResult(
+                ok=False,
+                detail="no site address on the box — rollback changed nothing",
+            )
+        ports = [port_base(project, previous) + index for index in range(replicas)]
+        if started:
+            app_port = self._app_port(f"ov-{project}-{live}-0")
+            started_run = self._start_colour(project, previous, image, ports, app_port)
+            if not started_run.ok:
+                self._drop_colour(project, previous)
+                return DeployResult(
+                    ok=False,
+                    detail=(
+                        f"previous colour would not start: {started_run.tail()} — "
+                        "nothing was switched"
+                    ),
+                )
+
+        for host_port in ports:
+            healthy, err = self._health_check(host_port)
+            if not healthy:
+                if started:
+                    self._drop_colour(project, previous)
+                return DeployResult(
+                    ok=False,
+                    detail=f"{err} — the {live} slot is still serving, nothing was switched",
+                )
+
+        plan = SitePlan(
+            project=project,
+            mode="container",
+            site_address=site_address,
+            hostname=host,
+            replicas=replicas,
+        )
+        switched, err = self._write_site(plan, static_root="", upstreams=ports)
+        if not switched:
+            if started:
+                self._drop_colour(project, previous)
+            return DeployResult(ok=False, detail=err)
+
+        live_ok, url, detail = self._verify_public(plan)
+        if not live_ok:
+            return DeployResult(ok=False, deployment_ref=image, detail=detail)
+
+        # The colour we left is removed only after the kept one answered,
+        # same gate as a deploy. Its image stays in the last three.
+        self._drop_colour(project, live)
+        log.info(
+            "vps_rolled_back",
+            project=project,
+            colour=previous,
+            replicas=replicas,
+            image=image,
+            url=url,
+        )
+        return DeployResult(
+            ok=True,
+            url=url,
+            deployment_ref=image,
+            detail=(
+                f"Rolled back onto the {previous} slot at {url} — "
+                f"{replicas} replica(s) from the kept image {image} ({detail})"
+            ),
+        )
+
+    def _list_releases(self, remote_dir: str) -> list[str]:
+        """Newest-first release directories. The deploy keeps the last three."""
+        listed = self._sh(f"ls -1dt {shlex.quote(remote_dir + '/releases')}/* 2>/dev/null || true")
+        return [
+            line.strip() for line in listed.stdout.splitlines() if line.strip() and "*" not in line
+        ]
+
+    def _current_target(self, remote_dir: str) -> str:
+        return self._sh(
+            f"readlink -f {shlex.quote(remote_dir + '/current')} 2>/dev/null || true"
+        ).out
+
+    def _older_release(self, releases: Sequence[str], current: str) -> str:
+        """The next-older kept release after the directory ``current`` points at."""
+        if len(releases) < 2 or not current:
+            return ""
+        current_name = current.rstrip("/").rsplit("/", 1)[-1]
+        for index, rel in enumerate(releases):
+            same = rel.rstrip("/") == current.rstrip("/")
+            if same or rel.rstrip("/").rsplit("/", 1)[-1] == current_name:
+                if index + 1 < len(releases):
+                    return releases[index + 1]
+                return ""
+        return ""
+
+    def _rollback_release(self, project: str, hostname: str) -> DeployResult:
+        remote = f"{REMOTE_ROOT}/{project}"
+        releases = self._list_releases(remote)
+        current = self._current_target(remote)
+        if not releases and not current:
+            return DeployResult(
+                ok=False,
+                detail=(
+                    "no previous colour — nothing is serving for this project, "
+                    "so rollback changed nothing"
+                ),
+            )
+        previous = self._older_release(releases, current)
+        if not previous:
+            return DeployResult(
+                ok=False,
+                detail=(
+                    "no previous release kept — the live release has no older "
+                    "release beside it, so nothing was changed"
+                ),
+            )
+        site_address, host = self._site_target(hostname, self._read_site(project))
+        if not site_address:
+            return DeployResult(
+                ok=False,
+                detail="no site address on the box — rollback changed nothing",
+            )
+        flipped = self._root(f"ln -sfn {shlex.quote(previous)} {shlex.quote(remote + '/current')}")
+        if not flipped.ok:
+            return DeployResult(
+                ok=False, detail=f"could not flip the release symlink: {flipped.tail()}"
+            )
+        plan = SitePlan(
+            project=project,
+            mode="static",
+            site_address=site_address,
+            hostname=host,
+        )
+        live_ok, url, detail = self._verify_public(plan)
+        if not live_ok:
+            return DeployResult(ok=False, deployment_ref=previous, detail=detail)
+        log.info("vps_rolled_back", project=project, release=previous, url=url)
+        return DeployResult(
+            ok=True,
+            url=url,
+            deployment_ref=previous,
+            detail=f"Rolled back to the kept release {previous} — live at {url} ({detail})",
+        )
+
     # -- domain ------------------------------------------------------------
 
     def attach_domain(self, *, project: str, hostname: str) -> DomainResult:
