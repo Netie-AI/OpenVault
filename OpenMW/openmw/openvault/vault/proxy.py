@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import httpx
 import structlog
@@ -51,6 +52,12 @@ from openmw.openvault.vault.providers import (
 )
 from openmw.openvault.vault.quota import iso_utc, quota_blocks, quota_retry_after_s
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
+from openmw.openvault.vault.response_cache import (
+    CachedResponse,
+    cacheable_request,
+    get_response_cache,
+    make_cached_response,
+)
 from openmw.openvault.vault.route_policy import (
     BudgetBlock,
     SpendGuard,
@@ -1307,6 +1314,116 @@ def _note_budget_skip(
     )
 
 
+def _issued_cache_key_id(caller_key_id: str, spend: SpendGuard | None) -> str:
+    """Issued API key id for the response cache. Never the bearer token.
+
+    ``caller_key_id`` wins when it was passed. Otherwise the spend guard's
+    issued key id is used. Loopback has neither, and is not cached.
+    """
+    named = caller_key_id.strip()
+    if named:
+        return named
+    if spend is None:
+        return ""
+    return spend.api_key_id.strip()
+
+
+def _cache_route_role(spend: SpendGuard | None) -> str:
+    """Role the gateway stripped off the body before this walk."""
+    if spend is None or spend.route_role is None:
+        return ""
+    return spend.route_role
+
+
+def _apply_cached_trace(trace: HopTrace, hit: CachedResponse) -> None:
+    trace.cache_hit = True
+    trace.provider = hit.provider
+    trace.model_served = hit.model_served
+    trace.vault_key_id = hit.vault_key_id
+    trace.served_local = hit.served_local
+    trace.served_downgraded = hit.served_downgraded
+    trace.downgraded_from = hit.downgraded_from
+    trace.downgraded_to = hit.downgraded_to
+    if hit.output_cap_tokens is None:
+        trace.note_output_cap(None)
+    else:
+        trace.note_output_cap({"tokens": hit.output_cap_tokens, "source": hit.output_cap_source})
+
+
+def _replay_allowed(spend: SpendGuard | None, hit: CachedResponse, body: dict[str, Any]) -> bool:
+    """True when serving the stored body would not skip a spend-cap refusal.
+
+    A denial is rolled back so the hop walk sees the same guard it does today.
+    An allowed paid replay keeps the hold the hop would have taken. The
+    gateway releases that hold when it writes the usage row. Cap numbers and
+    the admit formula are unchanged.
+    """
+    if spend is None:
+        return True
+    prompt_tokens = estimate_tokens_for_body(body)
+    sent, _present, _invalid = resolve_requested_budget(body)
+    reserved = sent if sent is not None else DEFAULT_MAX_OUTPUT_TOKENS
+    before = len(spend.blocks)
+    blocked = spend.admit(
+        provider=hit.provider,
+        model=hit.model_served,
+        key_id="" if hit.served_local else hit.vault_key_id,
+        prompt_tokens=prompt_tokens,
+        max_output=reserved,
+        completions=requested_completions(body),
+    )
+    if blocked is None:
+        return True
+    del spend.blocks[before:]
+    return False
+
+
+def _cached_reply(
+    key_id: str,
+    request: Mapping[str, object],
+    trace: HopTrace,
+    spend: SpendGuard | None,
+) -> tuple[int, dict[str, Any]] | None:
+    hit = get_response_cache().lookup(key_id, request, route_role=_cache_route_role(spend))
+    if hit is None:
+        return None
+    if not _replay_allowed(spend, hit, cast(dict[str, Any], request)):
+        return None
+    _apply_cached_trace(trace, hit)
+    log.info("openvault_response_cache_hit", key_ref=key_id[:8])
+    return hit.status, cast(dict[str, Any], hit.body)
+
+
+def _store_response_cache(
+    key_id: str,
+    request: Mapping[str, object],
+    status: int,
+    payload: dict[str, Any],
+    trace: HopTrace,
+    spend: SpendGuard | None,
+) -> None:
+    saved = get_response_cache().store(
+        key_id,
+        request,
+        make_cached_response(
+            status=status,
+            body=cast(Mapping[str, object], payload),
+            provider=trace.provider,
+            model_served=trace.model_served,
+            vault_key_id=trace.vault_key_id,
+            served_local=trace.served_local,
+            served_downgraded=trace.served_downgraded,
+            downgraded_from=trace.downgraded_from,
+            downgraded_to=trace.downgraded_to,
+            output_cap_tokens=trace.output_cap_tokens,
+            output_cap_source=trace.output_cap_source,
+        ),
+        route_role=_cache_route_role(spend),
+    )
+    if saved:
+        log.info("openvault_response_cache_store", key_ref=key_id[:8])
+
+
 async def chat_completions(
     vault: KeyVault,
     fallback: FallbackManager,
@@ -1316,6 +1433,7 @@ async def chat_completions(
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
+    caller_key_id: str = "",
 ) -> tuple[int, dict[str, Any] | str]:
     """Try each healthy hop until one succeeds.
 
@@ -1325,8 +1443,29 @@ async def chat_completions(
 
     ``spend`` carries the route role and the hard caps. Without it the walk
     is exactly the pre-policy pool walk.
+
+    When ``temperature`` is exactly 0 and an issued key id is known
+    (``caller_key_id``, otherwise ``spend.api_key_id``), a repeat of the same
+    body returns the stored status and body and sets ``trace.cache_hit``.
+    Streams, errors, and any other temperature are not stored. The bearer
+    token is not a cache key. A miss runs the hop walk unchanged.
     """
     trace = trace if trace is not None else HopTrace()
+    cache_key_id = _issued_cache_key_id(caller_key_id, spend)
+    cache_request: dict[str, Any] | None = None
+    if cacheable_request(cache_key_id, cast(Mapping[str, object], body)):
+        try:
+            cache_request = copy.deepcopy(body)
+        except (TypeError, ValueError, copy.Error) as exc:
+            log.warning(
+                "openvault_response_cache_skipped",
+                reason="body_not_copyable",
+                error_type=type(exc).__name__,
+            )
+        else:
+            cached = _cached_reply(cache_key_id, cache_request, trace, spend)
+            if cached is not None:
+                return cached
     request_id = uuid.uuid4().hex
     work = dict(body)
     walk = _open_walk(vault, fallback, work, tenant=tenant, trace=trace, path="chat_completions")
@@ -1555,9 +1694,14 @@ async def chat_completions(
                     cap = _output_cap_written(work, before_admit, hop_body, decision, cand.provider)
                     trace.note_output_cap(cap)
                     stamped = _with_output_cap(_stamp_served(payload, cand, model), cap)
-                    return status_code, _with_downgrade(
+                    served = _with_downgrade(
                         trace, spend, stamped, provider=cand.provider, model=model
                     )
+                    if cache_request is not None:
+                        _store_response_cache(
+                            cache_key_id, cache_request, status_code, served, trace, spend
+                        )
+                    return status_code, served
                 if step == "dead":
                     errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
                     return _non_retryable(
