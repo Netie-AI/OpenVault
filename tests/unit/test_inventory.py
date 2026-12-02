@@ -32,7 +32,7 @@ def test_list_linux_devices_parses_lsblk(monkeypatch: pytest.MonkeyPatch) -> Non
         stdout = json.dumps(lsblk_json)
 
     monkeypatch.setattr(
-        "nvme_sentinel.inventory.linux.subprocess.run",
+        "nvme_sentinel.inventory.linux.run_captured",
         lambda *a, **k: FakeResult(),
     )
     devices = list_linux_devices()
@@ -61,7 +61,7 @@ def test_list_windows_devices_parses_powershell(monkeypatch: pytest.MonkeyPatch)
         stdout = json.dumps(payload)
 
     monkeypatch.setattr(
-        "nvme_sentinel.inventory.windows.subprocess.run",
+        "nvme_sentinel.inventory.windows.run_captured",
         lambda *a, **k: FakeResult(),
     )
     devices = list_windows_devices()
@@ -84,7 +84,7 @@ def test_list_windows_devices_passes_timeout(monkeypatch: pytest.MonkeyPatch) ->
             seen["timeout"] = float(timeout)
         return FakeResult()
 
-    monkeypatch.setattr("nvme_sentinel.inventory.windows.subprocess.run", fake_run)
+    monkeypatch.setattr("nvme_sentinel.inventory.windows.run_captured", fake_run)
     list_windows_devices(timeout_s=4.5)
     assert seen["timeout"] == 4.5
 
@@ -99,10 +99,28 @@ def test_list_windows_devices_timeout_returns_empty(monkeypatch: pytest.MonkeyPa
             timeout=float(timeout) if isinstance(timeout, (int, float)) else 0.0,
         )
 
-    monkeypatch.setattr("nvme_sentinel.inventory.windows.subprocess.run", fake_run)
+    monkeypatch.setattr("nvme_sentinel.inventory.windows.run_captured", fake_run)
     assert list_windows_devices(timeout_s=1.0) == []
 
 
 def test_list_devices_other_platform(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "platform", "darwin")
     assert list_devices() == []
+
+
+def test_list_linux_devices_passes_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, float] = {}
+
+    class FakeResult:
+        returncode = 0
+        stdout = '{"blockdevices": []}'
+
+    def fake_run(*args: object, **kwargs: object) -> FakeResult:
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, (int, float)):
+            seen["timeout"] = float(timeout)
+        return FakeResult()
+
+    monkeypatch.setattr("nvme_sentinel.inventory.linux.run_captured", fake_run)
+    list_linux_devices(timeout_s=12.0)
+    assert seen["timeout"] == 12.0
