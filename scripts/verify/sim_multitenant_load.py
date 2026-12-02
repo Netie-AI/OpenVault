@@ -120,6 +120,9 @@ def main() -> int:
                             "auth_provider": "netie_email",
                             "local_part": f"sim{index}",
                         },
+                        # OV-209: account create is an admin root. This sim
+                        # already holds the operator token for the other writes.
+                        headers=admin,
                     ),
                     200,
                 )

@@ -9,8 +9,11 @@ true, the guard still runs.
 
 Key and secret management routes, and ``/keys`` routes, also require the
 separate admin credential in ``X-OpenVault-Admin``. Loopback does not skip
-that check. The :3010 console attaches the header for a loopback URL host
-on vault status, passphrase unseal, Hello unseal, and ``GET /api/keys``.
+that check. ``/api/accounts`` and ``/api/cloud`` are admin roots on every
+method (OpenVault#209). An issued ``ov_`` key does not open them, from
+loopback or from a remote peer. The :3010 console attaches the header for a
+loopback URL host on vault status, passphrase unseal, Hello unseal, and
+``GET /api/keys``.
 This guard still requires the header on those routes. The admin token is
 not an ``ov_`` key. Exceptions:
 

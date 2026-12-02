@@ -36,7 +36,13 @@ _ADMIN_ROOTS: tuple[str, ...] = (
     "/api/vault",
     "/api/ship/github/pat",
     "/keys",
+    # OpenVault#209: every method on the account and cloud planes. An issued
+    # ov_ key is not enough. A later narrow view is a scoped route filtered
+    # on the caller's api_key_id (the /api/usage pattern), not a bare bearer.
+    "/api/accounts",
+    "/api/cloud",
 )
+# Kept so keys and cortex-key stay admin if the accounts root is ever narrowed.
 _ACCOUNT_KEY = re.compile(r"^/api/accounts/[^/]+/(?:keys|cortex-key)(?:/|$)")
 #: OpenVault#189: the writes that set which URL a mesh peer is advertised at.
 #: POST /api/local/handshake stays a loopback request (it never writes a peer).
@@ -52,7 +58,10 @@ def admin_token_path() -> Path:
 
 
 def path_needs_admin(path: str) -> bool:
-    """True for key/secret management routes and ``/keys``.
+    """True for key/secret, account, and cloud routes, and for ``/keys``.
+
+    ``/api/accounts`` and ``/api/cloud`` are admin on every method
+    (OpenVault#209). An issued ``ov_`` key does not open them.
 
     ``/api/healthz``, ``/api/freeroute/status``, ``/v1/*``, and
     ``/.well-known/jwks.json`` are not admin routes.

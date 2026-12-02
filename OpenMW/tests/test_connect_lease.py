@@ -675,7 +675,11 @@ def test_wrong_space_wrong_tenant_and_unbound_space_refuse(app: FastAPI) -> None
 def test_account_tenant_must_match_the_owner_tenant(app: FastAPI) -> None:
     client = _client(app)
     dms = _register(client, OWNER)
-    created = client.post("/api/accounts", json={"display_name": "Tenant B"})
+    created = client.post(
+        "/api/accounts",
+        json={"display_name": "Tenant B"},
+        headers=admin_headers(),
+    )
     assert created.status_code == 200, created.text
     account_id = str(created.json()["id"])
     keyed = client.post(
