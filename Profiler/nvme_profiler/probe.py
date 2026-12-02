@@ -79,19 +79,55 @@ def _probe_nvme_devices() -> list[NvmeDeviceProbe]:
     return probes
 
 
-def _probe_gpu() -> tuple[GpuVendor, GpuClass, str | None, str | None]:
-    """Detect GPU vendor, class, model name, and CUDA version."""
+def _parse_nvidia_smi_pct(value: str) -> float | None:
+    """Parse nvidia-smi CSV field such as ``12 %``."""
+    match = re.match(r"(\d+(?:\.\d+)?)\s*%", value.strip())
+    return float(match.group(1)) if match else None
+
+
+def _parse_nvidia_smi_mib(value: str) -> int | None:
+    """Parse nvidia-smi CSV field such as ``1024 MiB``."""
+    match = re.match(r"(\d+)\s*MiB", value.strip(), re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _empty_gpu_util() -> tuple[float | None, int | None, int | None]:
+    return None, None, None
+
+
+def _probe_gpu() -> tuple[
+    GpuVendor,
+    GpuClass,
+    str | None,
+    str | None,
+    float | None,
+    int | None,
+    int | None,
+]:
+    """Detect GPU vendor, class, model, CUDA version, and read-only utilization."""
     nvidia_smi = shutil.which("nvidia-smi")
     if nvidia_smi is None:
-        return GpuVendor.NONE, GpuClass.NONE, None, None
+        util, used, total = _empty_gpu_util()
+        return GpuVendor.NONE, GpuClass.NONE, None, None, util, used, total
 
-    code, text = _run_cmd([nvidia_smi, "--query-gpu=name,driver_version", "--format=csv,noheader"])
+    code, text = _run_cmd(
+        [
+            nvidia_smi,
+            "--query-gpu=name,driver_version,utilization.gpu,memory.used,memory.total",
+            "--format=csv,noheader",
+        ],
+    )
     if code != 0 or not text:
-        return GpuVendor.UNKNOWN, GpuClass.UNKNOWN, None, None
+        util, used, total = _empty_gpu_util()
+        return GpuVendor.UNKNOWN, GpuClass.UNKNOWN, None, None, util, used, total
 
     first_line = text.splitlines()[0]
     parts = [p.strip() for p in first_line.split(",")]
     model = parts[0] if parts else "unknown"
+
+    utilization_pct = _parse_nvidia_smi_pct(parts[2]) if len(parts) > 2 else None
+    memory_used_mib = _parse_nvidia_smi_mib(parts[3]) if len(parts) > 3 else None
+    memory_total_mib = _parse_nvidia_smi_mib(parts[4]) if len(parts) > 4 else None
 
     vendor = GpuVendor.NVIDIA
     if _WORKSTATION_GPU_PATTERNS.search(model):
@@ -108,7 +144,7 @@ def _probe_gpu() -> tuple[GpuVendor, GpuClass, str | None, str | None]:
         if match:
             cuda_version = match.group(1)
 
-    return vendor, gpu_class, model, cuda_version
+    return vendor, gpu_class, model, cuda_version, utilization_pct, memory_used_mib, memory_total_mib
 
 
 def _probe_rocm_version() -> str | None:
@@ -252,7 +288,15 @@ def run_capability_probe() -> CapabilityManifest:
     """Run full host capability probe and return manifest."""
     kernel: str | None = platform.release() if sys.platform == "linux" else None
     nvme_devices = _probe_nvme_devices()
-    gpu_vendor, gpu_class, gpu_model, cuda_version = _probe_gpu()
+    (
+        gpu_vendor,
+        gpu_class,
+        gpu_model,
+        cuda_version,
+        gpu_utilization_pct,
+        gpu_memory_used_mib,
+        gpu_memory_total_mib,
+    ) = _probe_gpu()
     rocm_version = _probe_rocm_version() if gpu_vendor == GpuVendor.AMD else None
 
     enabled, degraded = _resolve_tiers(nvme_devices, gpu_vendor, gpu_class, gpu_model)
@@ -265,6 +309,9 @@ def run_capability_probe() -> CapabilityManifest:
         gpu_vendor=gpu_vendor,
         gpu_class=gpu_class,
         gpu_model=gpu_model,
+        gpu_utilization_pct=gpu_utilization_pct,
+        gpu_memory_used_mib=gpu_memory_used_mib,
+        gpu_memory_total_mib=gpu_memory_total_mib,
         cuda_version=cuda_version,
         rocm_version=rocm_version,
         nvme_devices=nvme_devices,
