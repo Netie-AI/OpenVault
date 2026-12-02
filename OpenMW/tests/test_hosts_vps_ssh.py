@@ -618,3 +618,258 @@ class TestNoShellInjection:
         assert any(
             re.search(rf"{re.escape(CADDY_SITE_DIR)}/[a-z0-9-]+\.caddy", s) for s in runner.scripts
         )
+
+
+# ─── Rollback ────────────────────────────────────────────────────────────────
+
+_KEPT_IMAGES = (
+    "ov-other:9 2026-12-03 00:00:00 +0000 UTC\n"
+    "ov-app:200 2026-12-02 00:00:00 +0000 UTC\n"
+    "ov-app:100 2026-11-01 00:00:00 +0000 UTC\n"
+    "ov-app:50 2026-10-01 00:00:00 +0000 UTC\n"
+)
+
+
+def _green_running(*images: str) -> str:
+    rows = images or ("ov-app:200", "ov-app:200")
+    return "".join(f"ov-app-green-{index}\t{image}\n" for index, image in enumerate(rows))
+
+
+class TestRollback:
+    def _adapter(
+        self, runner: FakeRunner, monkeypatch: pytest.MonkeyPatch | None = None
+    ) -> VpsSshAdapter:
+        if monkeypatch is not None:
+            from openmw.openvault.ship.hosts import vps_ssh as mod
+
+            monkeypatch.setattr(mod.httpx, "get", ok_probe())
+        return VpsSshAdapter(host="203.0.113.10", runner=runner)
+
+    def test_container_rolls_back_onto_previous_colour_and_kept_image(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, _green_running()),
+                "docker images": RunResult(0, _KEPT_IMAGES),
+            }
+        )
+        result = self._adapter(runner, monkeypatch).rollback("app", hostname="app.example.com")
+        assert result.ok
+        assert result.url == "https://app.example.com"
+        assert result.deployment_ref == "ov-app:100"
+        assert "blue" in result.detail
+
+        blue = port_base("app", "blue")
+        green = port_base("app", "green")
+        run = next(script for script in runner.scripts if "docker run" in script)
+        assert "ov-app-blue-0" in run and "ov-app-blue-1" in run
+        assert "ov-app:100" in run
+        assert "ov-app:200" not in run and "ov-other:9" not in run
+        assert f"-p 127.0.0.1:{blue}:3000" in run
+        assert f"-p 127.0.0.1:{blue + 1}:3000" in run
+        assert "ov-app-green-" not in run
+
+        _, site, _ = runner.written("site.caddy")
+        text = site.decode("utf-8")
+        assert f"127.0.0.1:{blue}" in text and f"127.0.0.1:{blue + 1}" in text
+        assert f"127.0.0.1:{green}" not in text
+
+        reload_at = next(i for i, script in enumerate(runner.scripts) if "caddy reload" in script)
+        teardown_at = next(
+            i for i, script in enumerate(runner.scripts) if "--filter name=ov-app-green-" in script
+        )
+        assert teardown_at > reload_at
+        assert not runner.ran("--filter name=ov-app-blue-")
+        assert not runner.ran("ln -sfn")
+
+    def test_running_previous_colour_is_switched_without_a_new_container(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        green = port_base("app", "green")
+        blue = port_base("app", "blue")
+        site = (
+            "app.example.com {\n"
+            f"    reverse_proxy 127.0.0.1:{green} 127.0.0.1:{green + 1} {{\n"
+            "    }\n"
+            "}\n"
+        )
+        running = (
+            "ov-app-green-0\tov-app:200\n"
+            "ov-app-green-1\tov-app:200\n"
+            "ov-app-blue-0\tov-app:100\n"
+            "ov-app-blue-1\tov-app:100\n"
+        )
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, running),
+                f"cat {CADDY_SITE_DIR}/app.caddy": RunResult(0, site),
+            }
+        )
+        result = self._adapter(runner, monkeypatch).rollback("App")
+        assert result.ok
+        assert result.deployment_ref == "ov-app:100"
+        assert "blue" in result.detail
+        assert not runner.ran("docker run")
+        assert not runner.ran("docker images")
+        _, written, _ = runner.written("site.caddy")
+        text = written.decode("utf-8")
+        assert f"127.0.0.1:{blue}" in text
+        assert f"127.0.0.1:{green}" not in text
+        assert runner.ran("--filter name=ov-app-green-")
+        assert not runner.ran("--filter name=ov-app-blue-")
+
+    def test_no_previous_colour_changes_nothing(self) -> None:
+        runner = FakeRunner()
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert result.url == ""
+        assert "no previous colour" in result.detail
+        assert "changed nothing" in result.detail
+        assert not runner.ran("docker run")
+        assert not runner.ran("ln -sfn")
+        assert not runner.ran("caddy reload")
+        assert runner.puts == []
+
+    def test_no_kept_image_changes_nothing(self) -> None:
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, _green_running("ov-app:200")),
+                "docker images": RunResult(0, "ov-app:200 2026-12-02 00:00:00 +0000 UTC\n"),
+            }
+        )
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert "no kept image" in result.detail
+        assert "did not" in result.detail
+        assert not runner.ran("docker run")
+        assert not runner.ran("caddy reload")
+        assert not runner.ran("ln -sfn")
+        assert runner.puts == []
+
+    def test_unhealthy_previous_colour_does_not_switch(self) -> None:
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, _green_running()),
+                "docker images": RunResult(0, _KEPT_IMAGES),
+                "http://127.0.0.1:": RunResult(1, "down\n"),
+            }
+        )
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert "still serving" in result.detail
+        assert runner.ran("docker run")
+        assert runner.ran("--filter name=ov-app-blue-")
+        assert not runner.ran("--filter name=ov-app-green-")
+        assert not runner.ran("caddy reload")
+        assert runner.puts == []
+
+    def test_static_release_flips_to_the_previous_kept_release(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        runner = FakeRunner(
+            rules={
+                "ls -1dt": RunResult(
+                    0,
+                    "/srv/openvault/app/releases/200\n"
+                    "/srv/openvault/app/releases/100\n"
+                    "/srv/openvault/app/releases/50\n",
+                ),
+                "readlink -f": RunResult(0, "/srv/openvault/app/releases/200\n"),
+            }
+        )
+        result = self._adapter(runner, monkeypatch).rollback("app", hostname="app.example.com")
+        assert result.ok
+        assert result.deployment_ref == "/srv/openvault/app/releases/100"
+        assert runner.ran("ln -sfn /srv/openvault/app/releases/100 /srv/openvault/app/current")
+        assert not runner.ran("docker run")
+        assert not runner.ran("caddy reload")
+
+    def test_file_site_stays_a_symlink_flip_when_containers_are_leftover(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        site = "http://203.0.113.10 {\n    root * /srv/openvault/app/current\n    file_server\n}\n"
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, _green_running()),
+                f"cat {CADDY_SITE_DIR}/app.caddy": RunResult(0, site),
+                "ls -1dt": RunResult(
+                    0,
+                    "/srv/openvault/app/releases/200\n/srv/openvault/app/releases/100\n",
+                ),
+                "readlink -f": RunResult(0, "/srv/openvault/app/releases/200\n"),
+            }
+        )
+        result = self._adapter(runner, monkeypatch).rollback("app")
+        assert result.ok
+        assert result.deployment_ref == "/srv/openvault/app/releases/100"
+        assert not runner.ran("docker run")
+        assert not runner.ran("caddy reload")
+
+    def test_both_colours_without_a_proxy_target_change_nothing(self) -> None:
+        running = "ov-app-green-0\tov-app:200\nov-app-blue-0\tov-app:100\n"
+        runner = FakeRunner(rules={"docker ps": RunResult(0, running)})
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert "no previous colour" in result.detail
+        assert "changed nothing" in result.detail
+        assert not runner.ran("docker run")
+        assert not runner.ran("caddy reload")
+        assert runner.puts == []
+
+    def test_no_previous_release_changes_nothing(self) -> None:
+        runner = FakeRunner(
+            rules={
+                "ls -1dt": RunResult(0, "/srv/openvault/app/releases/200\n"),
+                "readlink -f": RunResult(0, "/srv/openvault/app/releases/200\n"),
+            }
+        )
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert "no previous release" in result.detail
+        assert "nothing was changed" in result.detail
+        assert not runner.ran("ln -sfn")
+        assert not runner.ran("docker run")
+        assert not runner.ran("caddy reload")
+        assert runner.puts == []
+
+    def test_oldest_kept_release_is_not_flipped_forward(self) -> None:
+        runner = FakeRunner(
+            rules={
+                "ls -1dt": RunResult(
+                    0,
+                    "/srv/openvault/app/releases/200\n/srv/openvault/app/releases/100\n",
+                ),
+                "readlink -f": RunResult(0, "/srv/openvault/app/releases/100\n"),
+            }
+        )
+        result = self._adapter(runner).rollback("app", hostname="app.example.com")
+        assert not result.ok
+        assert "no previous release" in result.detail
+        assert not runner.ran("ln -sfn")
+
+    def test_env_file_on_the_box_is_reused_by_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        runner = FakeRunner(
+            rules={
+                "docker ps": RunResult(0, _green_running()),
+                "docker images": RunResult(0, _KEPT_IMAGES),
+                "/srv/openvault/app/env": RunResult(0, "yes\n"),
+            }
+        )
+        result = self._adapter(runner, monkeypatch).rollback("app", hostname="app.example.com")
+        assert result.ok
+        assert runner.ran("--env-file /srv/openvault/app/env")
+        assert not any(path.endswith("/env") for path, _, _ in runner.puts)
+
+    def test_missing_host_and_bad_hostname_touch_nothing(self) -> None:
+        runner = FakeRunner()
+        missing = VpsSshAdapter(host="", runner=runner).rollback("app")
+        assert not missing.ok
+        assert "OPENVAULT_VPS_HOST" in missing.detail
+        bad = VpsSshAdapter(host="203.0.113.10", runner=runner).rollback(
+            "app", hostname="evil.com { }"
+        )
+        assert not bad.ok
+        assert "not a valid hostname" in bad.detail
+        assert runner.scripts == []
+        assert runner.puts == []
