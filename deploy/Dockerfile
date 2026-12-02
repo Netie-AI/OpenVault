@@ -1,8 +1,8 @@
 # Custody API image. The repo-root Dockerfile stays the nvme-sentinel test runner.
 # No secrets, no .env, no vault data. OPENVAULT_HOME is a volume.
-# Bind stays 127.0.0.1. OPENVAULT_ALLOW_PUBLIC_BIND is intentionally unset.
-# Follow-up, not this image: INTERNAL_WRITERS_URL and the 10.128.0.3
-# services allowlist are hardcoded in OpenMW. Do not change them here.
+# Bind stays 127.0.0.1:5000. OPENVAULT_ALLOW_PUBLIC_BIND is intentionally unset.
+# INTERNAL_WRITERS_URL and OPENVAULT_DEFAULT_SERVICES_ALLOW are not set here.
+# Unset, the process keeps http://35.253.229.206:8080 and 10.128.0.3.
 
 FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS build
 
@@ -26,12 +26,15 @@ RUN uv sync --frozen --no-dev --no-editable --no-cache
 
 FROM python:3.12.16-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS runtime
 
-RUN groupadd --gid 10001 openvault \
-    && useradd --uid 10001 --gid 10001 --home-dir /home/openvault --create-home --shell /usr/sbin/nologin openvault \
+ARG APP_UID=1200
+ARG APP_GID=1200
+RUN groupadd --gid "${APP_GID}" openvault \
+    && useradd --uid "${APP_UID}" --gid "${APP_GID}" --home-dir /home/openvault --create-home --shell /usr/sbin/nologin openvault \
     && mkdir -p /var/lib/openvault \
-    && chown openvault:openvault /var/lib/openvault
+    && chown "${APP_UID}:${APP_GID}" /var/lib/openvault
 
-COPY --from=build --chown=openvault:openvault /opt/openvault/.venv /opt/openvault/.venv
+COPY --from=build /opt/openvault/.venv /opt/openvault/.venv
+RUN chown -R "${APP_UID}:${APP_GID}" /opt/openvault/.venv
 
 # Vault files (keys.db, admin_token, master.key) are created here at runtime.
 # The directory is empty in the image. Mount it. Do not bake a copy.
@@ -44,7 +47,7 @@ ENV OPENVAULT_HOME=/var/lib/openvault \
 
 VOLUME ["/var/lib/openvault"]
 
-USER openvault
+USER ${APP_UID}:${APP_GID}
 WORKDIR /home/openvault
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
