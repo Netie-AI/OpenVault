@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -62,6 +63,13 @@ USAGE_UNIT_SIGN = f"{CURRENCY_SIGN} {USAGE_UNIT_STATUS}"
 
 #: Limiter denial axis stored on a usage row. Anything else is dropped.
 _LIMITED_BY_VALUES = frozenset({"", "request", "token"})
+#: Stored on the ledger only. Never used to pick a hop.
+_STAGE_VALUES = frozenset(
+    {"plan", "link", "sql", "verify", "repair", "answer", "askback", "assist"}
+)
+_LEDGER_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+_COST_SOURCE_VALUES = frozenset({"", "estimate", "provider_billed"})
+_BREAKDOWN_GROUPS = ("model", "role", "stage", "question")
 
 
 def _limited_by_value(value: str) -> str:
@@ -80,6 +88,33 @@ def _cost_status_value(value: str) -> str:
 def _ledger_text(value: str) -> str:
     """Hop label for the ledger. No newlines, and short enough for a header."""
     return value.replace("\r", "").replace("\n", "")[:200]
+
+
+def parse_stage(value: str | None) -> str:
+    """Keep a known stage. Anything else that is present becomes ``other``."""
+    if value is None:
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    if text in _STAGE_VALUES:
+        return text
+    return "other"
+
+
+def parse_ledger_id(value: str | None) -> str:
+    """Keep ``[A-Za-z0-9_.:-]{1,64}``. Drop anything else rather than fail the call."""
+    if value is None:
+        return ""
+    text = value.strip()
+    if _LEDGER_ID_RE.fullmatch(text):
+        return text
+    return ""
+
+
+def _cost_source_value(value: str) -> str:
+    clean = value.strip()
+    return clean if clean in _COST_SOURCE_VALUES else ""
 
 
 def _add_column(conn: sqlite3.Connection, table: str, name: str, ddl: str) -> None:
@@ -168,6 +203,15 @@ class UsageEvent:
     ask_id: str = ""
     #: ``light`` | ``escalated`` | "" (heavy role named directly, or no ask).
     route_tier: str = ""
+    input_tokens_uncached: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    effort: str = ""
+    stage: str = ""
+    question_id: str = ""
+    provider_run_id: str = ""
+    cost_source: str = ""
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     created_at: float = field(default_factory=time.time)
 
@@ -209,6 +253,16 @@ class HopTrace:
     #: because the caller sent none. Echoed as ``X-OpenVault-Output-Cap``.
     output_cap_tokens: int | None = None
     output_cap_source: str = ""
+    effort: str = ""
+    stage: str = ""
+    question_id: str = ""
+    provider_run_id: str = ""
+    input_tokens_uncached: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+    cost_source: str = ""
+    billed_usd: float | None = None
 
     def note_attempt(self) -> None:
         self.attempts += 1
@@ -297,6 +351,15 @@ class UsageStore:
             _add_column(conn, "usage_events", "cost_status", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "ask_id", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "route_tier", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "input_tokens_uncached", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "reasoning_tokens", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "effort", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "stage", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "question_id", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "provider_run_id", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "cost_source", "TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_key_time "
                 "ON usage_events(api_key_id, created_at)"
@@ -355,8 +418,10 @@ class UsageStore:
                 "model_requested, model_served, provider, vault_key_id, prompt_tokens, "
                 "completion_tokens, total_tokens, estimated, cache_hit, stream, status, "
                 "error_type, latency_ms, limited_by, served_downgraded, downgraded_from, "
-                "downgraded_to, cost_status, ask_id, route_tier) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "downgraded_to, cost_status, ask_id, route_tier, input_tokens_uncached, "
+                "cache_read_tokens, cache_write_tokens, reasoning_tokens, effort, stage, "
+                "question_id, provider_run_id, cost_source) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event.event_id,
                     event.created_at,
@@ -383,6 +448,15 @@ class UsageStore:
                     cost_status,
                     _ledger_text(event.ask_id),
                     _ledger_text(event.route_tier),
+                    int(event.input_tokens_uncached),
+                    int(event.cache_read_tokens),
+                    int(event.cache_write_tokens),
+                    int(event.reasoning_tokens),
+                    _ledger_text(event.effort),
+                    parse_stage(event.stage),
+                    parse_ledger_id(event.question_id),
+                    _ledger_text(event.provider_run_id),
+                    _cost_source_value(event.cost_source),
                 ),
             )
             conn.execute(
@@ -542,6 +616,7 @@ class UsageStore:
 
     @staticmethod
     def _row(row: sqlite3.Row) -> dict[str, Any]:
+        cols = set(row.keys())
         return {
             "event_id": row["event_id"],
             "created_at": float(row["created_at"]),
@@ -567,6 +642,29 @@ class UsageStore:
             "downgraded_to": str(row["downgraded_to"] or ""),
             "cost_status": str(row["cost_status"] or ""),
             "billable_tokens": 0 if row["cache_hit"] else int(row["total_tokens"]),
+            "input_tokens_uncached": int(row["input_tokens_uncached"] or 0)
+            if "input_tokens_uncached" in cols
+            else 0,
+            "cache_read_tokens": int(row["cache_read_tokens"] or 0)
+            if "cache_read_tokens" in cols
+            else 0,
+            "cache_write_tokens": int(row["cache_write_tokens"] or 0)
+            if "cache_write_tokens" in cols
+            else 0,
+            "reasoning_tokens": int(row["reasoning_tokens"] or 0)
+            if "reasoning_tokens" in cols
+            else 0,
+            "effort": str(row["effort"] or "") if "effort" in cols else "",
+            "stage": str(row["stage"] or "") if "stage" in cols else "",
+            "question_id": str(row["question_id"] or "") if "question_id" in cols else "",
+            "provider_run_id": str(row["provider_run_id"] or "")
+            if "provider_run_id" in cols
+            else "",
+            "cost_source": _cost_source_value(
+                str(row["cost_source"] or "") if "cost_source" in cols else ""
+            ),
+            "ask_id": str(row["ask_id"] or "") if "ask_id" in cols else "",
+            "route_tier": str(row["route_tier"] or "") if "route_tier" in cols else "",
         }
 
     def events(
@@ -657,6 +755,101 @@ class UsageStore:
             "usage_unit_sign": USAGE_UNIT_SIGN,
         }
 
+    def breakdown(
+        self,
+        *,
+        group: str = "model",
+        since: float | None = None,
+        api_key_id: str | None = None,
+        identity: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Aggregates only: calls, tokens, cost, latency, cache hit rate.
+
+        ``group`` is a comma list of ``model``, ``role``, ``stage``, ``question``.
+        No prompt text, no keys, no request bodies.
+        """
+        wanted = [part.strip() for part in (group or "model").split(",") if part.strip()]
+        dims = [name for name in wanted if name in _BREAKDOWN_GROUPS]
+        if not dims:
+            dims = ["model"]
+        col = {
+            "model": "u.model_served",
+            "role": "COALESCE(r.route_role,'')",
+            "stage": "u.stage",
+            "question": "u.question_id",
+        }
+        select_dims = ", ".join(f"{col[name]} AS {name}" for name in dims)
+        group_sql = ", ".join(col[name] for name in dims)
+        sql = (
+            f"SELECT {select_dims}, COUNT(*) AS calls, "
+            "COALESCE(SUM(u.prompt_tokens),0) AS input_tokens, "
+            "COALESCE(SUM(u.input_tokens_uncached),0) AS uncached_tokens, "
+            "COALESCE(SUM(u.cache_read_tokens),0) AS cache_read_tokens, "
+            "COALESCE(SUM(u.cache_write_tokens),0) AS cache_write_tokens, "
+            "COALESCE(SUM(u.completion_tokens),0) AS output_tokens, "
+            "COALESCE(SUM(u.reasoning_tokens),0) AS reasoning_tokens, "
+            "COALESCE(SUM(r.est_cost_usd),0) AS cost_usd, "
+            "GROUP_CONCAT(u.latency_ms) AS latencies "
+            "FROM usage_events u LEFT JOIN route_spend r ON r.event_id = u.event_id"
+        )
+        where: list[str] = []
+        params: list[Any] = []
+        if api_key_id:
+            where.append("u.api_key_id=?")
+            params.append(api_key_id)
+        if identity:
+            where.append("u.identity=?")
+            params.append(identity)
+        if since is not None:
+            where.append("u.created_at >= ?")
+            params.append(float(since))
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += f" GROUP BY {group_sql} ORDER BY calls DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 1000)))
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(sql, params).fetchall()
+        groups: list[dict[str, Any]] = []
+        for row in rows:
+            latencies = [
+                int(part)
+                for part in str(row["latencies"] or "").split(",")
+                if part.strip().lstrip("-").isdigit()
+            ]
+            cache_read = int(row["cache_read_tokens"])
+            cache_write = int(row["cache_write_tokens"])
+            uncached = int(row["uncached_tokens"])
+            denom = cache_read + cache_write + uncached
+            item: dict[str, Any] = {
+                "calls": int(row["calls"]),
+                "input_tokens": int(row["input_tokens"]),
+                "uncached_tokens": uncached,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "output_tokens": int(row["output_tokens"]),
+                "reasoning_tokens": int(row["reasoning_tokens"]),
+                "cost_usd": round(float(row["cost_usd"] or 0), 8),
+                "latency_ms_p50": _percentile(latencies, 50),
+                "latency_ms_p95": _percentile(latencies, 95),
+                "cache_hit_rate": (cache_read / denom) if denom else 0.0,
+            }
+            for name in dims:
+                item[name] = row[name]
+            groups.append(item)
+        return {"ok": True, "group": dims, "rows": groups, "count": len(groups)}
+
+
+def _percentile(values: list[int], p: float) -> int | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    k = (len(ordered) - 1) * (p / 100.0)
+    lo = int(k)
+    hi = min(lo + 1, len(ordered) - 1)
+    frac = k - lo
+    return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
+
 
 __all__ = [
     "CURRENCY_CODE",
@@ -668,6 +861,8 @@ __all__ = [
     "HopTrace",
     "UsageEvent",
     "UsageStore",
+    "parse_ledger_id",
+    "parse_stage",
     "usd_prefix",
     "usd_sign",
 ]

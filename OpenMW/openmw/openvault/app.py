@@ -234,7 +234,13 @@ from openmw.openvault.vault.store import (
     ProviderKind,
 )
 from openmw.openvault.vault.system_plane import EntitlementStore
-from openmw.openvault.vault.usage_store import HopTrace, UsageEvent, UsageStore
+from openmw.openvault.vault.usage_store import (
+    HopTrace,
+    UsageEvent,
+    UsageStore,
+    parse_ledger_id,
+    parse_stage,
+)
 
 log = structlog.get_logger()
 
@@ -3857,6 +3863,45 @@ def create_app(
             ),
         }
 
+    @app.get("/api/usage/breakdown", response_model=None)
+    @app.get("/v1/usage/breakdown", response_model=None)
+    def usage_breakdown(
+        request: Request,
+        group: str = "model,role,stage,question",
+        since: float | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any] | JSONResponse:
+        """Aggregates only. Same auth as other usage reads. No prompts, no keys."""
+        caller = None
+        with suppress(AuthRefusedError):
+            caller = resolve_caller(request, api_keys=state_api_keys)
+        if caller is not None and caller.api_key_id:
+            scoped_key: str | None = caller.api_key_id
+            scoped_identity: str | None = None
+        else:
+            presented = (request.headers.get(ADMIN_HEADER) or "").strip()
+            if not presented or not admin_token_matches(presented):
+                return JSONResponse(
+                    status_code=401,
+                    content={
+                        "error": {
+                            "message": "unauthorized",
+                            "type": "openvault_unauthenticated",
+                        }
+                    },
+                )
+            _require_loopback(request, "read usage breakdown")
+            scoped_key = None
+            scoped_identity = None
+        start = since if since is not None else time.time() - 86_400.0
+        return state_usage.breakdown(
+            group=group,
+            since=start,
+            api_key_id=scoped_key,
+            identity=scoped_identity,
+            limit=limit,
+        )
+
     @app.get("/api/freeroute/ratelimit")
     @app.get("/api/openfree/ratelimit", include_in_schema=False)
     def freeroute_ratelimit(request: Request, identity: str = "", tier: str = "") -> dict[str, Any]:
@@ -3886,6 +3931,9 @@ def create_app(
         identity, tier = caller.identity, caller.tier
         started_at = time.time()
         trace = HopTrace()
+        trace.stage = parse_stage(request.headers.get("X-OpenVault-Stage"))
+        trace.question_id = parse_ledger_id(request.headers.get("X-OpenVault-Question-Id"))
+        header_ask_id = parse_ledger_id(request.headers.get("X-OpenVault-Ask-Id"))
         if caller.api_key_id:
             billable = billable_for_gate(state_usage, caller.api_key_id)
             blocked = seat_block(
@@ -3949,9 +3997,43 @@ def create_app(
             tokens_in: int | None = None,
             tokens_out: int | None = None,
             limited_by: str = "",
+            usage_block: dict[str, Any] | None = None,
         ) -> None:
             """One ledger row per request. Never fails the request it describes."""
             keep_hold = False
+            usage = usage_block if isinstance(usage_block, dict) else {}
+            cache_read = int(usage.get("cache_read_input_tokens") or 0)
+            cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+            uncached = int(usage.get("input_tokens_uncached") or 0)
+            reasoning = int(usage.get("reasoning_tokens") or 0)
+            run_id = str(usage.get("provider_run_id") or "")
+            billed = usage.get("billed_usd")
+            source = str(usage.get("cost_source") or "")
+            ask_id = ""
+            if spend.ask is not None and spend.ask.ask_id:
+                ask_id = spend.ask.ask_id
+            elif header_ask_id:
+                ask_id = header_ask_id
+            cost_status = spend.cost_status_for(trace.provider, trace.model_served)
+            if (
+                isinstance(billed, int | float)
+                and not isinstance(billed, bool)
+                and source == "provider_billed"
+            ):
+                est_cost: float | None = float(billed)
+                cost_status = ""
+                source = "provider_billed"
+            elif cost_status == COST_UNKNOWN:
+                est_cost = None
+                source = source or "estimate"
+            elif uncached or cache_read or cache_write:
+                price = spend.policy.price_for(trace.provider, trace.model_served)
+                out_tokens = tokens_out if tokens_out is not None else 0
+                est_cost = price.cost_split(uncached, cache_read, cache_write, out_tokens)
+                source = source or "estimate"
+            else:
+                est_cost = spend.cost_for(trace.provider, trace.model_served, tokens_in, tokens_out)
+                source = source or ("estimate" if trace.provider else "")
             try:
                 state_usage.record(
                     UsageEvent(
@@ -3974,20 +4056,22 @@ def create_app(
                         limited_by=limited_by,
                         service_id=caller_id,
                         route_role=spend.route_role or "",
-                        est_cost_usd=(
-                            None
-                            if spend.cost_status_for(trace.provider, trace.model_served)
-                            == COST_UNKNOWN
-                            else spend.cost_for(
-                                trace.provider, trace.model_served, tokens_in, tokens_out
-                            )
-                        ),
-                        cost_status=spend.cost_status_for(trace.provider, trace.model_served),
+                        est_cost_usd=est_cost,
+                        cost_status=cost_status,
                         served_downgraded=trace.served_downgraded,
                         downgraded_from=trace.downgraded_from,
                         downgraded_to=trace.downgraded_to,
-                        ask_id=spend.ask.ask_id if spend.ask is not None else "",
+                        ask_id=ask_id,
                         route_tier=spend.route_tier,
+                        input_tokens_uncached=uncached,
+                        cache_read_tokens=cache_read,
+                        cache_write_tokens=cache_write,
+                        reasoning_tokens=reasoning,
+                        effort=trace.effort,
+                        stage=trace.stage,
+                        question_id=trace.question_id,
+                        provider_run_id=run_id,
+                        cost_source=source,
                     )
                 )
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
@@ -4017,6 +4101,17 @@ def create_app(
         def _stamped(
             result: dict[str, Any], *, tokens_in: int | None = None, tokens_out: int | None = None
         ) -> dict[str, Any]:
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            cache_read = int(usage.get("cache_read_input_tokens") or 0)
+            cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+            has_split = "input_tokens_uncached" in usage or "cache_read_input_tokens" in usage
+            uncached = int(usage.get("input_tokens_uncached") or 0) if has_split else None
+            billed = usage.get("billed_usd")
+            billed_usd = (
+                float(billed)
+                if isinstance(billed, int | float) and not isinstance(billed, bool)
+                else None
+            )
             return {
                 **result,
                 **spend.stamps(
@@ -4024,6 +4119,12 @@ def create_app(
                     model=trace.model_served,
                     tokens_in=tokens_in,
                     tokens_out=tokens_out,
+                    uncached=uncached,
+                    cache_read=cache_read,
+                    cache_write=cache_write,
+                    billed_usd=billed_usd
+                    if usage.get("cost_source") == "provider_billed"
+                    else None,
                 ),
             }
 
@@ -4255,6 +4356,7 @@ def create_app(
             completion_tokens_in=int((usage_block or {}).get("completion_tokens") or 0),
             tokens_in=tokens_in,
             tokens_out=tokens_out,
+            usage_block=usage_block if isinstance(usage_block, dict) else None,
         )
         return JSONResponse(
             status_code=status,

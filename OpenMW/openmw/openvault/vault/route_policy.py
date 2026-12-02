@@ -81,7 +81,7 @@ _ASK_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 OPT_IN_ROLES: tuple[str, ...] = ("escalate",)
 ALL_ROLES: tuple[str, ...] = ROUTE_ROLES + OPT_IN_ROLES
 #: Providers that are paid by nature. A policy may not mark one free.
-PAID_ONLY_PROVIDERS: tuple[str, ...] = ("anthropic",)
+PAID_ONLY_PROVIDERS: tuple[str, ...] = ("anthropic", "cursor")
 POLICY_ENV = "OPENVAULT_ROUTE_POLICY"
 DEFAULT_POLICY_PATH = Path(__file__).with_name("route_policy.json")
 
@@ -110,6 +110,8 @@ class RoutePolicyError(ValueError):
 class RoleHop:
     provider: str
     model: str
+    effort: str | None = None
+    fast: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,8 @@ class ModelPrice:
     free: bool
     usd_per_1m_in: float | None = None
     usd_per_1m_out: float | None = None
+    usd_per_1m_cache_read: float | None = None
+    usd_per_1m_cache_write: float | None = None
 
     def cost(self, tokens_in: int, tokens_out: int) -> float | None:
         """USD for this many tokens. None when a paid model has no price."""
@@ -126,6 +130,29 @@ class ModelPrice:
             return None
         usd = (
             max(0, tokens_in) * self.usd_per_1m_in + max(0, tokens_out) * self.usd_per_1m_out
+        ) / 1_000_000.0
+        return round(usd, 8)
+
+    def cost_split(
+        self,
+        uncached: int,
+        cache_read: int,
+        cache_write: int,
+        tokens_out: int,
+    ) -> float | None:
+        """USD with cache split. Missing cache price uses the full input rate."""
+        if self.free:
+            return 0.0
+        if self.usd_per_1m_in is None or self.usd_per_1m_out is None:
+            return None
+        in_rate = self.usd_per_1m_in
+        read_rate = in_rate if self.usd_per_1m_cache_read is None else self.usd_per_1m_cache_read
+        write_rate = in_rate if self.usd_per_1m_cache_write is None else self.usd_per_1m_cache_write
+        usd = (
+            max(0, uncached) * in_rate
+            + max(0, cache_write) * write_rate
+            + max(0, cache_read) * read_rate
+            + max(0, tokens_out) * self.usd_per_1m_out
         ) / 1_000_000.0
         return round(usd, 8)
 
@@ -211,7 +238,20 @@ def _parse_roles(raw: Any, where: str) -> dict[str, tuple[RoleHop, ...]]:
                 raise RoutePolicyError(f"{where}.roles.{role} entries need provider and model")
             if not provider.strip() or not model.strip():
                 raise RoutePolicyError(f"{where}.roles.{role} entries need provider and model")
-            parsed.append(RoleHop(provider=provider.strip(), model=model.strip()))
+            effort = hop.get("effort") if isinstance(hop, dict) else None
+            fast = hop.get("fast") if isinstance(hop, dict) else None
+            if effort is not None and not isinstance(effort, str):
+                raise RoutePolicyError(f"{where}.roles.{role} effort must be a string")
+            if fast is not None and not isinstance(fast, str):
+                raise RoutePolicyError(f"{where}.roles.{role} fast must be a string")
+            parsed.append(
+                RoleHop(
+                    provider=provider.strip(),
+                    model=model.strip(),
+                    effort=(effort.strip() or None) if isinstance(effort, str) else None,
+                    fast=(fast.strip() or None) if isinstance(fast, str) else None,
+                )
+            )
         out[role] = tuple(parsed)
     return out
 
@@ -238,6 +278,14 @@ def _parse_models(raw: Any, where: str) -> list[tuple[str, ModelPrice]]:
                     ),
                     usd_per_1m_out=_non_negative(
                         entry.get("usd_per_1m_out"), f"{where}.models.{pattern}.usd_per_1m_out"
+                    ),
+                    usd_per_1m_cache_read=_non_negative(
+                        entry.get("usd_per_1m_cache_read"),
+                        f"{where}.models.{pattern}.usd_per_1m_cache_read",
+                    ),
+                    usd_per_1m_cache_write=_non_negative(
+                        entry.get("usd_per_1m_cache_write"),
+                        f"{where}.models.{pattern}.usd_per_1m_cache_write",
                     ),
                 ),
             )
@@ -989,6 +1037,10 @@ class SpendGuard:
         model: str,
         tokens_in: int | None,
         tokens_out: int | None,
+        uncached: int | None = None,
+        cache_read: int = 0,
+        cache_write: int = 0,
+        billed_usd: float | None = None,
     ) -> dict[str, Any]:
         if not provider:
             body = empty_stamps()
@@ -997,6 +1049,11 @@ class SpendGuard:
             return body
         if self.cost_status_for(provider, model) == COST_UNKNOWN:
             shown: Any = COST_UNKNOWN
+        elif billed_usd is not None:
+            shown = float(billed_usd)
+        elif uncached is not None or cache_read or cache_write:
+            price = self.policy.price_for(provider, model)
+            shown = price.cost_split(uncached or 0, cache_read, cache_write, tokens_out or 0)
         else:
             shown = self.cost_for(provider, model, tokens_in, tokens_out)
         return {

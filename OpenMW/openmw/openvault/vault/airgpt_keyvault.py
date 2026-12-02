@@ -20,7 +20,7 @@ from openmw.openvault.vault.store import KeyCustody, KeyRecord, KeyRole, KeyVaul
 # AirGPT env_key → OpenVault ProviderKind (custom for CLI/deploy extras)
 ENV_KEY_TO_PROVIDER: dict[str, ProviderKind] = {
     "NETIE_ENGINE_KEY": "cortex",
-    "CURSOR_API_KEY": "custom",
+    "CURSOR_API_KEY": "cursor",
     "OMNIROUTE_API_KEY": "custom",
     "GROQ_API_KEY": "groq",
     "OPENROUTER_API_KEY": "openrouter",
@@ -57,6 +57,7 @@ ENV_KEY_TO_PROVIDER: dict[str, ProviderKind] = {
 PROVIDER_TO_ENV: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
+    "cursor": "CURSOR_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "groq": "GROQ_API_KEY",
     "google": "GOOGLE_API_KEY",
@@ -150,7 +151,6 @@ def keyvault_snapshot(vault: KeyVault, *, openvault_url: str = "") -> dict[str, 
             "cli",
             "gh auth status / repo scope (login is out-of-band)",
         ),
-        ("cursor", "Cursor SDK", "CURSOR_API_KEY", "cloud", "FreeIDE Cursor backends"),
     )
     for pid, label, env_key, group, note in extras:
         rec = next(
@@ -225,6 +225,7 @@ def upsert_env_secret(
     if provider_hint and provider_hint in (
         "openai",
         "anthropic",
+        "cursor",
         "openrouter",
         "groq",
         "google",

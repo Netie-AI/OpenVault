@@ -2,6 +2,14 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-02 - Cursor API as an opt-in OpenVault provider (Refs NL-67b)
+
+- Full tier (routing). Flag `OV_CURSOR_PROVIDER` on only for exact `1`; any other value, including unset and `true`, leaves the walk byte-identical and never considers a `cursor` hop. REST fallback needs `OV_CURSOR_REST=1` as well. Default role lists do not name Cursor. No box `config/route_policy*.json` edit, no cap change (daily 500 stays), no `OPENVAULT_ALLOW_PUBLIC_BIND`, no key import.
+- New adapter `vault/cursor_agents.py`: OpenAI messages to one prompt (system prefix first, byte-identical for Cursor's own cache), local SDK runtime `tools=[]` plus `disallowed_tools` task/mcp/shell, empty temp cwd. Neutral `effort` maps onto the model's own param id from cached `GET /v1/models` (TTL 1 h, refresh on 400). Unknown model or value is typed 400 `cursor_model_param_unknown`. Tools, images, `n > 1` are typed 400 `openvault_cursor_unsupported`; stream is skipped like Anthropic.
+- Token accounting: additive `usage_events` columns `input_tokens_uncached`, `cache_read_tokens`, `cache_write_tokens` (NL-67a names, included here because that PR has not merged), plus `reasoning_tokens`, `effort`, `stage`, `ask_id`, `question_id`, `provider_run_id`, `cost_source`. Cost is uncached x in + write x cache_write + read x cache_read + out x out, prices under `cursor/<model>`; missing cache price uses the full input rate. `GET /api/usage/breakdown` and `GET /v1/usage/breakdown` return aggregates only (same auth as other usage reads). No prompts, no keys.
+- Customer data: Cursor is a new egress destination (Cursor, then the model vendor). `local_only` and `strict` never select it. Only test data until the founder says go. Key import (`CURSOR_API_KEY` / provider `cursor`) is a separate 1-hour founder-window step.
+- Contract: `docs/reference/cursor-provider.md`. Live check not run: no `cursor` key in the vault.
+
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 
 - Auth change, founder GO 2026-11-28 17:01 SGT; 1-hour objection window, earliest merge 18:01 SGT. Full tier.

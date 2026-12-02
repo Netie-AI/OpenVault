@@ -73,6 +73,15 @@ _USAGE_COLUMNS = (
     "cost_status",
     "ask_id",
     "route_tier",
+    "input_tokens_uncached",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "effort",
+    "stage",
+    "question_id",
+    "provider_run_id",
+    "cost_source",
 )
 
 
@@ -155,9 +164,19 @@ def test_usage_events_schema_keeps_limited_by(vault: KeyVault) -> None:
     UsageStore(db_path=vault.db_path)
     usage = _cols(vault.db_path, "usage_events")
     assert usage == list(_USAGE_COLUMNS)
-    assert len(usage) == 25
+    assert len(usage) == 34
     assert "limited_by" in usage
-    assert usage[-3:] == ["cost_status", "ask_id", "route_tier"]
+    assert usage[-9:] == [
+        "input_tokens_uncached",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+        "effort",
+        "stage",
+        "question_id",
+        "provider_run_id",
+        "cost_source",
+    ]
     FallbackManager(vault)
     assert _cols(vault.db_path, "keys") == keys_before
     assert _cols(vault.db_path, "usage_events") == usage

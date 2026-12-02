@@ -18,6 +18,7 @@ from openmw.openvault.vault.crypto import Seal, mask_secret
 ProviderKind = Literal[
     "openai",
     "anthropic",
+    "cursor",
     "openrouter",
     "groq",
     "google",

@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from openmw.openvault.vault.anthropic_messages import CHAT_MODELS as _ANTHROPIC_CHAT_MODELS
 from openmw.openvault.vault.anthropic_messages import DEFAULT_MAX_TOKENS as ANTHROPIC_OUTPUT_FLOOR
+from openmw.openvault.vault.cursor_agents import CHAT_MODELS as _CURSOR_CHAT_MODELS
 
 ProviderTier = Literal["free", "freemium", "paid", "local"]
 
@@ -140,6 +141,22 @@ PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
         # An explicit route_policy hop is the only way onto the Messages adapter
         # (F110, BANK-03).
         chat_models=_ANTHROPIC_CHAT_MODELS,
+    ),
+    ProviderSpec(
+        id="cursor",
+        name="Cursor",
+        base_url="https://api.cursor.com",
+        default_role="primary",
+        tier="paid",
+        register_url="https://cursor.com/dashboard",
+        docs_url="https://cursor.com/docs/api",
+        health_path="/v1/models",
+        openai_compatible=False,
+        needed_by=("cortex", "airgpt", "openvault"),
+        # Opt-in route_policy hop only, behind OV_CURSOR_PROVIDER=1. Not a
+        # chat-completions API: every call is an agent run. openai_compatible
+        # stays false so the pooled /v1 walk never spends this key.
+        chat_models=_CURSOR_CHAT_MODELS,
     ),
     ProviderSpec(
         id="openrouter",

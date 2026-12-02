@@ -16,7 +16,7 @@ import structlog
 
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import CircuitBreaker, get_circuit_breaker
-from openmw.openvault.vault import anthropic_messages
+from openmw.openvault.vault import anthropic_messages, cursor_agents
 from openmw.openvault.vault.budget import (
     BudgetDecision,
     estimate_tokens_for_body,
@@ -53,6 +53,7 @@ from openmw.openvault.vault.quota import iso_utc, quota_blocks, quota_retry_afte
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
 from openmw.openvault.vault.route_policy import (
     BudgetBlock,
+    RoleHop,
     SpendGuard,
     downgrade_of,
     requested_completions,
@@ -77,8 +78,11 @@ def _sealed_refusal() -> tuple[int, dict[str, Any]]:
 
 
 ANTHROPIC = "anthropic"
+CURSOR = "cursor"
 ANTHROPIC_UNSUPPORTED = "openvault_anthropic_unsupported"
+CURSOR_UNSUPPORTED = "openvault_cursor_unsupported"
 _ANTHROPIC_STREAM_UNSUPPORTED = "stream is not supported by the Anthropic adapter yet"
+_CURSOR_STREAM_UNSUPPORTED = "stream is not supported by the Cursor adapter yet"
 
 
 def _policy_enables_anthropic(provider: str, role_models: tuple[str, ...] | None) -> bool:
@@ -91,20 +95,36 @@ def _policy_enables_anthropic(provider: str, role_models: tuple[str, ...] | None
     return provider == "anthropic" and role_models is not None
 
 
-def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) -> str | None:
+def _policy_enables_cursor(provider: str, role_models: tuple[str, ...] | None) -> bool:
+    """True when this step is an explicit route_policy hop for cursor.
+
+    Off unless ``OV_CURSOR_PROVIDER`` is exactly ``1``. A pool walk, a strict
+    pin and ``local_only`` never carry a role step, so they never reach it.
+    """
+    return provider == CURSOR and role_models is not None and cursor_agents.provider_enabled()
+
+
+def _compat_skip(
+    label: str,
+    provider: str,
+    *,
+    anthropic_enabled: bool = False,
+    cursor_enabled: bool = False,
+) -> str | None:
     """Why this hop cannot go through the OpenAI-compat /v1 spend path.
 
-    ``anthropic_enabled`` is set only for an explicit policy hop. The adapter
-    then serves ``/v1/chat/completions``. Every other anthropic candidate keeps
-    the historical skip so a vault key alone does not change the walk. The
-    shipped policy names no anthropic hop, and a pool walk (no ``role``), a
-    strict pin or a local-only request never carries a role step, so none of
-    them can reach it (BANK-03).
+    ``anthropic_enabled`` / ``cursor_enabled`` are set only for an explicit
+    policy hop with the matching flag. A vault key alone does not change the
+    walk. The shipped policy names neither hop.
     """
     if provider == ANTHROPIC:
         if anthropic_enabled:
             return None
         return f"{label}: anthropic chat not via /v1 proxy yet"
+    if provider == CURSOR:
+        if cursor_enabled:
+            return None
+        return f"{label}: cursor chat not via /v1 proxy yet"
     spec = get_provider(provider)
     if spec is not None and not spec.openai_compatible:
         return f"{label}: {spec.name} is not on the OpenAI-compat /v1 spend path"
@@ -140,13 +160,59 @@ async def _anthropic_hop_response(
         return bound
 
     status, body = await anthropic_messages.call(client, _key, hop_body, default_model=model)
+    return _HopResponse(status, body, _adapter_error_headers(body))
+
+
+def _adapter_error_headers(body: dict[str, Any]) -> dict[str, str]:
     headers: dict[str, str] = {}
     err = body.get("error") if isinstance(body, dict) else None
-    if isinstance(err, dict):
-        retry = err.get("retry_after_s")
-        if isinstance(retry, int):
-            headers["retry-after"] = str(retry)
-    return _HopResponse(status, body, headers)
+    if not isinstance(err, dict):
+        return headers
+    retry = err.get("retry_after_s")
+    if isinstance(retry, int):
+        headers["retry-after"] = str(retry)
+    limit = err.get("rate_limit_limit")
+    if limit:
+        headers["x-ratelimit-limit"] = str(limit)
+    return headers
+
+
+def _cursor_step(role_hop: RoleHop | None, model: str) -> dict[str, Any]:
+    step: dict[str, Any] = {"provider": CURSOR, "model": model}
+    if role_hop is None:
+        return step
+    if role_hop.model:
+        step["model"] = role_hop.model
+    if role_hop.effort:
+        step["effort"] = role_hop.effort
+    if role_hop.fast:
+        step["fast"] = role_hop.fast
+    return step
+
+
+async def _cursor_hop_response(
+    client: httpx.AsyncClient,
+    secret: str,
+    hop_body: dict[str, Any],
+    model: str,
+    *,
+    step: RoleHop | None,
+    timeout: float,
+) -> _HopResponse:
+    """One Cursor agent run. The key is revealed only inside the adapter."""
+
+    def _key(bound: str = secret) -> str:
+        return bound
+
+    status, body = await cursor_agents.call(
+        client,
+        _key,
+        hop_body,
+        step=_cursor_step(step, model),
+        default_model=model,
+        timeout=timeout,
+    )
+    return _HopResponse(status, body, _adapter_error_headers(body))
 
 
 def _is_multimodal(body: dict[str, Any]) -> bool:
@@ -952,8 +1018,8 @@ def _models_to_send(
     return _models_for_hop(provider, requested, multimodal=multimodal)
 
 
-#: ``(hop, models)``. ``None`` means the existing per-hop catalog walk.
-_PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None]
+#: ``(hop, models, role_hop)``. ``models is None`` means the catalog walk.
+_PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None, RoleHop | None]
 
 
 def _role_walk_notes(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[str]:
@@ -970,11 +1036,16 @@ def _role_walk_notes(candidates: list[ProxyCandidate], spend: SpendGuard | None)
     if not hops:
         return [f"role {role}: the route policy lists no hops for it (opt-in tier is off)"]
     keyed = {cand.provider for cand in candidates}
-    return [
-        f"{hop.provider}/{hop.model}: no healthy vault key for provider {hop.provider}"
-        for hop in hops
-        if hop.provider == ANTHROPIC and hop.provider not in keyed
-    ]
+    notes: list[str] = []
+    for hop in hops:
+        needs_key = hop.provider == ANTHROPIC or (
+            hop.provider == CURSOR and cursor_agents.provider_enabled()
+        )
+        if needs_key and hop.provider not in keyed:
+            notes.append(
+                f"{hop.provider}/{hop.model}: no healthy vault key for provider {hop.provider}"
+            )
+    return notes
 
 
 def _walk_plan(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[_PlanStep]:
@@ -985,12 +1056,12 @@ def _walk_plan(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> li
     the walk moves down to the next entry.
     """
     if spend is None or spend.route_role is None:
-        return [(cand, None) for cand in candidates]
+        return [(cand, None, None) for cand in candidates]
     plan: list[_PlanStep] = []
     for hop in spend.policy.hops_for(spend.route_role):
         for cand in candidates:
             if cand.provider == hop.provider:
-                plan.append((cand, (hop.model,)))
+                plan.append((cand, (hop.model,), hop))
     return plan
 
 
@@ -1320,7 +1391,7 @@ async def chat_completions(
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
-        for cand, role_models in _walk_plan(candidates, spend):
+        for cand, role_models, role_hop in _walk_plan(candidates, spend):
             considered += 1
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
@@ -1349,10 +1420,23 @@ async def chat_completions(
             url = f"{base}/chat/completions"
             headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
             anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
-            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
+            cursor_enabled = _policy_enables_cursor(cand.provider, role_models)
+            skip = _compat_skip(
+                cand.label,
+                cand.provider,
+                anthropic_enabled=anthropic_enabled,
+                cursor_enabled=cursor_enabled,
+            )
             if skip is not None:
                 errors.append(skip)
                 continue
+
+            if cand.provider == CURSOR:
+                # Tools, images, n > 1: typed 400 before any hold or key use.
+                refused = cursor_agents.refusal_for(work, _cursor_step(role_hop, ""))
+                if refused is not None:
+                    trace.error_type = CURSOR_UNSUPPORTED
+                    return refused
 
             # Translate the model per hop. Forwarding the caller's value verbatim sent
             # "auto" upstream as a model name, and every provider answered 404.
@@ -1436,6 +1520,17 @@ async def chat_completions(
                 try:
                     if cand.provider == ANTHROPIC:
                         resp = await _anthropic_hop_response(client, secret, hop_body, model)
+                    elif cand.provider == CURSOR:
+                        if role_hop is not None and role_hop.effort:
+                            trace.effort = role_hop.effort
+                        resp = await _cursor_hop_response(
+                            client,
+                            secret,
+                            hop_body,
+                            model,
+                            step=role_hop,
+                            timeout=timeout_s,
+                        )
                     else:
                         resp = await client.post(url, headers=headers, json=hop_body)
                 except httpx.TimeoutException:
@@ -1477,6 +1572,13 @@ async def chat_completions(
                 # copy it into errors, the trace, a usage row, or hop_attempts.
                 # A park may keep a scrubbed message of at most 200 characters.
                 status_code = resp.status_code
+                if cand.provider == CURSOR and status_code == 400:
+                    typed = resp.json() if hasattr(resp, "json") else {}
+                    err = typed.get("error") if isinstance(typed, dict) else None
+                    kind = str(err.get("type") or "") if isinstance(err, dict) else ""
+                    if kind in (CURSOR_UNSUPPORTED, "cursor_model_param_unknown"):
+                        trace.error_type = kind
+                        return status_code, typed
                 body_text = resp.text if status_code >= 400 else ""
                 outcome = classify_attempt(
                     status_code,
@@ -1634,6 +1736,7 @@ async def prepare_chat_stream(
     context_blocked = 0
     considered = 0
     anthropic_stream_skips = 0
+    cursor_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
     client = httpx.AsyncClient(timeout=timeout_s)
 
@@ -1642,7 +1745,7 @@ async def prepare_chat_stream(
 
     errors.extend(_role_walk_notes(candidates, spend))
     try:
-        for cand, role_models in _walk_plan(candidates, spend):
+        for cand, role_models, _role_hop in _walk_plan(candidates, spend):
             considered += 1
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
@@ -1670,7 +1773,13 @@ async def prepare_chat_stream(
                 continue
 
             anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
-            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
+            cursor_enabled = _policy_enables_cursor(cand.provider, role_models)
+            skip = _compat_skip(
+                cand.label,
+                cand.provider,
+                anthropic_enabled=anthropic_enabled,
+                cursor_enabled=cursor_enabled,
+            )
             if skip is not None:
                 errors.append(skip)
                 continue
@@ -1707,6 +1816,10 @@ async def prepare_chat_stream(
                 # this hop returns 400.
                 errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
                 anthropic_stream_skips += 1
+                continue
+            if cand.provider == CURSOR:
+                errors.append(f"{cand.label}: {_CURSOR_STREAM_UNSUPPORTED}")
+                cursor_stream_skips += 1
                 continue
 
             limited = 0
@@ -1946,7 +2059,18 @@ async def prepare_chat_stream(
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
 
-    if anthropic_stream_skips and considered == anthropic_stream_skips:
+    stream_skips = anthropic_stream_skips + cursor_stream_skips
+    if stream_skips and considered == stream_skips:
+        if cursor_stream_skips and not anthropic_stream_skips:
+            trace.error_type = CURSOR_UNSUPPORTED
+            return 400, {
+                "error": {
+                    "message": _CURSOR_STREAM_UNSUPPORTED,
+                    "type": CURSOR_UNSUPPORTED,
+                    "provider": CURSOR,
+                    "details": errors,
+                }
+            }
         trace.error_type = "openvault_anthropic_unsupported"
         return 400, {
             "error": {

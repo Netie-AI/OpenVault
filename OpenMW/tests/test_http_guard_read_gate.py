@@ -13,6 +13,7 @@ Run: uv run pytest tests/test_http_guard_read_gate.py -q
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -60,6 +61,7 @@ _MUST_BE_CLOSED = (
     "/api/slots",
     # GET routes main added after READY-02 was written (#170, #208).
     "/api/usage/asks",
+    "/api/usage/breakdown",
     "/api/secrets",
     "/api/secrets/{secret_id}/current-code",
     "/api/secrets/{secret_id}/reveal",
@@ -187,7 +189,13 @@ def test_admin_header_opens_the_reads_from_loopback(app: FastAPI) -> None:
     token = inject_admin_credential.set(False)
     try:
         client = TestClient(app, client=("127.0.0.1", 5555))
-        for path in ("/api/usage", "/api/accounts", "/api/system/bind", "/api/cloud/devices"):
+        for path in (
+            "/api/usage",
+            "/api/usage/breakdown",
+            "/api/accounts",
+            "/api/system/bind",
+            "/api/cloud/devices",
+        ):
             res = client.get(path, headers=admin_headers())
             assert res.status_code == 200, f"{path} -> {res.status_code}"
         wrong = client.get("/api/usage", headers={ADMIN_HEADER: "not-the-token"})
@@ -215,6 +223,13 @@ def test_issued_key_keeps_its_scoped_usage_read(app: FastAPI) -> None:
         assert loop.get("/api/usage/asks").status_code == 401
         assert remote.get("/api/usage/asks", headers=headers).status_code == 200
         assert remote.get("/api/usage/asks").status_code == 401
+        br = loop.get("/api/usage/breakdown", headers=headers)
+        assert br.status_code == 200, br.text
+        assert br.json()["ok"] is True
+        assert "prompt" not in json.dumps(br.json())
+        assert loop.get("/api/usage/breakdown").status_code == 401
+        assert remote.get("/api/usage/breakdown", headers=headers).status_code == 200
+        assert remote.get("/api/usage/breakdown").status_code == 401
     finally:
         inject_admin_credential.reset(token)
 
