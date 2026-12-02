@@ -207,6 +207,7 @@ from openmw.openvault.vault.route_policy import (
     release_escalation,
     role_conflict_body,
     unknown_role_body,
+    usage_cache_counts,
     usage_pair,
 )
 from openmw.openvault.vault.seat_plane import (
@@ -3949,6 +3950,9 @@ def create_app(
             tokens_in: int | None = None,
             tokens_out: int | None = None,
             limited_by: str = "",
+            input_tokens_uncached: int = 0,
+            cache_read_tokens: int = 0,
+            cache_write_tokens: int = 0,
         ) -> None:
             """One ledger row per request. Never fails the request it describes."""
             keep_hold = False
@@ -3979,7 +3983,12 @@ def create_app(
                             if spend.cost_status_for(trace.provider, trace.model_served)
                             == COST_UNKNOWN
                             else spend.cost_for(
-                                trace.provider, trace.model_served, tokens_in, tokens_out
+                                trace.provider,
+                                trace.model_served,
+                                tokens_in,
+                                tokens_out,
+                                cache_read=cache_read_tokens,
+                                cache_write=cache_write_tokens,
                             )
                         ),
                         cost_status=spend.cost_status_for(trace.provider, trace.model_served),
@@ -3988,6 +3997,9 @@ def create_app(
                         downgraded_to=trace.downgraded_to,
                         ask_id=spend.ask.ask_id if spend.ask is not None else "",
                         route_tier=spend.route_tier,
+                        input_tokens_uncached=input_tokens_uncached,
+                        cache_read_tokens=cache_read_tokens,
+                        cache_write_tokens=cache_write_tokens,
                     )
                 )
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
@@ -4015,7 +4027,12 @@ def create_app(
                     release_escalation(spend.caller_id, spend.ask.ask_id, spend.route_role)
 
         def _stamped(
-            result: dict[str, Any], *, tokens_in: int | None = None, tokens_out: int | None = None
+            result: dict[str, Any],
+            *,
+            tokens_in: int | None = None,
+            tokens_out: int | None = None,
+            cache_read: int = 0,
+            cache_write: int = 0,
         ) -> dict[str, Any]:
             return {
                 **result,
@@ -4024,6 +4041,8 @@ def create_app(
                     model=trace.model_served,
                     tokens_in=tokens_in,
                     tokens_out=tokens_out,
+                    cache_read=cache_read,
+                    cache_write=cache_write,
                 ),
             }
 
@@ -4244,8 +4263,15 @@ def create_app(
         )
         usage_block = result.get("usage") if isinstance(result, dict) else None
         tokens_in, tokens_out = usage_pair(usage_block)
+        uncached, cache_read, cache_write = usage_cache_counts(usage_block)
         if isinstance(result, dict):
-            result = _stamped(result, tokens_in=tokens_in, tokens_out=tokens_out)
+            result = _stamped(
+                result,
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
         _record_usage(
             status=status,
             total_tokens=actual,
@@ -4255,6 +4281,9 @@ def create_app(
             completion_tokens_in=int((usage_block or {}).get("completion_tokens") or 0),
             tokens_in=tokens_in,
             tokens_out=tokens_out,
+            input_tokens_uncached=uncached,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
         )
         return JSONResponse(
             status_code=status,

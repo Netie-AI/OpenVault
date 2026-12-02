@@ -209,7 +209,15 @@ def test_response_maps_text_usage_and_finish_reason() -> None:
     assert out["object"] == "chat.completion"
     assert out["choices"][0]["message"] == {"role": "assistant", "content": "ab"}
     assert out["choices"][0]["finish_reason"] == "stop"
-    assert out["usage"] == {"prompt_tokens": 15, "completion_tokens": 6, "total_tokens": 21}
+    assert out["usage"] == {
+        "prompt_tokens": 15,
+        "completion_tokens": 6,
+        "total_tokens": 21,
+        "prompt_tokens_details": {"cached_tokens": 4},
+        "cache_read_input_tokens": 4,
+        "cache_creation_input_tokens": 1,
+        "input_tokens_uncached": 10,
+    }
     assert out["model"] == "claude-sonnet-5-5"
 
 

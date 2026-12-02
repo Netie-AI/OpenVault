@@ -119,15 +119,39 @@ class ModelPrice:
     free: bool
     usd_per_1m_in: float | None = None
     usd_per_1m_out: float | None = None
+    usd_per_1m_cache_read: float | None = None
+    usd_per_1m_cache_write: float | None = None
 
-    def cost(self, tokens_in: int, tokens_out: int) -> float | None:
-        """USD for this many tokens. None when a paid model has no price."""
+    def cost(
+        self,
+        tokens_in: int,
+        tokens_out: int,
+        *,
+        cache_read: int = 0,
+        cache_write: int = 0,
+    ) -> float | None:
+        """USD for this many tokens. None when a paid model has no price.
+
+        ``tokens_in`` is the full prompt (uncached + cache write + cache read).
+        A missing cache price uses the input rate, so a cache hit never under-
+        counts against the cap.
+        """
         if self.free:
             return 0.0
         if self.usd_per_1m_in is None or self.usd_per_1m_out is None:
             return None
+        in_rate = self.usd_per_1m_in
+        out_rate = self.usd_per_1m_out
+        read_rate = in_rate if self.usd_per_1m_cache_read is None else self.usd_per_1m_cache_read
+        write_rate = in_rate if self.usd_per_1m_cache_write is None else self.usd_per_1m_cache_write
+        read = max(0, cache_read)
+        write = max(0, cache_write)
+        uncached = max(0, tokens_in - read - write)
         usd = (
-            max(0, tokens_in) * self.usd_per_1m_in + max(0, tokens_out) * self.usd_per_1m_out
+            uncached * in_rate
+            + write * write_rate
+            + read * read_rate
+            + max(0, tokens_out) * out_rate
         ) / 1_000_000.0
         return round(usd, 8)
 
@@ -240,6 +264,14 @@ def _parse_models(raw: Any, where: str) -> list[tuple[str, ModelPrice]]:
                     ),
                     usd_per_1m_out=_non_negative(
                         entry.get("usd_per_1m_out"), f"{where}.models.{pattern}.usd_per_1m_out"
+                    ),
+                    usd_per_1m_cache_read=_non_negative(
+                        entry.get("usd_per_1m_cache_read"),
+                        f"{where}.models.{pattern}.usd_per_1m_cache_read",
+                    ),
+                    usd_per_1m_cache_write=_non_negative(
+                        entry.get("usd_per_1m_cache_write"),
+                        f"{where}.models.{pattern}.usd_per_1m_cache_write",
                     ),
                 ),
             )
@@ -951,7 +983,13 @@ class SpendGuard:
         self._held = False
 
     def cost_for(
-        self, provider: str, model: str, tokens_in: int | None, tokens_out: int | None
+        self,
+        provider: str,
+        model: str,
+        tokens_in: int | None,
+        tokens_out: int | None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> float | None:
         """What the hop that served cost. 0.0 when nothing served or it is free.
 
@@ -964,7 +1002,9 @@ class SpendGuard:
         if price.free:
             return 0.0
         if tokens_in is not None and tokens_out is not None:
-            measured = price.cost(tokens_in, tokens_out)
+            measured = price.cost(
+                tokens_in, tokens_out, cache_read=cache_read, cache_write=cache_write
+            )
             if measured is not None:
                 return measured
         # No usage frame: bill the worst case that was reserved, never less.
@@ -991,6 +1031,8 @@ class SpendGuard:
         model: str,
         tokens_in: int | None,
         tokens_out: int | None,
+        cache_read: int = 0,
+        cache_write: int = 0,
     ) -> dict[str, Any]:
         if not provider:
             body = empty_stamps()
@@ -1000,7 +1042,14 @@ class SpendGuard:
         if self.cost_status_for(provider, model) == COST_UNKNOWN:
             shown: Any = COST_UNKNOWN
         else:
-            shown = self.cost_for(provider, model, tokens_in, tokens_out)
+            shown = self.cost_for(
+                provider,
+                model,
+                tokens_in,
+                tokens_out,
+                cache_read=cache_read,
+                cache_write=cache_write,
+            )
         return {
             "model": model or None,
             "provider": provider,
@@ -1021,6 +1070,27 @@ def usage_pair(usage: object) -> tuple[int | None, int | None]:
     if isinstance(prompt, int | float) and isinstance(completion, int | float):
         return int(prompt), int(completion)
     return None, None
+
+
+def usage_cache_counts(usage: object) -> tuple[int, int, int]:
+    """``(uncached, cache_read, cache_write)`` from an OpenAI-shaped usage block.
+
+    Zeros when the hop did not report a split. Counts only, never prompt text.
+    """
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+
+    def _count(name: str) -> int:
+        raw = usage.get(name)
+        if isinstance(raw, bool) or not isinstance(raw, int | float):
+            return 0
+        return max(0, int(raw))
+
+    return (
+        _count("input_tokens_uncached"),
+        _count("cache_read_input_tokens"),
+        _count("cache_creation_input_tokens"),
+    )
 
 
 __all__ = [
@@ -1079,5 +1149,6 @@ __all__ = [
     "reset_pending",
     "role_conflict_body",
     "unknown_role_body",
+    "usage_cache_counts",
     "usage_pair",
 ]

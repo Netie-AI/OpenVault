@@ -11,7 +11,18 @@ stay the default.
 Request mapping (OpenAI chat body -> ``POST /v1/messages``):
 
 * ``system`` and ``developer`` messages are hoisted into the top-level ``system``.
+  When any block carries ``cache_control``, system is a list of text blocks.
+  Otherwise it stays a string, byte-identical to the previous body.
+* Caller ``cache_control`` on a system/developer message or on a user/assistant
+  text part is kept. Only ``{"type":"ephemeral"}`` and optional ``ttl`` of
+  ``5m`` or ``1h`` pass. More than 4 breakpoints: the first 4 in prompt order
+  stay; the rest drop and ``cache_breakpoints_dropped`` is stamped on the trace.
+  Never a top-level ``cache_control``.
+* ``OV_PROMPT_CACHE=1`` (exact digit) adds one default breakpoint on the last
+  system block, or on a first user part marked ``x-openvault-stable``, and never
+  on the last block of the request. Any other flag value adds nothing.
 * ``user`` and ``assistant`` turns map one to one. Consecutive same-role turns merge.
+  A part with ``cache_control`` stays its own Anthropic text block.
 * ``max_tokens`` is required upstream. ``max_tokens``, then ``max_completion_tokens``,
   then ``DEFAULT_MAX_TOKENS``.
 * ``stop`` becomes ``stop_sequences``.
@@ -38,10 +49,12 @@ which scrubs key-shaped substrings.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from collections.abc import Callable
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol
 
 import httpx
 import structlog
@@ -70,6 +83,13 @@ DEFAULT_MAX_TOKENS = 4096
 KeyHandle = Callable[[], str]
 """Returns the key on demand. Pass a closure over the vault decrypt, not the key."""
 
+
+class _CacheTrace(Protocol):
+    """HopTrace duck type: only the cache-breakpoint drop counter is written."""
+
+    cache_breakpoints_dropped: int
+
+
 _JSON_OBJECT_INSTRUCTION = (
     "Respond with a single valid JSON object and nothing else. "
     "No prose before or after it and no markdown code fences."
@@ -92,6 +112,17 @@ _FINISH_REASONS: dict[str, str] = {
 
 _FENCE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n(?P<body>.*?)\n?```\s*$", re.DOTALL)
 
+#: Exact digit ``1`` only. Any other value leaves the body byte-identical when
+#: the caller sent no cache_control. Caller-sent breakpoints are always kept.
+PROMPT_CACHE_ENV = "OV_PROMPT_CACHE"
+MAX_CACHE_BREAKPOINTS = 4
+STABLE_PART_KEY = "x-openvault-stable"
+
+
+def prompt_cache_enabled() -> bool:
+    """True only when ``OV_PROMPT_CACHE`` is exactly ``1``."""
+    return os.environ.get(PROMPT_CACHE_ENV, "") == "1"
+
 
 class UnsupportedRequestError(ValueError):
     """The OpenAI body uses something this adapter will not translate."""
@@ -99,6 +130,31 @@ class UnsupportedRequestError(ValueError):
 
 # --------------------------------------------------------------------------
 # request
+
+
+@dataclass
+class _Block:
+    text: str
+    cache_control: dict[str, str] | None = None
+    stable: bool = False
+
+
+def _parse_cache_control(raw: Any) -> dict[str, str] | None:
+    """Sanitize a caller cache_control. None if absent. Else ephemeral plus optional ttl."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise UnsupportedRequestError("cache_control must be an object")
+    extra = [key for key in raw if key not in ("type", "ttl")]
+    if extra or raw.get("type") != "ephemeral":
+        raise UnsupportedRequestError("cache_control type must be ephemeral")
+    out: dict[str, str] = {"type": "ephemeral"}
+    ttl = raw.get("ttl")
+    if ttl is not None:
+        if ttl not in ("5m", "1h"):
+            raise UnsupportedRequestError("cache_control ttl must be 5m or 1h")
+        out["ttl"] = str(ttl)
+    return out
 
 
 def _text_of(content: Any, *, role: str) -> str:
@@ -120,6 +176,76 @@ def _text_of(content: Any, *, role: str) -> str:
     raise UnsupportedRequestError(
         f"{role} message content must be a string or a list of text parts"
     )
+
+
+def _blocks_of(content: Any, *, role: str, message_cc: dict[str, str] | None) -> list[_Block]:
+    """Text blocks for one message, keeping per-part cache_control when present."""
+    if content is None:
+        return [_Block("", cache_control=message_cc)]
+    if isinstance(content, str):
+        return [_Block(content, cache_control=message_cc)]
+    if not isinstance(content, list):
+        raise UnsupportedRequestError(
+            f"{role} message content must be a string or a list of text parts"
+        )
+    parsed: list[_Block] = []
+    part_markers = False
+    for part in content:
+        if isinstance(part, str):
+            parsed.append(_Block(part, cache_control=message_cc))
+            continue
+        if isinstance(part, dict) and part.get("type") in ("text", "input_text"):
+            part_cc = _parse_cache_control(part.get("cache_control"))
+            if part_cc is not None:
+                part_markers = True
+            parsed.append(
+                _Block(
+                    str(part.get("text") or ""),
+                    cache_control=part_cc,
+                    stable=part.get(STABLE_PART_KEY) is True,
+                )
+            )
+            continue
+        kind = part.get("type") if isinstance(part, dict) else type(part).__name__
+        raise UnsupportedRequestError(f"{role} message part type {kind!r} is not supported")
+    if part_markers:
+        return parsed
+    if prompt_cache_enabled() and any(block.stable for block in parsed):
+        return parsed
+    return [_Block("".join(block.text for block in parsed), cache_control=message_cc)]
+
+
+def _block_payload(block: _Block) -> dict[str, Any]:
+    item: dict[str, Any] = {"type": "text", "text": block.text}
+    if block.cache_control is not None:
+        item["cache_control"] = dict(block.cache_control)
+    return item
+
+
+def _turn_content(blocks: list[_Block]) -> Any:
+    if len(blocks) == 1 and blocks[0].cache_control is None:
+        return blocks[0].text
+    return [_block_payload(block) for block in blocks]
+
+
+def _can_merge_strings(left: list[_Block], right: list[_Block]) -> bool:
+    return (
+        len(left) == 1
+        and len(right) == 1
+        and left[0].cache_control is None
+        and right[0].cache_control is None
+        and not left[0].stable
+        and not right[0].stable
+    )
+
+
+def _iter_prompt_blocks(
+    system_blocks: list[_Block], turns: list[tuple[str, list[_Block]]]
+) -> list[_Block]:
+    ordered: list[_Block] = list(system_blocks)
+    for _role, blocks in turns:
+        ordered.extend(blocks)
+    return ordered
 
 
 def _json_instruction(response_format: Any) -> str | None:
@@ -144,8 +270,18 @@ def wants_json(body: dict[str, Any]) -> bool:
     return _json_instruction(body.get("response_format")) is not None
 
 
-def to_anthropic_body(body: dict[str, Any], *, default_model: str | None = None) -> dict[str, Any]:
-    """OpenAI chat body -> Anthropic Messages body. Raises ``UnsupportedRequestError``."""
+def to_anthropic_body(
+    body: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    trace: _CacheTrace | None = None,
+) -> dict[str, Any]:
+    """OpenAI chat body -> Anthropic Messages body. Raises ``UnsupportedRequestError``.
+
+    Caller ``cache_control`` is kept. A default breakpoint is added only when
+    ``OV_PROMPT_CACHE=1`` and the caller sent none. Never a top-level
+    ``cache_control``: that would write the last (varying) block every call.
+    """
     if body.get("stream"):
         raise UnsupportedRequestError("stream is not supported by the Anthropic adapter yet")
     n = body.get("n")
@@ -154,8 +290,8 @@ def to_anthropic_body(body: dict[str, Any], *, default_model: str | None = None)
     if body.get("tools") or body.get("functions") or body.get("tool_choice"):
         raise UnsupportedRequestError("tools are not supported by the Anthropic adapter yet")
 
-    system_parts: list[str] = []
-    turns: list[dict[str, str]] = []
+    system_blocks: list[_Block] = []
+    turns: list[tuple[str, list[_Block]]] = []
     for msg in body.get("messages") or ():
         if not isinstance(msg, dict):
             raise UnsupportedRequestError("messages must be objects")
@@ -164,26 +300,55 @@ def to_anthropic_body(body: dict[str, Any], *, default_model: str | None = None)
             raise UnsupportedRequestError(
                 "tool messages are not supported by the Anthropic adapter yet"
             )
-        text = _text_of(msg.get("content"), role=str(role))
+        message_cc = _parse_cache_control(msg.get("cache_control"))
+        blocks = _blocks_of(msg.get("content"), role=str(role), message_cc=message_cc)
         if role in ("system", "developer"):
-            if text.strip():
-                system_parts.append(text)
+            if any(block.text.strip() or block.cache_control for block in blocks):
+                system_blocks.extend(blocks)
         elif role in ("user", "assistant"):
-            if not text.strip():
+            if not any(block.text.strip() for block in blocks):
                 continue
-            if turns and turns[-1]["role"] == role:
-                turns[-1]["content"] += "\n\n" + text
+            if turns and turns[-1][0] == role:
+                prev = turns[-1][1]
+                if _can_merge_strings(prev, blocks):
+                    prev[0] = _Block(prev[0].text + "\n\n" + blocks[0].text)
+                else:
+                    prev.extend(blocks)
             else:
-                turns.append({"role": str(role), "content": text})
+                turns.append((str(role), list(blocks)))
         else:
             raise UnsupportedRequestError(f"message role {role!r} is not supported")
 
-    if not turns or turns[0]["role"] != "user":
+    if not turns or turns[0][0] != "user":
         raise UnsupportedRequestError("the conversation must start with a non-empty user message")
 
+    caller_marks = [b for b in _iter_prompt_blocks(system_blocks, turns) if b.cache_control]
+    if not caller_marks and prompt_cache_enabled():
+        applied = False
+        first_blocks = turns[0][1]
+        first = first_blocks[0]
+        last = turns[-1][1][-1]
+        if first.stable and first is not last:
+            first.cache_control = {"type": "ephemeral"}
+            applied = True
+        if not applied and system_blocks:
+            # The conversation always has a user turn, so a system block is never last.
+            system_blocks[-1].cache_control = {"type": "ephemeral"}
+
+    # JSON-mode instruction after the last system breakpoint so it does not
+    # sit in the cached prefix.
     instruction = _json_instruction(body.get("response_format"))
     if instruction:
-        system_parts.append(instruction)
+        system_blocks.append(_Block(instruction))
+
+    marked = [b for b in _iter_prompt_blocks(system_blocks, turns) if b.cache_control]
+    dropped = 0
+    if len(marked) > MAX_CACHE_BREAKPOINTS:
+        dropped = len(marked) - MAX_CACHE_BREAKPOINTS
+        for block in marked[MAX_CACHE_BREAKPOINTS:]:
+            block.cache_control = None
+    if trace is not None:
+        trace.cache_breakpoints_dropped = dropped
 
     model = str(body.get("model") or "").strip()
     if not model or model.lower() in ("auto", "default"):
@@ -193,10 +358,14 @@ def to_anthropic_body(body: dict[str, Any], *, default_model: str | None = None)
     out: dict[str, Any] = {
         "model": model,
         "max_tokens": int(max_tokens),
-        "messages": turns,
+        "messages": [{"role": role, "content": _turn_content(blocks)} for role, blocks in turns],
     }
-    if system_parts:
-        out["system"] = "\n\n".join(system_parts)
+    if any(block.cache_control for block in system_blocks):
+        out["system"] = [_block_payload(block) for block in system_blocks]
+    else:
+        texts = [block.text for block in system_blocks if block.text.strip()]
+        if texts:
+            out["system"] = "\n\n".join(texts)
     stop = body.get("stop")
     if isinstance(stop, str) and stop:
         out["stop_sequences"] = [stop]
@@ -236,11 +405,10 @@ def from_anthropic_response(
         text = _strip_json(text)
     raw_usage = payload.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    prompt = (
-        int(usage.get("input_tokens") or 0)
-        + int(usage.get("cache_creation_input_tokens") or 0)
-        + int(usage.get("cache_read_input_tokens") or 0)
-    )
+    input_tokens = int(usage.get("input_tokens") or 0)
+    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
+    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+    prompt = input_tokens + cache_write + cache_read
     completion = int(usage.get("output_tokens") or 0)
     stop_reason = str(payload.get("stop_reason") or "end_turn")
     return {
@@ -259,6 +427,10 @@ def from_anthropic_response(
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
+            "prompt_tokens_details": {"cached_tokens": cache_read},
+            "cache_read_input_tokens": cache_read,
+            "cache_creation_input_tokens": cache_write,
+            "input_tokens_uncached": input_tokens,
         },
     }
 
@@ -350,6 +522,7 @@ async def call(
     default_model: str | None = None,
     url: str = ANTHROPIC_MESSAGES_URL,
     timeout: float = 120.0,
+    trace: _CacheTrace | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Send one OpenAI-shaped chat body through Anthropic. Returns (status, body).
 
@@ -358,7 +531,7 @@ async def call(
     already catches around its other hops; they carry the URL, never headers.
     """
     try:
-        payload = to_anthropic_body(body, default_model=default_model)
+        payload = to_anthropic_body(body, default_model=default_model, trace=trace)
     except UnsupportedRequestError as exc:
         return 400, _unsupported_body(str(exc))
 

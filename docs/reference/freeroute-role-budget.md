@@ -168,15 +168,32 @@ Prices in that file are the Claude API base rates, USD per million tokens, from
 `claude-sonnet-5-5` and `claude-opus-5-5`,
 <https://platform.claude.com/docs/en/about-claude/models/overview>):
 
-| Model | Input | Output |
-|-------|-------|--------|
-| Claude Sonnet 5.5 | $2 | $10 |
-| Claude Opus 5.5 | $4 | $20 |
+| Model | Input | Output | Cache write (5 min) | Cache read |
+|-------|-------|--------|---------------------|------------|
+| Claude Sonnet 5.5 | $2 | $10 | $2.50 | $0.10 |
+| Claude Opus 5.5 | $4 | $20 | $5 | $0.20 |
 
-The stamp uses those two rates. Published cache reads on these two models are
-0.05x the base input price, and cache writes are higher. The adapter counts
-cache tokens inside `prompt_tokens`, so a cache hit is stamped at the base
-input rate. Batch pricing is not used.
+Optional policy keys per model: `usd_per_1m_cache_write` and
+`usd_per_1m_cache_read`. Official numbers above are from
+<https://docs.claude.com/en/docs/build-with-claude/prompt-caching>
+(Sonnet 5.5 write 1.25x input = 2.5, read 0.05x = 0.10; Opus 5.5 write 5,
+read 0.20). Do not put them in the box config from this change; the founder
+adds them. With those keys set, estimated cost is uncached x input + write x
+cache_write + read x cache_read + out x output. If a cache price is missing,
+read and write are priced at the full input rate so a cache hit never under-
+counts against the cap.
+
+`prompt_tokens` is still input + cache write + cache read. The OpenAI-shaped
+usage object also carries `prompt_tokens_details.cached_tokens`,
+`cache_read_input_tokens`, `cache_creation_input_tokens`, and
+`input_tokens_uncached`. The ledger stores the last three counts on
+`usage_events` (`cache_read_tokens`, `cache_write_tokens`,
+`input_tokens_uncached`). Response-cache `cache_hit` is unchanged. Batch
+pricing is not used.
+
+Default Anthropic breakpoints are off unless `OV_PROMPT_CACHE` is exactly
+`1`. Caller-sent `cache_control` is always forwarded. The adapter never
+sends a top-level `cache_control` (that would write the last, varying block).
 
 The one spend knob is `caps.callers.dms.daily_usd`, set to `20`. Both Claude
 models draw from that one daily ceiling. A rough day at these rates is about

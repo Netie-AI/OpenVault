@@ -56,6 +56,7 @@ from openmw.openvault.vault.route_policy import (
     SpendGuard,
     downgrade_of,
     requested_completions,
+    usage_cache_counts,
     usage_pair,
 )
 from openmw.openvault.vault.store import KeyRecord, KeyVault
@@ -129,6 +130,7 @@ async def _anthropic_hop_response(
     secret: str,
     hop_body: dict[str, Any],
     model: str,
+    trace: HopTrace | None = None,
 ) -> _HopResponse:
     """One Messages call. The key is revealed only inside the adapter header.
 
@@ -139,7 +141,9 @@ async def _anthropic_hop_response(
     def _key(bound: str = secret) -> str:
         return bound
 
-    status, body = await anthropic_messages.call(client, _key, hop_body, default_model=model)
+    status, body = await anthropic_messages.call(
+        client, _key, hop_body, default_model=model, trace=trace
+    )
     headers: dict[str, str] = {}
     err = body.get("error") if isinstance(body, dict) else None
     if isinstance(err, dict):
@@ -1115,9 +1119,15 @@ def _sse_stamp(
         usage = obj.get("usage")
         if isinstance(usage, dict):
             tokens_in, tokens_out = usage_pair(usage)
+            _uncached, cache_read, cache_write = usage_cache_counts(usage)
             out.update(
                 spend.stamps(
-                    provider=provider, model=model, tokens_in=tokens_in, tokens_out=tokens_out
+                    provider=provider,
+                    model=model,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cache_read=cache_read,
+                    cache_write=cache_write,
                 )
             )
             out = _with_output_cap(out, output_cap)
@@ -1435,7 +1445,9 @@ async def chat_completions(
                 started = time.perf_counter()
                 try:
                     if cand.provider == ANTHROPIC:
-                        resp = await _anthropic_hop_response(client, secret, hop_body, model)
+                        resp = await _anthropic_hop_response(
+                            client, secret, hop_body, model, trace=trace
+                        )
                     else:
                         resp = await client.post(url, headers=headers, json=hop_body)
                 except httpx.TimeoutException:
