@@ -3937,7 +3937,12 @@ def create_app(
             return JSONResponse(status_code=503, content=policy_invalid_body(exc))
         # An issued key is its own budget scope; only loopback names a service.
         caller_id = caller.api_key_id or (body.service_id or "").strip() or identity
-        spend = SpendGuard(policy=policy, ledger=state_usage, caller_id=caller_id)
+        spend = SpendGuard(
+            policy=policy,
+            ledger=state_usage,
+            caller_id=caller_id,
+            api_key_id=caller.api_key_id or "",
+        )
 
         def _record_usage(
             *,

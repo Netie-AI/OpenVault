@@ -1267,6 +1267,20 @@ def _ledger_attempt(
         log.warning("openvault_hop_attempt_ledger_failed", key_ref=key_id[:8])
 
 
+def _provider_denied(spend: SpendGuard | None, cand: ProxyCandidate, errors: list[str]) -> bool:
+    """True when the route policy closes this hop's provider to this caller.
+
+    Checked first: no breaker probe, no key read, no hold, no upstream call.
+    """
+    if spend is None:
+        return False
+    denied = spend.provider_block(cand.provider)
+    if denied is None:
+        return False
+    errors.append(f"{cand.label}: {denied.cap} refuses {cand.provider} for this caller")
+    return True
+
+
 def _note_budget_skip(
     vault: KeyVault,
     *,
@@ -1332,6 +1346,8 @@ async def chat_completions(
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
+            if _provider_denied(spend, cand, errors):
+                continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
                 errors.append(f"{cand.label}: key circuit open")
@@ -1656,6 +1672,8 @@ async def prepare_chat_stream(
     try:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
+            if _provider_denied(spend, cand, errors):
+                continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
                 errors.append(f"{cand.label}: key circuit open")
