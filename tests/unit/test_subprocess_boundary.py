@@ -20,9 +20,7 @@ def test_run_captured_timeout_kills_grandchild() -> None:
         marker_path = marker.name
 
     child_script = (
-        "import os, time; "
-        f"open({marker_path!r}, 'w').write(str(os.getpid())); "
-        "time.sleep(60)"
+        f"import os, time; open({marker_path!r}, 'w').write(str(os.getpid())); time.sleep(60)"
     )
     script = (
         "import subprocess, sys, time; "

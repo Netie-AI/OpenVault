@@ -74,7 +74,12 @@ def run_captured(
     returncode = proc.returncode if proc.returncode is not None else (-1 if timed_out else 0)
     if timed_out:
         log.debug("subprocess_timeout", argv=list(argv), timeout=timeout)
-        raise subprocess.TimeoutExpired(cmd=list(argv), timeout=timeout, output=stdout_b, stderr=stderr_b)
+        raise subprocess.TimeoutExpired(
+            cmd=list(argv),
+            timeout=timeout,
+            output=stdout_b,
+            stderr=stderr_b,
+        )
 
     if text:
         stdout_s = stdout_b.decode(errors="replace")
@@ -89,6 +94,11 @@ def run_captured(
         if text:
             assert isinstance(result.stdout, str)
             assert isinstance(result.stderr, str)
-            raise subprocess.CalledProcessError(returncode, list(argv), result.stdout, result.stderr)
+            raise subprocess.CalledProcessError(
+                returncode,
+                list(argv),
+                result.stdout,
+                result.stderr,
+            )
         raise subprocess.CalledProcessError(returncode, list(argv), stdout_b, stderr_b)
     return result

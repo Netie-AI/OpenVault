@@ -19,11 +19,7 @@ def test_run_cmd_timeout_kills_sleeper() -> None:
     with tempfile.NamedTemporaryFile(mode="w", delete=False) as marker:
         marker_path = marker.name
 
-    script = (
-        "import os, time; "
-        f"open({marker_path!r}, 'w').write(str(os.getpid())); "
-        "time.sleep(60)"
-    )
+    script = f"import os, time; open({marker_path!r}, 'w').write(str(os.getpid())); time.sleep(60)"
     try:
         code, _ = _run_cmd([sys.executable, "-u", "-c", script], timeout=0.2)
         assert code == -1
