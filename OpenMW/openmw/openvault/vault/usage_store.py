@@ -31,6 +31,11 @@ zero. Readers see the string ``cost_unknown``. Spend caps do not read
 ``token`` when the token-budget limiter refused the call, otherwise empty).
 An older database gains it on open. It is not a price and not a spend cap.
 
+``input_tokens_uncached``, ``cache_read_tokens``, and ``cache_write_tokens``
+are additive INTEGER columns on ``usage_events`` (NOT NULL DEFAULT 0). They
+store Anthropic usage counts only, never prompt text. An older database gains
+them on open. Response-cache ``cache_hit`` is unchanged.
+
 ``served_downgraded``, ``downgraded_from``, and ``downgraded_to`` are additive
 on both tables. They are empty unless a budget refusal was skipped and a later
 hop served. ``cost_status`` is additive on both tables. Older databases gain
@@ -168,6 +173,12 @@ class UsageEvent:
     ask_id: str = ""
     #: ``light`` | ``escalated`` | "" (heavy role named directly, or no ask).
     route_tier: str = ""
+    #: Anthropic uncached input tokens. 0 when the hop did not report a split.
+    input_tokens_uncached: int = 0
+    #: Anthropic cache-read tokens. 0 when none. Counts only, never prompt text.
+    cache_read_tokens: int = 0
+    #: Anthropic cache-write tokens. 0 when none.
+    cache_write_tokens: int = 0
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     created_at: float = field(default_factory=time.time)
 
@@ -209,6 +220,8 @@ class HopTrace:
     #: because the caller sent none. Echoed as ``X-OpenVault-Output-Cap``.
     output_cap_tokens: int | None = None
     output_cap_source: str = ""
+    #: Prompt-cache breakpoints past Anthropic's 4 that were dropped, in order.
+    cache_breakpoints_dropped: int = 0
 
     def note_attempt(self) -> None:
         self.attempts += 1
@@ -297,6 +310,9 @@ class UsageStore:
             _add_column(conn, "usage_events", "cost_status", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "ask_id", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "usage_events", "route_tier", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "usage_events", "input_tokens_uncached", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "usage_events", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_usage_key_time "
                 "ON usage_events(api_key_id, created_at)"
@@ -355,8 +371,9 @@ class UsageStore:
                 "model_requested, model_served, provider, vault_key_id, prompt_tokens, "
                 "completion_tokens, total_tokens, estimated, cache_hit, stream, status, "
                 "error_type, latency_ms, limited_by, served_downgraded, downgraded_from, "
-                "downgraded_to, cost_status, ask_id, route_tier) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "downgraded_to, cost_status, ask_id, route_tier, input_tokens_uncached, "
+                "cache_read_tokens, cache_write_tokens) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event.event_id,
                     event.created_at,
@@ -383,6 +400,9 @@ class UsageStore:
                     cost_status,
                     _ledger_text(event.ask_id),
                     _ledger_text(event.route_tier),
+                    int(event.input_tokens_uncached),
+                    int(event.cache_read_tokens),
+                    int(event.cache_write_tokens),
                 ),
             )
             conn.execute(
@@ -567,6 +587,9 @@ class UsageStore:
             "downgraded_to": str(row["downgraded_to"] or ""),
             "cost_status": str(row["cost_status"] or ""),
             "billable_tokens": 0 if row["cache_hit"] else int(row["total_tokens"]),
+            "input_tokens_uncached": int(row["input_tokens_uncached"] or 0),
+            "cache_read_tokens": int(row["cache_read_tokens"] or 0),
+            "cache_write_tokens": int(row["cache_write_tokens"] or 0),
         }
 
     def events(

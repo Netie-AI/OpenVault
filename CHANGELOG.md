@@ -2,6 +2,27 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-02 - Anthropic prompt cache: keep breakpoints, usage split, cache prices (Refs NL-67a)
+
+- The Messages adapter forwards caller `cache_control` (system message or text
+  part). Invalid values are typed 400 `openvault_anthropic_unsupported`. More
+  than 4 breakpoints keep the first 4. JSON-mode instruction is appended after
+  the last system breakpoint. No top-level `cache_control`.
+- `OV_PROMPT_CACHE=1` (exact digit; default off) adds one default breakpoint on
+  the last system block, or on a first user part marked `x-openvault-stable`.
+  Unset or any other value leaves a body with no caller marker byte-identical
+  to today.
+- Reply usage keeps `prompt_tokens` = input + cache write + cache read, and
+  adds `prompt_tokens_details.cached_tokens`, `cache_read_input_tokens`,
+  `cache_creation_input_tokens`, `input_tokens_uncached`. Ledger columns
+  `input_tokens_uncached`, `cache_read_tokens`, `cache_write_tokens` (DEFAULT 0,
+  migrated on open). Response-cache `cache_hit` is unchanged.
+- Optional model prices `usd_per_1m_cache_read` and `usd_per_1m_cache_write`.
+  Missing cache prices use the input rate (never under-count the cap). Shipped
+  `route_policy*.json` files are not edited; official Sonnet/Opus 5.5 cache
+  rates are documented in `docs/reference/freeroute-role-budget.md`.
+- Caps, keys, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are unchanged.
+
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 
 - Auth change, founder GO 2026-11-28 17:01 SGT; 1-hour objection window, earliest merge 18:01 SGT. Full tier.
