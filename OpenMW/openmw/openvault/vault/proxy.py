@@ -479,6 +479,21 @@ def _park_key_if_every_model_limited(
     )
 
 
+#: Top-level request fields OpenVault reads or a caller uses as a label, and no
+#: upstream chat API defines. ``schema`` is a caller's name for its response schema
+#: (DMS sends ``"schema": "QualifierVerifyReply"`` next to ``response_format``). A
+#: strict OpenAI-compatible upstream (NVIDIA) answers an unknown top-level field with
+#: HTTP 400, and a 400 ends the walk, so it must not leave the gateway. The real JSON
+#: schema travels in ``response_format`` and is forwarded unchanged.
+GATEWAY_ONLY_FIELDS: tuple[str, ...] = ("role", "service_id", "schema")
+
+
+def drop_gateway_fields(body: dict[str, Any]) -> None:
+    """Remove gateway-only fields in place before any upstream call."""
+    for name in GATEWAY_ONLY_FIELDS:
+        body.pop(name, None)
+
+
 def _non_retryable(
     trace: HopTrace,
     outcome: AttemptOutcome,
@@ -1182,9 +1197,8 @@ def _open_walk(
     """
     local_only = pop_local_only(work)
     strict = pop_strict(work)
-    # Gateway fields. The role arrives on the SpendGuard; neither goes upstream.
-    work.pop("role", None)
-    work.pop("service_id", None)
+    # Gateway fields. The role arrives on the SpendGuard; none goes upstream.
+    drop_gateway_fields(work)
     candidates, early = _collect_candidates(
         vault, fallback, work, tenant=tenant, local_only=local_only
     )
