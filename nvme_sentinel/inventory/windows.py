@@ -6,6 +6,7 @@ import json
 import subprocess
 
 from nvme_sentinel.inventory.models import InventoryDevice
+from nvme_sentinel.subprocess_boundary import run_captured
 
 _DEFAULT_LIST_TIMEOUT_S = 5.0
 
@@ -30,9 +31,8 @@ def list_windows_devices(*, timeout_s: float = _DEFAULT_LIST_TIMEOUT_S) -> list[
         "} | ConvertTo-Json -Compress"
     )
     try:
-        result = subprocess.run(
+        result = run_captured(
             ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True,
             text=True,
             timeout=timeout_s,
             check=False,

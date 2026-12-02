@@ -8,8 +8,10 @@ import subprocess
 from pathlib import Path
 
 from nvme_sentinel.inventory.models import InventoryDevice
+from nvme_sentinel.subprocess_boundary import run_captured
 
 _NVME_NS_RE = re.compile(r"^(nvme\d+)n\d+$")
+_DEFAULT_LIST_TIMEOUT_S = 15.0
 
 
 def _nvme_char_device(block_name: str) -> str | None:
@@ -22,20 +24,22 @@ def _nvme_char_device(block_name: str) -> str | None:
     return f"/dev/{block_name}"
 
 
-def list_linux_devices() -> list[InventoryDevice]:
+def list_linux_devices(*, timeout_s: float = _DEFAULT_LIST_TIMEOUT_S) -> list[InventoryDevice]:
     """Enumerate block devices with lsblk -J."""
-    result = subprocess.run(
-        [
-            "lsblk",
-            "-J",
-            "-o",
-            "NAME,SIZE,TYPE,MODEL,SERIAL,TRAN,ROTA,MOUNTPOINT",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        result = run_captured(
+            [
+                "lsblk",
+                "-J",
+                "-o",
+                "NAME,SIZE,TYPE,MODEL,SERIAL,TRAN,ROTA,MOUNTPOINT",
+            ],
+            timeout=timeout_s,
+            check=False,
+            text=True,
+        )
+    except subprocess.TimeoutExpired:
+        return _fallback_sysfs()
     if result.returncode != 0 or not result.stdout.strip():
         return _fallback_sysfs()
 
