@@ -2,6 +2,13 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-02 - Deploy image only
+
+- Image `ghcr.io/netie-ai/openvault`, tags `main` and the full commit SHA. CI builds it only after the existing jobs pass, then a smoke run waits until the image HEALTHCHECK is healthy. Push runs on a main-branch push. No prove-host redeploy.
+- `deploy/Dockerfile` is the custody API image. The root `Dockerfile` stays the nvme-sentinel test runner.
+- The process binds `127.0.0.1`. `OPENVAULT_ALLOW_PUBLIC_BIND` is not set. Vault data is the `OPENVAULT_HOME` volume `/var/lib/openvault` (uid 10001), not a layer in the image.
+- `INTERNAL_WRITERS_URL` and the `10.128.0.3` services allowlist are unchanged.
+
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 
 - Auth change, founder GO 2026-11-28 17:01 SGT; 1-hour objection window, earliest merge 18:01 SGT. Full tier.
