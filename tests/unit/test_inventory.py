@@ -12,6 +12,14 @@ from nvme_sentinel.inventory.linux import list_linux_devices
 from nvme_sentinel.inventory.windows import list_windows_devices
 
 
+def _disable_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force the PowerShell path. On win32 an empty native result falls back."""
+    monkeypatch.setattr(
+        "nvme_sentinel.inventory.windows.list_windows_devices_native",
+        lambda: [],
+    )
+
+
 def test_list_linux_devices_parses_lsblk(monkeypatch: pytest.MonkeyPatch) -> None:
     lsblk_json = {
         "blockdevices": [
@@ -64,6 +72,7 @@ def test_list_windows_devices_parses_powershell(monkeypatch: pytest.MonkeyPatch)
         "nvme_sentinel.inventory.windows.subprocess.run",
         lambda *a, **k: FakeResult(),
     )
+    _disable_native(monkeypatch)
     devices = list_windows_devices()
     assert len(devices) == 1
     assert devices[0].device_path == r"\\.\PhysicalDrive0"
@@ -85,6 +94,7 @@ def test_list_windows_devices_passes_timeout(monkeypatch: pytest.MonkeyPatch) ->
         return FakeResult()
 
     monkeypatch.setattr("nvme_sentinel.inventory.windows.subprocess.run", fake_run)
+    _disable_native(monkeypatch)
     list_windows_devices(timeout_s=4.5)
     assert seen["timeout"] == 4.5
 
@@ -100,6 +110,7 @@ def test_list_windows_devices_timeout_returns_empty(monkeypatch: pytest.MonkeyPa
         )
 
     monkeypatch.setattr("nvme_sentinel.inventory.windows.subprocess.run", fake_run)
+    _disable_native(monkeypatch)
     assert list_windows_devices(timeout_s=1.0) == []
 
 
