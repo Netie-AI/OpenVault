@@ -81,7 +81,9 @@ _ASK_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 OPT_IN_ROLES: tuple[str, ...] = ("escalate",)
 ALL_ROLES: tuple[str, ...] = ROUTE_ROLES + OPT_IN_ROLES
 #: Providers that are paid by nature. A policy may not mark one free.
-PAID_ONLY_PROVIDERS: tuple[str, ...] = ("anthropic",)
+#: ``deepseek`` (F-TBD-105): a measurement-only vault may route to it, and a free
+#: mark there would skip the caller's USD/day cap.
+PAID_ONLY_PROVIDERS: tuple[str, ...] = ("anthropic", "deepseek")
 POLICY_ENV = "OPENVAULT_ROUTE_POLICY"
 DEFAULT_POLICY_PATH = Path(__file__).with_name("route_policy.json")
 
