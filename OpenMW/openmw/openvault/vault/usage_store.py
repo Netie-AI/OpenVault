@@ -205,6 +205,10 @@ class HopTrace:
     #: COST-ROUTER-01: echoed as ``X-OV-Route-Tier`` / ``X-OV-Ask-Id``.
     route_tier: str = ""
     ask_id: str = ""
+    #: OV-CAP-STAMP-01: the output cap OpenVault wrote into the served hop
+    #: because the caller sent none. Echoed as ``X-OpenVault-Output-Cap``.
+    output_cap_tokens: int | None = None
+    output_cap_source: str = ""
 
     def note_attempt(self) -> None:
         self.attempts += 1
@@ -216,6 +220,10 @@ class HopTrace:
         self.model_served = model
         self.vault_key_id = vault_key_id
         self.served_local = served_local
+
+    def note_output_cap(self, cap: dict[str, Any] | None) -> None:
+        self.output_cap_tokens = int(cap["tokens"]) if cap else None
+        self.output_cap_source = str(cap["source"]) if cap else ""
 
     def note_downgrade(self, *, downgraded_from: str, downgraded_to: str) -> None:
         self.served_downgraded = True
