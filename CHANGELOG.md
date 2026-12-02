@@ -23,6 +23,11 @@ Append-only. Never edited, only added to. Newest first.
   rates are documented in `docs/reference/freeroute-role-budget.md`.
 - Caps, keys, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are unchanged.
 
+## 2026-12-02 - Services allowlist rejects prefix length 0
+
+- `OPENVAULT_DEFAULT_SERVICES_ALLOW` and `OPENVAULT_SERVICES_ALLOW` reject prefix length 0 (`0.0.0.0/0`, `::/0`, and a host written as `/0`). Those entries are not applied.
+- A malformed default override keeps `10.128.0.3` and does not apply `OPENVAULT_SERVICES_ALLOW` extras. Loopback is unchanged. Founder 1-hour objection window before merge.
+
 ## 2026-12-02 - Deploy image only
 
 - Image `ghcr.io/netie-ai/openvault`, tags `main` and the full commit SHA. CI builds it only after the existing jobs pass, then a smoke run waits until the image HEALTHCHECK is healthy. Push runs on a main-branch push. No prove-host redeploy.

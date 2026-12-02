@@ -97,6 +97,35 @@ def test_default_services_allow_malformed_is_rejected(
     monkeypatch.setenv("OPENVAULT_SERVICES_ALLOW", "10.20.0.8")
     with pytest.raises(ServicesAllowError, match="malformed"):
         _resolved_default_services_allow()
-    assert _host_in_services_allow("10.128.0.3") is False
+    # Fail closed: the built-in peer stays, and the extras are not applied.
+    assert _host_in_services_allow("10.128.0.3") is True
     assert _host_in_services_allow("10.20.0.8") is False
+    assert _host_in_services_allow("8.8.8.8") is False
     assert _host_in_services_allow("127.0.0.1") is True
+
+
+@pytest.mark.parametrize("value", ["0.0.0.0/0", "::/0", "10.128.0.3/0"])
+def test_default_services_allow_prefixlen_zero_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setenv("OPENVAULT_DEFAULT_SERVICES_ALLOW", value)
+    monkeypatch.setenv("OPENVAULT_SERVICES_ALLOW", "10.20.0.8")
+    with pytest.raises(ServicesAllowError, match="malformed"):
+        _resolved_default_services_allow()
+    assert _host_in_services_allow("10.128.0.3") is True
+    assert _host_in_services_allow("10.20.0.8") is False
+    assert _host_in_services_allow("8.8.8.8") is False
+    assert _host_in_services_allow("2001:db8::1") is False
+
+
+@pytest.mark.parametrize("value", ["0.0.0.0/0", "::/0", "10.128.0.3/0"])
+def test_services_allow_extra_prefixlen_zero_is_not_applied(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.delenv("OPENVAULT_DEFAULT_SERVICES_ALLOW", raising=False)
+    monkeypatch.setenv("OPENVAULT_SERVICES_ALLOW", f"{value},10.20.0.8")
+    assert _resolved_default_services_allow() == ("10.128.0.3",)
+    assert _host_in_services_allow("10.128.0.3") is True
+    assert _host_in_services_allow("10.20.0.8") is True
+    assert _host_in_services_allow("8.8.8.8") is False
+    assert _host_in_services_allow("2001:db8::1") is False
