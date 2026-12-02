@@ -17,7 +17,7 @@ Three rules the gateway relies on:
   USD cap. Requests without ``role`` keep today's pool walk; any cap that
   applies to them is still enforced.
 * **A cap that would be exceeded refuses.** It never walks on to a paid model
-  to find room. Spend is the sum of ``usage_events.est_cost_usd`` in keys.db
+  to find room. Spend is the sum of ``route_spend.est_cost_usd`` in keys.db
   plus what other in-flight requests in this process have reserved.
 """
 
@@ -73,6 +73,9 @@ class ModelPrice:
     free: bool
     usd_per_1m_in: float | None = None
     usd_per_1m_out: float | None = None
+    #: Input tokens one image part may bill on this model. A capped paid hop
+    #: reserves this per image; without it, image input there is refused.
+    image_tokens: int | None = None
 
     def cost(self, tokens_in: int, tokens_out: int) -> float | None:
         """USD for this many tokens. None when a paid model has no price."""
@@ -189,6 +192,9 @@ def _parse_models(raw: Any, where: str) -> list[tuple[str, ModelPrice]]:
                     ),
                     usd_per_1m_out=_non_negative(
                         entry.get("usd_per_1m_out"), f"{where}.models.{pattern}.usd_per_1m_out"
+                    ),
+                    image_tokens=_positive_int(
+                        entry.get("image_tokens"), f"{where}.models.{pattern}.image_tokens"
                     ),
                 ),
             )
@@ -323,7 +329,7 @@ class BudgetBlock:
     #: ``key`` | ``caller`` | ``request`` (tokens or completions) | ``paid_default``
     scope: str
     #: ``daily_usd`` | ``monthly_usd`` | ``max_tokens_per_request`` | ``completions`` |
-    #: ``paid_requires_cap``
+    #: ``image_tokens`` | ``paid_requires_cap``
     limit_name: str
     limit: float | int
     spent: float | int | None
@@ -350,6 +356,11 @@ class BudgetBlock:
                 f"{self.provider}/{self.model} is a capped paid model; n and best_of must each "
                 f"be a whole number from 1 to {self.limit} so the reservation can cover them"
             )
+        if self.scope == "request" and self.limit_name == "image_tokens":
+            return (
+                f"{self.provider}/{self.model} is a capped paid model with no image_tokens in "
+                f"the route policy, so {self.requested} image part(s) cannot be reserved"
+            )
         if self.scope == "request":
             return f"request asks for {self.requested} output tokens; the cap is {self.limit}"
         if self.requested is None:
@@ -361,6 +372,14 @@ class BudgetBlock:
             f"{self.cap} is {self.limit} USD; {self.spent} spent, "
             f"this request needs ~{self.requested}"
         )
+
+    @property
+    def unit(self) -> str:
+        if self.limit_name == "completions":
+            return "completions"
+        if self.limit_name == "image_tokens":
+            return "images"
+        return "tokens" if self.scope == "request" else "usd"
 
     def to_body(self) -> dict[str, Any]:
         return {
@@ -376,13 +395,7 @@ class BudgetBlock:
                     "limit": self.limit,
                     "spent": self.spent,
                     "requested": self.requested,
-                    "unit": (
-                        "completions"
-                        if self.limit_name == "completions"
-                        else "tokens"
-                        if self.scope == "request"
-                        else "usd"
-                    ),
+                    "unit": self.unit,
                     "provider": self.provider or None,
                     "model": self.model or None,
                 },

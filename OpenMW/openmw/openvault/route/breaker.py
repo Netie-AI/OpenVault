@@ -3,6 +3,8 @@
 The chat proxy registers one breaker per vault key. A local hop, which has
 no vault key, keeps the provider name. Only HTTP 408/500/502/503/504 trip
 the breaker; connection-scoped 429 rate limits stay outside this layer.
+A HALF_OPEN probe that gets no verdict gives its slot back
+(``release_probe_slot``).
 """
 
 from __future__ import annotations
@@ -236,6 +238,18 @@ class CircuitBreaker:
             self.half_open_allowed -= 1
             return True
         return self.state in (STATE_CLOSED, STATE_DEGRADED)
+
+    def release_probe_slot(self) -> None:
+        """Give back a HALF_OPEN slot whose probe ended without a verdict.
+
+        A 429, a skip before the send, or a cancelled request records neither
+        success nor failure. Without this the slot stays used, ``can_execute``
+        stays False, and the key is out until a manual reset or a restart.
+        """
+        if self.state != STATE_HALF_OPEN:
+            return
+        if self.half_open_allowed < self.profile.half_open_requests:
+            self.half_open_allowed += 1
 
 
 _registry: dict[str, CircuitBreaker] = {}

@@ -58,6 +58,17 @@ def _body_says_model_unavailable(error_text: str | None) -> bool:
     return "model" in lower and "no longer available" in lower
 
 
+#: Groq's 400 codes for a generation the model got wrong (a malformed tool call,
+#: JSON that fails ``response_format``). The body carries ``failed_generation``.
+_OUTPUT_FAILED_SIGNALS = ("tool_use_failed", "json_validate_failed", "failed_generation")
+
+
+def _body_says_output_failed(error_text: str | None) -> bool:
+    """True when a 400 is this model's bad output, not the caller's bad request."""
+    lower = str(error_text or "").lower()
+    return any(signal in lower for signal in _OUTPUT_FAILED_SIGNALS)
+
+
 def _is_model_unavailable(status: int, error_text: str | None) -> bool:
     """404 always. 400/422 only when the body names a dead model."""
     if status == 404:
@@ -106,6 +117,19 @@ def classify_attempt(
             reason="transport_error",
             counts_as_hard_fail=True,
             trip_provider_breaker=True,
+        )
+
+    # Checked before the text signals below: ``failed_generation`` holds model
+    # output, and words in it must not read as a quota or auth failure.
+    if status == 400 and _body_says_output_failed(error_text):
+        return AttemptOutcome(
+            attempt_class="model_unavailable",
+            candidate="eject_for_job",
+            job="continue_chain",
+            cooldown_ms=0,
+            reason="model_output_failed",
+            counts_as_hard_fail=False,
+            trip_provider_breaker=False,
         )
 
     decision = check_fallback_error(status, error_text, headers=headers)
