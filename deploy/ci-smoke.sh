@@ -53,6 +53,8 @@ import urllib.request
 
 assert os.environ.get("OPENVAULT_ALLOW_PUBLIC_BIND") in (None, "")
 assert os.environ["OPENVAULT_HOME"] == "/var/lib/openvault"
+assert os.getuid() == 1200
+assert os.getgid() == 1200
 port = os.environ.get("OPENVAULT_API_PORT") or "5000"
 url = "http://127.0.0.1:%s/api/healthz" % port
 payload = json.loads(urllib.request.urlopen(url, timeout=4).read())

@@ -27,8 +27,8 @@ Append-only. Never edited, only added to. Newest first.
 
 - Image `ghcr.io/netie-ai/openvault`, tags `main` and the full commit SHA. CI builds it only after the existing jobs pass, then a smoke run waits until the image HEALTHCHECK is healthy. Push runs on a main-branch push. No prove-host redeploy.
 - `deploy/Dockerfile` is the custody API image. The root `Dockerfile` stays the nvme-sentinel test runner.
-- The process binds `127.0.0.1`. `OPENVAULT_ALLOW_PUBLIC_BIND` is not set. Vault data is the `OPENVAULT_HOME` volume `/var/lib/openvault` (uid 10001), not a layer in the image.
-- `INTERNAL_WRITERS_URL` and the `10.128.0.3` services allowlist are unchanged.
+- The process binds `127.0.0.1:5000`. `OPENVAULT_ALLOW_PUBLIC_BIND` is not set. Vault data is the `OPENVAULT_HOME` volume `/var/lib/openvault` (uid/gid 1200), not a layer in the image.
+- `INTERNAL_WRITERS_URL` and `OPENVAULT_DEFAULT_SERVICES_ALLOW` override the writers URL and the default prove allowlist. Unset, those stay `http://35.253.229.206:8080` and `10.128.0.3`. A malformed URL or CIDR is rejected and is not applied. `OPENVAULT_SERVICES_ALLOW` still only adds extra peers.
 
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 
