@@ -92,6 +92,10 @@ BUDGET_EXCEEDED = "budget_exceeded"
 COST_UNKNOWN = "cost_unknown"
 BUDGET_ERROR_TYPE = "openvault_budget_exceeded"
 UNKNOWN_ROLE_TYPE = "openvault_unknown_role"
+PROVIDER_RESTRICTED_TYPE = "openvault_provider_restricted"
+PROVIDER_RESTRICTED = "provider_restricted"
+#: ``BudgetBlock.scope`` for a provider this caller may not use at all.
+PROVIDER_ACCESS_SCOPE = "provider_access"
 ROLE_CONFLICT_TYPE = "openvault_role_conflict"
 POLICY_INVALID_TYPE = "openvault_route_policy_invalid"
 
@@ -184,6 +188,21 @@ class RoutePolicy:
     sources: tuple[str, ...] = ()
     #: ``caps.ask_usd``: per-ask ceiling for every caller (COST-ROUTER-01).
     ask_usd: float | None = None
+    #: ``provider_access``: provider -> issued OpenVault key ids that may use it.
+    #: A provider listed here is closed to every other caller, loopback
+    #: services included. A provider not listed is open, as before.
+    provider_access: dict[str, frozenset[str]] = field(default_factory=dict)
+
+    def provider_allowed(self, provider: str, api_key_id: str) -> bool:
+        """True unless ``provider`` is restricted and this key is not on its list.
+
+        Only an issued key id counts. A loopback ``service_id`` is the caller's
+        own claim, so it never unlocks a restricted provider.
+        """
+        allowed = self.provider_access.get(provider)
+        if allowed is None:
+            return True
+        return bool(api_key_id) and api_key_id in allowed
 
     def price_for(self, provider: str, model: str) -> ModelPrice:
         name = f"{provider}/{model}"
@@ -300,6 +319,20 @@ def _parse_cap_map(raw: Any, where: str) -> dict[str, SpendCap]:
     return {str(ident): _parse_cap(cap, f"{where}.{ident}") for ident, cap in raw.items()}
 
 
+def _parse_provider_access(raw: Any, where: str) -> dict[str, frozenset[str]]:
+    """``{"anthropic": ["<key id>", ...]}``. An empty list closes the provider to all."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    out: dict[str, frozenset[str]] = {}
+    for provider, ids in raw.items():
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i.strip() for i in ids):
+            raise RoutePolicyError(f"{where}.{provider} must be a list of OpenVault key ids")
+        out[str(provider).strip().lower()] = frozenset(i.strip() for i in ids)
+    return out
+
+
 def _read_layer(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -325,10 +358,14 @@ def load_route_policy() -> RoutePolicy:
     caller_caps: dict[str, SpendCap] = {}
     max_tokens: int | None = None
     ask_usd: float | None = None
+    provider_access: dict[str, frozenset[str]] = {}
     for path in paths:
         layer = _read_layer(path)
         where = path.name
         roles.update(_parse_roles(layer.get("roles"), where))
+        provider_access.update(
+            _parse_provider_access(layer.get("provider_access"), f"{where}.provider_access")
+        )
         models = _parse_models(layer.get("models"), where) + models
         caps = layer.get("caps")
         if caps is None:
@@ -351,6 +388,7 @@ def load_route_policy() -> RoutePolicy:
         max_tokens_per_request=max_tokens,
         sources=tuple(str(p) for p in paths),
         ask_usd=ask_usd,
+        provider_access=provider_access,
     )
     _refuse_free_paid_providers(policy)
     return policy
@@ -597,11 +635,16 @@ class BudgetBlock:
 
     @property
     def cap(self) -> str:
-        if self.scope == "paid_default":
-            return "paid_default"
+        if self.scope in ("paid_default", PROVIDER_ACCESS_SCOPE):
+            return self.scope
         return f"{self.scope}.{self.limit_name}"
 
     def message(self) -> str:
+        if self.scope == PROVIDER_ACCESS_SCOPE:
+            return (
+                f"{self.provider} is restricted by the route policy to listed OpenVault "
+                "keys, and this caller is not one of them"
+            )
         if self.scope == "paid_default":
             return (
                 f"{self.provider}/{self.model} is a paid model and no USD cap is set for "
@@ -631,6 +674,8 @@ class BudgetBlock:
 
     @property
     def error_type(self) -> str:
+        if self.scope == PROVIDER_ACCESS_SCOPE:
+            return PROVIDER_RESTRICTED_TYPE
         return ASK_BUDGET_ERROR_TYPE if self.scope == ASK_SCOPE else BUDGET_ERROR_TYPE
 
     def to_body(self) -> dict[str, Any]:
@@ -638,7 +683,9 @@ class BudgetBlock:
             "error": {
                 "message": self.message(),
                 "type": self.error_type,
-                "reason": BUDGET_EXCEEDED,
+                "reason": (
+                    PROVIDER_RESTRICTED if self.scope == PROVIDER_ACCESS_SCOPE else BUDGET_EXCEEDED
+                ),
                 "cap": self.cap,
                 "cap_detail": {
                     "scope": self.scope,
@@ -667,7 +714,7 @@ class BudgetBlock:
 
 def block_is_unpriced(block: BudgetBlock) -> bool:
     """True when the refusal is a missing price, not a token or completion count."""
-    return block.requested is None and block.scope != "request"
+    return block.requested is None and block.scope not in ("request", PROVIDER_ACCESS_SCOPE)
 
 
 def hop_label(provider: str, model: str) -> str:
@@ -752,6 +799,9 @@ class SpendGuard:
     #: Credential-bound for issued keys (the key id); ``service_id`` for loopback.
     caller_id: str
     route_role: str | None = None
+    #: The issued key that authenticated this request, or "" for loopback. Only
+    #: this unlocks a ``provider_access`` provider; ``caller_id`` can be claimed.
+    api_key_id: str = ""
     clock: Callable[[], float] = time.time
     #: COST-ROUTER-01. Set only when ``OV_ASK_BUDGET=1`` and the caller named an ask.
     ask: AskScope | None = None
@@ -801,6 +851,29 @@ class SpendGuard:
             return self.ledger.spend_usd(vault_key_id=ident, since=since)
         return self.ledger.spend_usd(service_id=ident, since=since)
 
+    def provider_block(self, provider: str, model: str = "") -> BudgetBlock | None:
+        """Refuse a provider this caller may not use, before any key or hold.
+
+        Recorded once per provider, so the 402 names it when nothing else serves.
+        """
+        if self.policy.provider_allowed(provider, self.api_key_id):
+            return None
+        for block in self.blocks:
+            if block.scope == PROVIDER_ACCESS_SCOPE and block.provider == provider:
+                return block
+        block = BudgetBlock(
+            scope=PROVIDER_ACCESS_SCOPE,
+            limit_name="caller_not_listed",
+            limit=0,
+            spent=None,
+            requested=None,
+            cap_id=self.caller_id,
+            provider=provider,
+            model=model,
+        )
+        self.blocks.append(block)
+        return block
+
     @property
     def holding(self) -> bool:
         """True while this guard holds a reservation for a capped paid hop."""
@@ -827,6 +900,9 @@ class SpendGuard:
         paid hop because the spend could not be bounded.
         """
         self.release()
+        denied = self.provider_block(provider, model)
+        if denied is not None:
+            return denied
         price = self.policy.price_for(provider, model)
         if price.free:
             return None
@@ -1113,6 +1189,8 @@ __all__ = [
     "PAID_ONLY_PROVIDERS",
     "POLICY_ENV",
     "POLICY_INVALID_TYPE",
+    "PROVIDER_ACCESS_SCOPE",
+    "PROVIDER_RESTRICTED_TYPE",
     "RETRY_HEAVIER",
     "ROLE_CONFLICT_TYPE",
     "ROUTE_ROLES",
