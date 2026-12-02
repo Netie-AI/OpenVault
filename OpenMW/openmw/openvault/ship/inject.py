@@ -12,7 +12,7 @@ systemd escaper is for SSH/unit hosts that write ``Environment=`` lines.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -131,6 +131,11 @@ def _normalize_refs(refs: Sequence[ShipEnvRef | Mapping[str, Any]]) -> list[Ship
     return out
 
 
+def _may_ship_key(record: KeyRecord) -> bool:
+    """Only the operator's own pooled rows, never a tenant or account-bound row."""
+    return record.custody == "pooled" and record.account_id is None
+
+
 def resolve_ship_env(
     refs: Sequence[ShipEnvRef | Mapping[str, Any]],
     *,
@@ -165,6 +170,15 @@ def resolve_ship_env(
                 if record.lifecycle != "active":
                     raise InjectError(
                         f"{ref.env_name}: key_id {ref.key_id} is {record.lifecycle}, not active"
+                    )
+                if not _may_ship_key(record):
+                    # DR-0009: a tenant row or an account-bound row is somebody
+                    # else's credential. A deploy has no account, so neither can
+                    # be decrypted into its env, even when named by id.
+                    raise InjectError(
+                        f"{ref.env_name}: key_id {ref.key_id} is not an operator-pooled key "
+                        "(tenant and account-bound keys never ship)",
+                        status_code=403,
                     )
                 plaintext = vault.get_secret(ref.key_id)
                 if plaintext is None:
@@ -230,6 +244,35 @@ HOST_ENV_LABELS = frozenset(
     }
 )
 
+#: The host labels each remote target reads. A deploy decrypts only its own
+#: target's rows, so a Cloudflare deploy never opens the FTP password.
+HOST_ENV_LABELS_BY_TARGET: dict[str, frozenset[str]] = {
+    "cloudflare_pages": frozenset(
+        {"CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"}
+    ),
+    "netlify": frozenset({"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID"}),
+    "coolify": frozenset({"COOLIFY_URL", "COOLIFY_TOKEN", "COOLIFY_APP_UUID"}),
+    "spaceship_ftp": frozenset(
+        {
+            "SPACESHIP_FTP_HOST",
+            "SPACESHIP_FTP_USER",
+            "SPACESHIP_FTP_PASS",
+            "SPACESHIP_FTP_DIR",
+            "SPACESHIP_PUBLIC_URL",
+            "SPACESHIP_FTP_ENV_DIR",
+        }
+    ),
+    "vps_ssh": frozenset(
+        {"OPENVAULT_VPS_USER", "OPENVAULT_VPS_PORT", "OPENVAULT_VPS_KEY", "OPENVAULT_VPS_REPLICAS"}
+    ),
+}
+
+#: Host labels whose value is a credential. The others (account id, site id,
+#: URLs, user, port) are identifiers and are not redacted from logs.
+HOST_SECRET_LABELS = frozenset(
+    {"CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "NETLIFY_AUTH_TOKEN", "COOLIFY_TOKEN", "SPACESHIP_FTP_PASS"}
+)
+
 
 def _is_host_credential_row(key: KeyRecord) -> bool:
     """Whether a row may supply a ship host credential.
@@ -255,6 +298,7 @@ def vault_host_env(
     vault: KeyVault,
     *,
     on_decrypt: Callable[[str, str], None] | None = None,
+    labels: Iterable[str] | None = None,
 ) -> dict[str, str]:
     """Copy host credentials out of the vault by label. Empty when sealed.
 
@@ -270,15 +314,19 @@ def vault_host_env(
     caller owns the secret-audit writer (it lives in app.py), so this module
     takes a callback rather than importing it.
 
+    ``labels`` narrows the decrypt to one target's labels
+    (``HOST_ENV_LABELS_BY_TARGET``). ``None`` keeps every host label.
+
     Values are plaintext for the deploy call only. Callers must scrub them
     from any response and must not call this for a target that never leaves
     the machine. This function does not log them.
     """
     if vault.seal.is_sealed:
         return {}
+    wanted = HOST_ENV_LABELS if labels is None else HOST_ENV_LABELS & frozenset(labels)
     chosen: dict[str, KeyRecord] = {}
     for key in vault.list_keys():
-        if not _is_host_credential_row(key):
+        if not _is_host_credential_row(key) or key.label not in wanted:
             continue
         best = chosen.get(key.label)
         if best is None or (key.created_at, key.id) > (best.created_at, best.id):

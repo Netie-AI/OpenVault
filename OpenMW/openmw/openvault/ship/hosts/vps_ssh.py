@@ -839,7 +839,8 @@ class VpsSshAdapter:
             f"cp -r {shlex.quote(built)} {shlex.quote(release)}\n"
             f"ln -sfn {shlex.quote(release)} {shlex.quote(plan.remote_dir + '/current')}\n"
             f"chmod -R a+rX {shlex.quote(release)}\n"
-            # Keep the last three releases so a rollback is a symlink flip.
+            # Keep the last three releases on the box. Nothing flips back to
+            # them automatically; there is no rollback path yet.
             f"ls -1dt {shlex.quote(plan.remote_dir + '/releases')}/* | tail -n +4 | "
             "xargs -r rm -rf"
         )
@@ -946,7 +947,15 @@ class VpsSshAdapter:
 
         live, url, detail = self._verify_public(plan)
         if not live:
-            return DeployResult(ok=False, deployment_ref=image, detail=detail, log=build.tail(2000))
+            # The new colour is running with the env file, even though the
+            # public check failed, so the env did reach the app.
+            return DeployResult(
+                ok=False,
+                deployment_ref=image,
+                detail=detail,
+                log=build.tail(2000),
+                env_delivered=sorted(env.keys()),
+            )
 
         # Only now is the old colour dead. Images are pruned to the last few so
         # the box does not fill up with tags nobody will roll back to.
@@ -974,6 +983,7 @@ class VpsSshAdapter:
                 f"{which}, zero-downtime swap onto the {colour} slot ({detail})"
             ),
             log=build.tail(2000),
+            env_delivered=sorted(env.keys()),
         )
 
     # -- domain ------------------------------------------------------------

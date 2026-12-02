@@ -42,6 +42,9 @@ class DeployResult:
     detail: str = ""
     #: Raw provider log, for the terminal pane. Never rendered as the summary.
     log: str = ""
+    #: App env names the host actually received. Names only, never values.
+    #: Empty means nothing reached the app, whatever the caller passed in.
+    env_delivered: list[str] = field(default_factory=list)
 
 
 @dataclass
