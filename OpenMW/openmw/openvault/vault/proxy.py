@@ -1052,19 +1052,62 @@ def _admit_hop(
     return blocked
 
 
+def _output_cap_written(
+    caller: dict[str, Any],
+    before_admit: int | None,
+    hop_body: dict[str, Any],
+    decision: BudgetDecision,
+    provider: str,
+) -> dict[str, Any] | None:
+    """The output cap OpenVault wrote into this hop, or None (OV-CAP-STAMP-01).
+
+    A reply cut at OpenVault's cap ends ``finish_reason=length`` exactly like
+    a model limit. The stamp names the budget so the caller can tell them
+    apart. None when the caller sent its own cap, or nothing bounds the hop.
+    """
+    if resolve_requested_budget(caller)[0] is not None:
+        return None
+    tokens = resolve_requested_budget(hop_body)[0]
+    if tokens is None:
+        if provider != ANTHROPIC:
+            return None
+        # The Messages API needs max_tokens; the translation writes its default.
+        return {"tokens": anthropic_messages.DEFAULT_MAX_TOKENS, "source": "default"}
+    if before_admit is None:
+        source = "default"  # the spend hold's DEFAULT_MAX_OUTPUT_TOKENS
+    elif decision.raised_to is not None:
+        source = "reasoning_floor"
+    else:
+        source = "operator"  # OPENVAULT_MAX_OUTPUT_TOKENS or the route policy cap
+    return {"tokens": tokens, "source": source}
+
+
+def _with_output_cap(payload: dict[str, Any], cap: dict[str, Any] | None) -> dict[str, Any]:
+    if cap is None:
+        return payload
+    ov = payload.get("openvault")
+    return {**payload, "openvault": {**(ov if isinstance(ov, dict) else {}), "output_cap": cap}}
+
+
 def _sse_stamp(
     spend: SpendGuard | None,
     provider: str,
     model: str,
     extra: dict[str, Any] | None = None,
+    output_cap: dict[str, Any] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]] | None:
     """Model and provider on every chunk; tokens and cost on the usage chunk.
 
     ``extra`` is the downgrade stamp, present on every chunk when this response
-    served only after a budget refusal.
+    served only after a budget refusal. ``output_cap`` goes on the usage chunk
+    when OpenVault wrote the hop's output cap.
     """
     if spend is None:
-        return None
+        if output_cap is None:
+            return None
+        return lambda obj: (
+            _with_output_cap({}, output_cap) if isinstance(obj.get("usage"), dict) else {}
+        )
     added = dict(extra or {})
 
     def stamp(obj: dict[str, Any]) -> dict[str, Any]:
@@ -1077,6 +1120,7 @@ def _sse_stamp(
                     provider=provider, model=model, tokens_in=tokens_in, tokens_out=tokens_out
                 )
             )
+            out = _with_output_cap(out, output_cap)
         return out
 
     return stamp
@@ -1370,6 +1414,7 @@ async def chat_completions(
                     errors.append(f"{cand.label}: {decision.refusal}")
                     continue
                 hop_body = decision.body
+                before_admit = resolve_requested_budget(hop_body)[0]
                 blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
                 if blocked is not None:
                     other_skips += 1
@@ -1479,7 +1524,9 @@ async def chat_completions(
                         payload: dict[str, Any] | str = resp.json()
                     except Exception:
                         payload = {"raw": resp.text}
-                    stamped = _stamp_served(payload, cand, model)
+                    cap = _output_cap_written(work, before_admit, hop_body, decision, cand.provider)
+                    trace.note_output_cap(cap)
+                    stamped = _with_output_cap(_stamp_served(payload, cand, model), cap)
                     return status_code, _with_downgrade(
                         trace, spend, stamped, provider=cand.provider, model=model
                     )
@@ -1693,6 +1740,7 @@ async def prepare_chat_stream(
                     continue
                 hop_payload = decision.body
                 hop_payload["stream"] = True
+                before_admit = resolve_requested_budget(hop_payload)[0]
                 blocked = _admit_hop(spend, cand, model, hop_payload, prompt_estimate, stream=True)
                 if blocked is not None:
                     other_skips += 1
@@ -1835,7 +1883,11 @@ async def prepare_chat_stream(
                     trace, spend, {}, provider=served_provider, model=served_model
                 )
 
-                stamp = _sse_stamp(spend, served_provider, served_model, downgrade)
+                cap = _output_cap_written(
+                    payload, before_admit, hop_payload, decision, served_provider
+                )
+                trace.note_output_cap(cap)
+                stamp = _sse_stamp(spend, served_provider, served_model, downgrade, cap)
 
                 async def _byte_iter(
                     response: httpx.Response = resp,

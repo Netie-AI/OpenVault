@@ -52,6 +52,7 @@ SERVED_LOCAL_HEADER = "X-OpenVault-Served-Local"
 SERVED_DOWNGRADED_HEADER = "X-OpenVault-Served-Downgraded"
 DOWNGRADED_FROM_HEADER = "X-OpenVault-Downgraded-From"
 DOWNGRADED_TO_HEADER = "X-OpenVault-Downgraded-To"
+OUTPUT_CAP_HEADER = "X-OpenVault-Output-Cap"
 
 LOCAL_PLACEHOLDER_SECRET = "local"
 
@@ -186,6 +187,13 @@ def downgrade_response_headers(
         DOWNGRADED_FROM_HEADER: downgraded_from,
         DOWNGRADED_TO_HEADER: downgraded_to,
     }
+
+
+def output_cap_headers(*, tokens: int | None, source: str) -> dict[str, str]:
+    """Present only when OpenVault wrote the served hop's output cap."""
+    if tokens is None:
+        return {}
+    return {OUTPUT_CAP_HEADER: f"{tokens}; source={source}"}
 
 
 def attach_served_fields(

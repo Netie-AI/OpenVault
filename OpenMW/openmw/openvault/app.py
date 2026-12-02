@@ -153,7 +153,11 @@ from openmw.openvault.vault.http_guard import (
     dev_docs_enabled,
     install_lease_access_filter,
 )
-from openmw.openvault.vault.local_hop import downgrade_response_headers, served_response_headers
+from openmw.openvault.vault.local_hop import (
+    downgrade_response_headers,
+    output_cap_headers,
+    served_response_headers,
+)
 from openmw.openvault.vault.migrate_passwords import (
     migrate_site_password_keys,
     site_password_candidates,
@@ -4290,6 +4294,7 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
             downgraded_from=trace.downgraded_from,
             downgraded_to=trace.downgraded_to,
         ),
+        **output_cap_headers(tokens=trace.output_cap_tokens, source=trace.output_cap_source),
     }
     if trace.retry_after_s is not None:
         headers["Retry-After"] = str(trace.retry_after_s)
