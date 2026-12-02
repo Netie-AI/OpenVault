@@ -2,6 +2,10 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-02 - Image publish is a separate main-only job
+
+- PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.
+
 ## 2026-12-02 - Anthropic prompt cache: keep breakpoints, usage split, cache prices (Refs NL-67a)
 
 - The Messages adapter forwards caller `cache_control` (system message or text
@@ -22,6 +26,18 @@ Append-only. Never edited, only added to. Newest first.
   `route_policy*.json` files are not edited; official Sonnet/Opus 5.5 cache
   rates are documented in `docs/reference/freeroute-role-budget.md`.
 - Caps, keys, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are unchanged.
+
+## 2026-12-02 - Services allowlist rejects prefix length 0
+
+- `OPENVAULT_DEFAULT_SERVICES_ALLOW` and `OPENVAULT_SERVICES_ALLOW` reject prefix length 0 (`0.0.0.0/0`, `::/0`, and a host written as `/0`). Those entries are not applied.
+- A malformed default override keeps `10.128.0.3` and does not apply `OPENVAULT_SERVICES_ALLOW` extras. Loopback is unchanged. Founder 1-hour objection window before merge.
+
+## 2026-12-02 - Deploy image only
+
+- Image `ghcr.io/netie-ai/openvault`, tags `main` and the full commit SHA. CI builds it only after the existing jobs pass, then a smoke run waits until the image HEALTHCHECK is healthy. Push runs on a main-branch push. No prove-host redeploy.
+- `deploy/Dockerfile` is the custody API image. The root `Dockerfile` stays the nvme-sentinel test runner.
+- The process binds `127.0.0.1:5000`. `OPENVAULT_ALLOW_PUBLIC_BIND` is not set. Vault data is the `OPENVAULT_HOME` volume `/var/lib/openvault` (uid/gid 1200), not a layer in the image.
+- `INTERNAL_WRITERS_URL` and `OPENVAULT_DEFAULT_SERVICES_ALLOW` override the writers URL and the default prove allowlist. Unset, those stay `http://35.253.229.206:8080` and `10.128.0.3`. A malformed URL or CIDR is rejected and is not applied. `OPENVAULT_SERVICES_ALLOW` still only adds extra peers.
 
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 

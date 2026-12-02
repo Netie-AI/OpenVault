@@ -18,6 +18,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from openmw.openvault.vault.accounts import AccountStore, accounts_db_path
 from openmw.openvault.vault.usage_store import (
@@ -36,7 +37,9 @@ LimiterTier = Literal["free", "pro"]
 
 POLICY_VERSION = 2
 #: Internal writers host -- not a public :5000 bind.
+#: Unset ``INTERNAL_WRITERS_URL`` keeps this exact value.
 INTERNAL_WRITERS_URL = "http://35.253.229.206:8080"
+_WRITERS_URL_ENV = "INTERNAL_WRITERS_URL"
 DEFAULT_BIND_HOST = "127.0.0.1"
 CUSTODY_PORT = 5000
 PUBLIC_BIND_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
@@ -163,6 +166,39 @@ def monthly_display_usd(plan_id: str, seats: int) -> int | None:
     return plan.display_usd + max(0, int(seats)) * SEAT_USD
 
 
+def internal_writers_url() -> str:
+    """Writers base URL. An unset env keeps ``INTERNAL_WRITERS_URL`` exactly.
+
+    A non-empty ``INTERNAL_WRITERS_URL`` replaces it. A malformed value raises
+    ``SystemPlaneError`` and is not used (fail closed).
+    """
+    raw = os.environ.get(_WRITERS_URL_ENV)
+    if raw is None or not raw.strip():
+        return INTERNAL_WRITERS_URL
+    cleaned = raw.strip()
+    _reject_malformed_writers_url(cleaned)
+    return cleaned
+
+
+def _reject_malformed_writers_url(value: str) -> None:
+    """Reject anything that is not an http(s) origin. The value is not logged."""
+    if any(char.isspace() for char in value) or "\\" in value:
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed")
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed")
+    if parsed.username is not None or parsed.password is not None:
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed")
+    if parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise SystemPlaneError("INTERNAL_WRITERS_URL is malformed")
+
+
 def bind_is_public(host: str) -> bool:
     return (host or "").strip().lower() in PUBLIC_BIND_HOSTS
 
@@ -174,24 +210,26 @@ def public_bind_allowed() -> bool:
 
 def require_private_bind(host: str) -> str:
     """Custody API bind. Default 127.0.0.1; 0.0.0.0 is a deliberate exception."""
+    writers = internal_writers_url()
     cleaned = (host or "").strip() or DEFAULT_BIND_HOST
     if bind_is_public(cleaned) and not public_bind_allowed():
         raise SystemPlaneError(
             "public :5000 bind is off; custody API stays on 127.0.0.1. "
-            f"Internal writers use {INTERNAL_WRITERS_URL}. "
+            f"Internal writers use {writers}. "
             f"Set {_PUBLIC_BIND_ENV}=1 only for a deliberate exception."
         )
     return cleaned
 
 
 def bind_policy() -> dict[str, Any]:
-    writers = INTERNAL_WRITERS_URL.rstrip("/")
+    configured = internal_writers_url()
+    writers = configured.rstrip("/")
     live_key_id = _safe_live_key_id()
     return {
         "public_bind_allowed": False,
         "default_host": DEFAULT_BIND_HOST,
         "custody_port": CUSTODY_PORT,
-        "internal_writers_url": INTERNAL_WRITERS_URL,
+        "internal_writers_url": configured,
         "internal_writers_only": True,
         "public_rate_page": False,
         "escape_hatch_env": _PUBLIC_BIND_ENV,
@@ -217,9 +255,10 @@ def bind_policy_view() -> dict[str, Any]:
     for ``require_private_bind`` and operator logs.
     """
     view = bind_policy()
+    configured = bool(str(view.get("internal_writers_url", "")).strip())
     view.pop("internal_writers_url", None)
     view.pop("jwks_url", None)
-    view["internal_writers_configured"] = bool(INTERNAL_WRITERS_URL.strip())
+    view["internal_writers_configured"] = configured
     return view
 
 

@@ -1,0 +1,36 @@
+# Secrets and local vault data. Never send these as build context.
+.env
+**/.env
+*.pem
+*.key
+openvault.local.json
+.openvault
+**/.openvault
+**/admin_token
+**/keys.db
+**/master.key
+**/*.sqlite
+**/*.sqlite3
+
+# VCS, caches, and trees the images do not copy.
+.git
+.github
+.cursor
+.venv
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.coverage
+htmlcov
+reports
+node_modules
+**/node_modules
+**/.next
+**/*.egg-info
+apps
+OpenMW/rust
+OpenMW/tests
+docs

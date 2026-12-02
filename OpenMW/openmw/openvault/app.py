@@ -247,8 +247,15 @@ _VAULT_SEALED_DETAIL = "vault is sealed; POST /api/vault/unseal with the passphr
 # come from OPENVAULT_SERVICES_ALLOW so ops can extend without a code change.
 # The private Cortex prove peer stays in the default. A public address does not:
 # 34.30.222.22 is admitted only when that env lists it.
+# OPENVAULT_DEFAULT_SERVICES_ALLOW replaces the default tuple. Unset, it stays
+# exactly 10.128.0.3. A malformed CIDR there is rejected (fail closed).
 _SERVICES_ALLOW_ENV = "OPENVAULT_SERVICES_ALLOW"
+_DEFAULT_SERVICES_ALLOW_ENV = "OPENVAULT_DEFAULT_SERVICES_ALLOW"
 _DEFAULT_SERVICES_ALLOW = ("10.128.0.3",)
+
+
+class ServicesAllowError(ValueError):
+    """The default services allowlist env is malformed. Callers deny the peer."""
 
 
 class SecretAuditError(OSError):
@@ -359,17 +366,48 @@ def _require_loopback(request: Request, action: str) -> str:
     return host
 
 
+def _services_allow_network(token: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """Parse one allowlist token. Prefix length 0 matches every peer, so it is rejected."""
+    network = ipaddress.ip_network(token, strict=False)
+    if network.prefixlen == 0:
+        raise ValueError("prefix length 0 is rejected")
+    return network
+
+
+def _resolved_default_services_allow() -> tuple[str, ...]:
+    """Default prove peers. An unset env keeps ``10.128.0.3`` exactly.
+
+    ``OPENVAULT_DEFAULT_SERVICES_ALLOW`` replaces that tuple. A malformed CIDR
+    or a prefix length of 0 raises ``ServicesAllowError`` and is not applied.
+    """
+    raw = (os.environ.get(_DEFAULT_SERVICES_ALLOW_ENV) or "").strip()
+    if not raw:
+        return _DEFAULT_SERVICES_ALLOW
+    tokens = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    if not tokens:
+        raise ServicesAllowError("OPENVAULT_DEFAULT_SERVICES_ALLOW is malformed")
+    for token in tokens:
+        try:
+            _services_allow_network(token)
+        except ValueError as exc:
+            raise ServicesAllowError("OPENVAULT_DEFAULT_SERVICES_ALLOW is malformed") from exc
+    return tuple(tokens)
+
+
 def _services_allow_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
-    """Private prove peer plus extra CIDRs from ``OPENVAULT_SERVICES_ALLOW``.
+    """Default prove peers plus extra CIDRs from ``OPENVAULT_SERVICES_ALLOW``.
 
     ``10.128.0.3`` stays in the default so an unset env does not drop the VPC
-    prove peer. Public addresses are not defaults; list them in the env.
-    The env value only adds networks. Loopback is not listed here;
-    ``_LOOPBACK_HOSTS`` covers OpenVault self. Invalid tokens are skipped
-    rather than failing open or 500.
+    prove peer. ``OPENVAULT_DEFAULT_SERVICES_ALLOW`` can replace that default.
+    A malformed replacement raises ``ServicesAllowError``. The caller then
+    keeps ``10.128.0.3`` and does not apply extras. ``OPENVAULT_SERVICES_ALLOW``
+    only adds networks. Loopback is not listed here; ``_LOOPBACK_HOSTS`` covers
+    OpenVault self. Invalid extra tokens, including prefix length 0, are
+    skipped rather than applied.
     """
+    base = _resolved_default_services_allow()
     extra = (os.environ.get(_SERVICES_ALLOW_ENV) or "").strip()
-    raw = ",".join(_DEFAULT_SERVICES_ALLOW)
+    raw = ",".join(base)
     if extra:
         raw = f"{raw},{extra}"
     networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
@@ -379,7 +417,7 @@ def _services_allow_networks() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Ne
         if not token:
             continue
         try:
-            network = ipaddress.ip_network(token, strict=False)
+            network = _services_allow_network(token)
         except ValueError:
             log.warning("services_allow_invalid_entry", entry=token)
             continue
@@ -405,7 +443,13 @@ def _host_in_services_allow(host: str) -> bool:
         addr = ipaddress.ip_address(normalised)
     except ValueError:
         return False
-    return any(addr in network for network in _services_allow_networks())
+    try:
+        networks = _services_allow_networks()
+    except ServicesAllowError:
+        # Fail closed: keep the built-in prove peer and drop every extra.
+        log.warning("services_allow_default_rejected")
+        networks = tuple(_services_allow_network(token) for token in _DEFAULT_SERVICES_ALLOW)
+    return any(addr.version == network.version and addr in network for network in networks)
 
 
 def _require_signing_service_peer(request: Request, action: str) -> str:
