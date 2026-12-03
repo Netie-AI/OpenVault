@@ -17,7 +17,7 @@ Building the product comes before cleanup.
 - Deploy image `ghcr.io/netie-ai/openvault` (tags `main` and the full SHA) builds after CI. PR `image-smoke` is `contents: read` only; `packages: write` is on `publish-image` (`push` to `main` only). Bind stays `127.0.0.1:5000`. `OPENVAULT_ALLOW_PUBLIC_BIND` is unset. Image uid/gid 1200. Vault data is a volume. No prove-host redeploy. Writers URL and the `10.128.0.3` allowlist are env overrides; unset, those defaults stay. Prefix length 0 is rejected. A bad default override keeps `10.128.0.3` and drops extras.
 - A paid hop with no USD cap is 402 `paid_default` even when `role` is omitted. A later hop that serves after that refusal sets `served_downgraded` (header, body, ledger) with from/to. An unpriced paid model is `cost_unknown`, never null or 0. Cap numbers, keys, and bind addresses are unchanged. Draft: founder objection window.
 - FreeRoute `service` tier matches `pro` (120 rpm / 400,000 tpm) for a shared serving key. Existing keys stay on their current tier until `openmw apikey-tier <key_id> service` in a founder window. A limiter 429 stores `limited_by` on `usage_events`. Spend caps and prices are unchanged.
-- One vault: `E:\OpenVault\.openvault`. No second vault.
+- One vault per device (founder ruling 2026-12-04), not synced. Laptop: `E:\OpenVault\.openvault`. NAS `netie`: `/mnt/cache/netie-apps/svc/openvault/home`, started 2026-12-04, passphrase not yet set.
 - HUMAN_STOP: do not bind `:5000` on a public or LAN interface.
 - HT1-HT5 on epic 18 are cleared (founder 2026-09-04; boxes ticked 2026-09-07). The epic is closed.
 - test-openmw 1504 passed / 7 skipped, run 40998550545 @ 3ba51cdc
