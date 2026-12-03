@@ -41,6 +41,7 @@ Append-only. Never edited, only added to. Newest first.
 
 ## 2026-12-01 - Read gate: no unauthenticated GET outside an allowlist (Refs READY-02, SEC-GUARD #72)
 
+- Refs #209: `/api/accounts` and `/api/cloud` are admin roots on every method. An issued `ov_` key is refused from loopback and from a remote peer. The admin header still opens those GETs from loopback. `/api/usage` stays scoped to the calling `ov_` key.
 - Auth change, founder GO 2026-11-28 17:01 SGT; 1-hour objection window, earliest merge 18:01 SGT. Full tier.
 - Every `GET` and `HEAD` under `/api/` and `/keys/` now needs `X-OpenVault-Admin` or an issued `ov_` key, loopback included. Before, a loopback peer read `/api/usage`, `/api/accounts`, `/api/cloud/devices` and 60 more with no credential. An `ov_` holder keeps its scoped view of `/api/usage`.
 - The only unauthenticated GETs are the exact paths in `PUBLIC_READ_ALLOWLIST` (`http_guard.py`): `/api/healthz`, both JWKS paths, and the five FreeRoute catalog and budget reads DMS and Cortex call with no credential today. A new GET route is closed until it is added there on purpose. `tests/test_http_guard_read_gate.py` walks every GET route and fails on a leak; CI runs it as its own step.
