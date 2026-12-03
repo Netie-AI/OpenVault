@@ -161,7 +161,7 @@ def _run_elevated_windows(
         raise typer.Exit(int(exit_code.value))
 
 
-def _require_admin_or_elevate(device: str | None) -> None:
+def _require_admin_or_elevate(device: str | None, *, auto_yes: bool = False) -> None:
     """If not admin, offer to relaunch elevated via UAC (Windows only)."""
 
     if device is None:
@@ -188,7 +188,7 @@ def _require_admin_or_elevate(device: str | None) -> None:
 
     typer.echo("  2. Auto-elevate via UAC prompt now")
 
-    choice = typer.prompt("Auto-elevate? [y/N]", default="n")
+    choice = "y" if auto_yes else typer.prompt("Auto-elevate? [y/N]", default="n")
 
     if choice.lower() == "y":
         exe = sys.executable
@@ -268,6 +268,11 @@ def collect(
         "--readonly-confirmed/--no-readonly-confirmed",
         help="Acknowledge collect uses read-only admin queries only (default: on).",
     ),
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        help="Non-interactive: auto-elevate via UAC on Windows without prompting.",
+    ),
 ) -> None:
     """Export read-only Identify + SMART snapshot JSON (VM sharing, baselines)."""
 
@@ -279,7 +284,7 @@ def collect(
     output = output.resolve()
 
     if device and not mock:
-        _require_admin_or_elevate(device)
+        _require_admin_or_elevate(device, auto_yes=yes)
 
     snap = collect_snapshot(device, mock=mock)
 

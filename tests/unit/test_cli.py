@@ -211,6 +211,84 @@ def test_elevation_relaunch_uses_resolved_argv_and_working_directory(
     assert " -o reports/baseline.json" not in params
 
 
+@pytest.mark.windows_only
+def test_require_admin_or_elevate_auto_yes_skips_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = tmp_path / "project"
+    (project_root / "reports").mkdir(parents=True)
+    monkeypatch.chdir(project_root)
+    cli_sys: ModuleType = cli_module.sys  # type: ignore[attr-defined]
+    cli_ctypes: ModuleType = cli_module.ctypes  # type: ignore[attr-defined]
+    cli_typer: ModuleType = cli_module.typer  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli_sys, "platform", "win32")
+    monkeypatch.setattr(cli_sys, "executable", str(project_root / "python.exe"))
+    monkeypatch.setattr(
+        cli_sys,
+        "argv",
+        [
+            "nvme-sentinel",
+            "collect",
+            "-d",
+            r"\\.\PhysicalDrive1",
+            "-o",
+            r"reports\baseline.json",
+            "--yes",
+        ],
+    )
+
+    class _FakeShell32:
+        @staticmethod
+        def IsUserAnAdmin() -> bool:
+            return False
+
+    class _FakeWindll:
+        shell32 = _FakeShell32()
+
+    monkeypatch.setattr(cli_ctypes, "windll", _FakeWindll())
+
+    def _prompt_should_not_run(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("typer.prompt must not run when auto_yes is set")
+
+    monkeypatch.setattr(cli_typer, "prompt", _prompt_should_not_run)
+
+    captured: list[dict[str, object]] = []
+
+    def _fake_run_elevated(**kwargs: object) -> None:
+        captured.append(kwargs)
+
+    monkeypatch.setattr(cli_module, "_run_elevated_windows", _fake_run_elevated)
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _require_admin_or_elevate(r"\\.\PhysicalDrive1", auto_yes=True)
+
+    assert exc_info.value.exit_code == 0
+    assert len(captured) == 1
+    argv = captured[0]["argv"]
+    assert isinstance(argv, list)
+    assert "--yes" in argv
+
+
+def test_collect_refuses_without_readonly_confirmed(tmp_path: Path) -> None:
+    out = tmp_path / "snap.json"
+    result = runner.invoke(
+        app,
+        [
+            "collect",
+            "--device",
+            "/dev/mock-nvme0",
+            "--mock",
+            "--output",
+            str(out),
+            "--no-readonly-confirmed",
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Refusing collect" in result.output
+    assert not out.exists()
+
+
 def test_smart_host_proxy(tmp_path: Path) -> None:
     import base64
 
