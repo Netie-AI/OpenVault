@@ -59,12 +59,20 @@ from typing import Any, Protocol
 import httpx
 import structlog
 
+from openmw.openvault.vault.netie_provider import (
+    ANTHROPIC_API_BASE,
+    ANTHROPIC_VERSION,
+    NETIE_PROVIDER_MISMATCH,
+    NetieProviderError,
+    identity_mismatch,
+    messages_url,
+    provider_refusal,
+)
 from openmw.openvault.vault.parks import provider_error_text
 
 log = structlog.get_logger()
 
-ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
-ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_MESSAGES_URL = f"{ANTHROPIC_API_BASE}/v1/messages"
 
 # Strongest first. Escalation default is the middle model: Sonnet 5.5 is
 # the cheapest of the two top rungs that still reasons well. Ids verified
@@ -520,11 +528,18 @@ async def call(
     body: dict[str, Any],
     *,
     default_model: str | None = None,
-    url: str = ANTHROPIC_MESSAGES_URL,
+    provider: str = "api",
+    url: str | None = None,
     timeout: float = 120.0,
     trace: _CacheTrace | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Send one OpenAI-shaped chat body through Anthropic. Returns (status, body).
+
+    ``provider`` is a resolved ``NETIE_PROVIDER`` value; ``url`` defaults to its
+    Messages URL. The answer must carry that provider's identity
+    (``identity_mismatch``) or it is refused with a typed 502, never credited
+    to the wrong provider. A 200 body and an error body both name the provider:
+    ``netie_provider`` beside the usual fields.
 
     HTTP failures come back as ``map_error`` output, not exceptions. Transport
     errors (timeout, connect) propagate as the ``httpx`` exceptions the proxy
@@ -534,22 +549,39 @@ async def call(
         payload = to_anthropic_body(body, default_model=default_model, trace=trace)
     except UnsupportedRequestError as exc:
         return 400, _unsupported_body(str(exc))
+    try:
+        target = url or messages_url(provider)
+    except NetieProviderError as exc:
+        return provider_refusal(str(exc))
 
     headers = {
         "x-api-key": key(),
         "anthropic-version": ANTHROPIC_VERSION,
         "content-type": "application/json",
     }
-    resp = await client.post(url, json=payload, headers=headers, timeout=timeout)
+    resp = await client.post(target, json=payload, headers=headers, timeout=timeout)
     request_id = resp.headers.get("request-id")
+    wrong = identity_mismatch(provider, resp.headers)
+    if wrong is not None:
+        log.error(
+            "openvault_netie_provider_mismatch",
+            provider=provider,
+            status=resp.status_code,
+            request_id=request_id,
+        )
+        return provider_refusal(
+            f"NETIE_PROVIDER={provider}: {wrong}", kind=NETIE_PROVIDER_MISMATCH
+        )
     if resp.status_code >= 400:
         status, err = map_error(resp.status_code, resp.text, resp.headers)
+        err["error"]["netie_provider"] = provider
         log.warning(
             "openvault_anthropic_error",
             status=resp.status_code,
             mapped=status,
             model=payload["model"],
             request_id=request_id,
+            netie_provider=provider,
         )
         return status, err
     try:
@@ -560,7 +592,15 @@ async def call(
                 "message": "anthropic returned a non-JSON body",
                 "type": "api_error",
                 "provider": "anthropic",
+                "netie_provider": provider,
             }
         }
-    log.info("openvault_anthropic_ok", model=payload["model"], request_id=request_id)
-    return 200, from_anthropic_response(data, json_mode=wants_json(body), model=payload["model"])
+    log.info(
+        "openvault_anthropic_ok",
+        model=payload["model"],
+        request_id=request_id,
+        netie_provider=provider,
+    )
+    out = from_anthropic_response(data, json_mode=wants_json(body), model=payload["model"])
+    out["netie_provider"] = provider
+    return 200, out
