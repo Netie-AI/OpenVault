@@ -33,6 +33,7 @@ from openmw.openvault.vault.store import KeyVault
 EXPECTED_PUBLIC: frozenset[str] = frozenset(
     {
         "/api/healthz",
+        "/api/readyz",
         "/.well-known/jwks.json",
         "/keys/jwks",
         "/api/freeroute/status",
@@ -44,7 +45,12 @@ EXPECTED_PUBLIC: frozenset[str] = frozenset(
 )
 #: GET routes the console and peers must still reach without a credential.
 #: Same exact paths, restated so a typo in the allowlist cannot pass silently.
-_MUST_STAY_PUBLIC = ("/api/healthz", "/api/freeroute/status", "/.well-known/jwks.json")
+_MUST_STAY_PUBLIC = (
+    "/api/healthz",
+    "/api/readyz",
+    "/api/freeroute/status",
+    "/.well-known/jwks.json",
+)
 _MUST_BE_CLOSED = (
     "/api/usage",
     "/api/accounts",
@@ -58,6 +64,7 @@ _MUST_BE_CLOSED = (
     "/api/sentinel/devices",
     "/api/route/targets",
     "/api/slots",
+    "/api/metrics",
     # GET routes main added after READY-02 was written (#170, #208).
     "/api/usage/asks",
     "/api/secrets",
@@ -158,7 +165,12 @@ def test_public_reads_stay_reachable_without_credential(app: FastAPI) -> None:
     token = inject_admin_credential.set(False)
     try:
         client = TestClient(app, client=("127.0.0.1", 5555))
-        for path in ("/api/healthz", "/api/freeroute/status", "/.well-known/jwks.json"):
+        for path in (
+            "/api/healthz",
+            "/api/readyz",
+            "/api/freeroute/status",
+            "/.well-known/jwks.json",
+        ):
             assert client.get(path).status_code == 200, path
         assert client.get("/keys/jwks").status_code == 200
     finally:
@@ -173,6 +185,9 @@ def test_near_miss_paths_do_not_ride_the_allowlist(app: FastAPI) -> None:
             "/api/healthz/",
             "/api/healthz/x",
             "/api/HEALTHZ",
+            "/api/readyz/",
+            "/api/readyz/x",
+            "/api/READYZ",
             "/api/freeroute/status/x",
             "/api/freeroute/ratelimit/x",
         ):

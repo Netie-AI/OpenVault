@@ -54,8 +54,8 @@ def admin_token_path() -> Path:
 def path_needs_admin(path: str) -> bool:
     """True for key/secret management routes and ``/keys``.
 
-    ``/api/healthz``, ``/api/freeroute/status``, ``/v1/*``, and
-    ``/.well-known/jwks.json`` are not admin routes.
+    ``/api/healthz``, ``/api/readyz``, ``/api/freeroute/status``, ``/v1/*``,
+    and ``/.well-known/jwks.json`` are not admin routes.
 
     This is path classification only. The HTTP guard skips the admin header
     on three POST signing-mint routes: exact ``/keys/services``, exact
