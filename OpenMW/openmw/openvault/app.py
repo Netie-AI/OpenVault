@@ -3931,18 +3931,14 @@ def create_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def v1_chat(body: ChatBody, request: Request) -> JSONResponse | StreamingResponse:
         try:
-            caller = await asyncio.to_thread(
-                resolve_caller, request, api_keys=state_api_keys
-            )
+            caller = await asyncio.to_thread(resolve_caller, request, api_keys=state_api_keys)
         except AuthRefusedError as refusal:
             return JSONResponse(status_code=refusal.status_code, content=refusal.payload)
         identity, tier = caller.identity, caller.tier
         started_at = time.time()
         trace = HopTrace()
         if caller.api_key_id:
-            billable = await asyncio.to_thread(
-                billable_for_gate, state_usage, caller.api_key_id
-            )
+            billable = await asyncio.to_thread(billable_for_gate, state_usage, caller.api_key_id)
             blocked = await asyncio.to_thread(
                 seat_block,
                 caller.api_key_id,
@@ -3964,9 +3960,7 @@ def create_app(
                         **empty_stamps(),
                     },
                 )
-            pack_gate = await asyncio.to_thread(
-                evaluate_pack, caller.api_key_id, billable
-            )
+            pack_gate = await asyncio.to_thread(evaluate_pack, caller.api_key_id, billable)
             if not pack_gate.get("allowed"):
                 return JSONResponse(
                     status_code=402,

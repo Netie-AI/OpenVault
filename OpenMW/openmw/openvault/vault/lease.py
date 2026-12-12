@@ -46,8 +46,8 @@ from typing import NoReturn
 import structlog
 
 from openmw.openvault.paths import keys_db_path
-from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.crypto import VaultSealedError
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.store import KeyRecord, KeyVault
 from openmw.openvault.vault.trust import space_from_service_id
 

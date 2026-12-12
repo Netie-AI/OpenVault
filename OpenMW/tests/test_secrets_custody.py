@@ -32,6 +32,7 @@ def _keys_db_bytes(home: Path) -> bytes:
             parts.append(extra.read_bytes())
     return b"".join(parts)
 
+
 VISA_PAN = "4242424242424242"
 VISA_PAN_2 = "4000056655665556"
 AMEX_PAN = "378282246310005"

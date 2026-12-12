@@ -23,6 +23,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ def _free_loopback_port() -> int:
 
 
 class _UpstreamHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length") or "0")
         if length:
             self.rfile.read(length)
@@ -77,7 +78,7 @@ class _UpstreamHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A003
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 
@@ -85,7 +86,7 @@ def _p95(samples: list[float]) -> float:
     if not samples:
         return 0.0
     ordered = sorted(samples)
-    index = min(len(ordered) - 1, max(0, int(round(0.95 * (len(ordered) - 1)))))
+    index = min(len(ordered) - 1, max(0, round(0.95 * (len(ordered) - 1))))
     return ordered[index]
 
 
@@ -221,18 +222,17 @@ def main() -> int:
         import structlog
         import uvicorn
         from cryptography.fernet import Fernet
-
         from openmw.openvault.app import create_app
         from openmw.openvault.vault.crypto import Seal
         from openmw.openvault.vault.store import KeyVault
 
         # Info proxy lines on a piped stdout stall the event loop (pipe full).
-        _devnull = open(os.devnull, "w", encoding="utf-8")
-        logging.basicConfig(level=logging.ERROR, stream=_devnull)
+        _sink = StringIO()
+        logging.basicConfig(level=logging.ERROR, stream=_sink)
         logging.getLogger().setLevel(logging.ERROR)
         structlog.configure(
             wrapper_class=structlog.make_filtering_bound_logger(logging.ERROR),
-            logger_factory=structlog.PrintLoggerFactory(file=_devnull),
+            logger_factory=structlog.PrintLoggerFactory(file=_sink),
             processors=[structlog.processors.JSONRenderer()],
             cache_logger_on_first_use=True,
         )

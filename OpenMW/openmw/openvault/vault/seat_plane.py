@@ -44,9 +44,9 @@ from typing import Any, Protocol
 import structlog
 
 from openmw.openvault.paths import keys_db_path
-from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.accounts import AccountStore
 from openmw.openvault.vault.route_policy import ROUTE_ROLES
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.system_plane import EntitlementStore, metering_overlay
 from openmw.openvault.vault.usage_store import (
     CURRENCY_CODE,

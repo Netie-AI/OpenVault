@@ -44,8 +44,8 @@ from typing import Literal, cast
 from urllib.parse import parse_qs, urlparse
 
 from openmw.openvault.paths import keys_db_path
-from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.crypto import Seal
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 SecretKind = Literal["password", "payment_card", "recovery_codes", "identity", "totp"]
 SecretLifecycle = Literal["active", "revoked", "rotated", "compromised"]

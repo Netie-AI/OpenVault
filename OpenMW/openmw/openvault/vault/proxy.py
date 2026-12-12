@@ -2035,9 +2035,7 @@ async def prepare_chat_stream(
                     started=started,
                     reason=outcome.reason or "",
                 )
-                await _run_blocking(
-                    _on_model_outcome, vault, fallback, cand, outcome, "", model
-                )
+                await _run_blocking(_on_model_outcome, vault, fallback, cand, outcome, "", model)
                 log.info(
                     "openvault_proxy_stream_ok",
                     key_ref=cand.key_id[:8],

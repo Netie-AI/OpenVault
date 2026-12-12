@@ -50,8 +50,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from openmw.openvault.paths import keys_db_path
-from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.crypto import Seal, VaultSealedError
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 KeyKind = Literal["root", "intermediate"]
 KeyLifecycle = Literal["active", "revoked", "rotated", "expired"]
