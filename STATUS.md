@@ -2,7 +2,9 @@
 
 What is true now. History: [CHANGELOG.md](CHANGELOG.md). Deferred: [PARKING_LOT.md](PARKING_LOT.md). Map: [docs/ACTIVE.md](docs/ACTIVE.md). Rules: [AGENTS.md](AGENTS.md).
 
-Last reconciled: 2026-11-28. Seat plane is behind `OV_SEAT_PLANE=1` (default off).
+Last reconciled: 2026-12-12. Seat plane is behind `OV_SEAT_PLANE=1` (default off).
+Walk deadline: `X-OpenVault-Max-Wait-S` or 45s default; 504 `openvault_walk_timeout`.
+Auth_fail stays until a chat 2xx. DMS `schema`/`reading` stay in the gateway.
 
 Building the product comes before cleanup.
 
@@ -20,7 +22,7 @@ Building the product comes before cleanup.
 - One vault: `E:\OpenVault\.openvault`. No second vault.
 - HUMAN_STOP: do not bind `:5000` on a public or LAN interface.
 - HT1-HT5 on epic 18 are cleared (founder 2026-09-04; boxes ticked 2026-09-07). The epic is closed.
-- test-openmw 1504 passed / 7 skipped, run 40998550545 @ 3ba51cdc
+- Local OpenMW pytest 1844 passed / 7 skipped, coverage 84% (this branch). CI test-openmw last on main: 1504 passed / 7 skipped, run 40998550545 @ 3ba51cdc
 - CI job `test-web` runs `apps/web` `npm test` on ubuntu-latest with Node 20 (`.github/workflows/ci.yml`).
 - #136 merged at `2483c6c3` (apps/web source-map-js 1.2.2).
 - #142 merged at `122c07e8` (unreferenced real-device smoke script deleted).

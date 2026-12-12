@@ -26,7 +26,13 @@ from openmw.openvault.vault.budget import (
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
 from openmw.openvault.vault.fallback import FallbackManager, note_key_used
 from openmw.openvault.vault.free_keys_onboard import looks_like_site_password_key
-from openmw.openvault.vault.hop_attempts import record_hop_attempt
+from openmw.openvault.vault.hop_attempts import (
+    HopLatency,
+    hop_skip_reason,
+    hop_slow_rank,
+    recent_hop_stats,
+    record_hop_attempt,
+)
 from openmw.openvault.vault.local_hop import (
     LOCAL_HOP_KEY_ID,
     LOCAL_PLACEHOLDER_SECRET,
@@ -61,6 +67,13 @@ from openmw.openvault.vault.route_policy import (
 )
 from openmw.openvault.vault.store import KeyRecord, KeyVault
 from openmw.openvault.vault.usage_store import HopTrace
+from openmw.openvault.vault.walk_deadline import (
+    MIN_HOP_SEND_S,
+    WALK_TIMEOUT_TYPE,
+    WalkDeadline,
+    default_walk_deadline_s,
+    hop_timeout_cap_s,
+)
 
 log = structlog.get_logger()
 
@@ -131,6 +144,7 @@ async def _anthropic_hop_response(
     hop_body: dict[str, Any],
     model: str,
     trace: HopTrace | None = None,
+    timeout: float = 120.0,
 ) -> _HopResponse:
     """One Messages call. The key is revealed only inside the adapter header.
 
@@ -142,7 +156,7 @@ async def _anthropic_hop_response(
         return bound
 
     status, body = await anthropic_messages.call(
-        client, _key, hop_body, default_model=model, trace=trace
+        client, _key, hop_body, default_model=model, trace=trace, timeout=timeout
     )
     headers: dict[str, str] = {}
     err = body.get("error") if isinstance(body, dict) else None
@@ -183,6 +197,10 @@ class ProxyCandidate:
     served_local: bool
     record: KeyRecord | None
     secret: str | None = None
+
+
+#: ``(hop, models)``. ``None`` means the existing per-hop catalog walk.
+_PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None]
 
 
 def _local_candidate(base: str) -> ProxyCandidate:
@@ -481,17 +499,86 @@ def _park_key_if_every_model_limited(
 
 #: Top-level request fields OpenVault reads or a caller uses as a label, and no
 #: upstream chat API defines. ``schema`` is a caller's name for its response schema
-#: (DMS sends ``"schema": "QualifierVerifyReply"`` next to ``response_format``). A
-#: strict OpenAI-compatible upstream (NVIDIA) answers an unknown top-level field with
-#: HTTP 400, and a 400 ends the walk, so it must not leave the gateway. The real JSON
-#: schema travels in ``response_format`` and is forwarded unchanged.
-GATEWAY_ONLY_FIELDS: tuple[str, ...] = ("role", "service_id", "schema")
+#: (DMS sends ``"schema": "QualifierVerifyReply"`` next to ``response_format``).
+#: ``reading`` is a DMS grain index. A strict OpenAI-compatible upstream (NVIDIA,
+#: Groq) answers an unknown top-level field with HTTP 400, and a 400 ends the
+#: walk, so they must not leave the gateway. The real JSON schema travels in
+#: ``response_format`` and is forwarded unchanged. Refs #190.
+GATEWAY_ONLY_FIELDS: tuple[str, ...] = ("role", "service_id", "schema", "reading")
 
 
 def drop_gateway_fields(body: dict[str, Any]) -> None:
     """Remove gateway-only fields in place before any upstream call."""
     for name in GATEWAY_ONLY_FIELDS:
         body.pop(name, None)
+
+
+def _bind_deadline(deadline: WalkDeadline | None, timeout_s: float) -> WalkDeadline:
+    """Use the caller's deadline, else min(client timeout, server default)."""
+    if deadline is not None:
+        return deadline
+    return WalkDeadline(limit_s=min(float(timeout_s), default_walk_deadline_s()))
+
+
+def _deprioritize_plan(plan: list[_PlanStep], stats: dict[str, HopLatency]) -> list[_PlanStep]:
+    """Stable-sort: recent slow/failed hops move after hops with no such history."""
+    indexed = list(enumerate(plan))
+
+    def rank(item: tuple[int, _PlanStep]) -> tuple[int, int]:
+        index, step = item
+        return (hop_slow_rank(stats.get(step[0].key_id)), index)
+
+    indexed.sort(key=rank)
+    return [step for _, step in indexed]
+
+
+def _walk_timeout(
+    trace: HopTrace, deadline: WalkDeadline, errors: list[str]
+) -> tuple[int, dict[str, Any]]:
+    trace.error_type = WALK_TIMEOUT_TYPE
+    return 504, {
+        "error": {
+            "message": f"provider walk exceeded {deadline.limit_s:g}s wall-clock deadline",
+            "type": WALK_TIMEOUT_TYPE,
+            "details": errors,
+            "deadline_s": deadline.limit_s,
+        }
+    }
+
+
+def _anthropic_skip_unsupported(
+    cand: ProxyCandidate, work: dict[str, Any], errors: list[str]
+) -> bool:
+    """True when this hop cannot translate the body. Skip it; do not 400 the walk."""
+    if cand.provider != ANTHROPIC:
+        return False
+    refused = anthropic_messages.refusal_for(work)
+    if refused is None:
+        return False
+    err = refused[1].get("error") if isinstance(refused[1], dict) else None
+    message = "unsupported"
+    if isinstance(err, dict) and err.get("message"):
+        message = str(err["message"])
+    errors.append(f"{cand.label}: {message}")
+    return True
+
+
+def _anthropic_only_unsupported(
+    errors: list[str],
+) -> tuple[int, dict[str, Any]]:
+    message = "unsupported"
+    if errors:
+        _, _, tail = errors[-1].partition(": ")
+        if tail:
+            message = tail
+    return 400, {
+        "error": {
+            "message": message,
+            "type": ANTHROPIC_UNSUPPORTED,
+            "provider": "anthropic",
+            "details": errors,
+        }
+    }
 
 
 def _non_retryable(
@@ -652,6 +739,9 @@ def _apply_outcome(
     if outcome.attempt_class == "success":
         fallback.record_success(key_id)
         get_circuit_breaker(key_id).record_success()
+        record = vault.get(key_id)
+        if record is not None and record.precheck_status == "auth_fail":
+            vault.set_precheck(key_id, status="ok", latency_ms=None, error=None)
         return
 
     if outcome.candidate == "park":
@@ -969,10 +1059,6 @@ def _models_to_send(
             return (strict_pin,)
         return ()
     return _models_for_hop(provider, requested, multimodal=multimodal)
-
-
-#: ``(hop, models)``. ``None`` means the existing per-hop catalog walk.
-_PlanStep = tuple[ProxyCandidate, tuple[str, ...] | None]
 
 
 def _role_walk_notes(candidates: list[ProxyCandidate], spend: SpendGuard | None) -> list[str]:
@@ -1330,6 +1416,7 @@ async def chat_completions(
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
+    deadline: WalkDeadline | None = None,
 ) -> tuple[int, dict[str, Any] | str]:
     """Try each healthy hop until one succeeds.
 
@@ -1355,11 +1442,21 @@ async def chat_completions(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
+    anthropic_unsupported_skips = 0
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
-        for cand, role_models in _walk_plan(candidates, spend):
+    bound = _bind_deadline(deadline, timeout_s)
+    hop_cap = hop_timeout_cap_s()
+    stats = recent_hop_stats(vault.db_path)
+    async with httpx.AsyncClient(timeout=max(timeout_s, bound.limit_s)) as client:
+        for cand, role_models in _deprioritize_plan(_walk_plan(candidates, spend), stats):
             considered += 1
+            if bound.expired() or bound.remaining_s() < MIN_HOP_SEND_S:
+                return _walk_timeout(trace, bound, errors)
+            skip = hop_skip_reason(stats.get(cand.key_id), bound.remaining_s(), hop_cap_s=hop_cap)
+            if skip is not None:
+                errors.append(f"{cand.label}: skipped ({skip})")
+                continue
             if _provider_denied(spend, cand, errors):
                 continue
             breaker = _hop_breaker(cand)
@@ -1413,14 +1510,12 @@ async def chat_completions(
                 why = "no vision model" if wants_images else "no catalogued model"
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
-            if cand.provider == ANTHROPIC:
-                # Tools and n > 1 do not map. Say so with a typed 400 before any
-                # hold, key use or upstream call. Images were skipped above (no
-                # vision model) and stream takes prepare_chat_stream, which skips.
-                refused = anthropic_messages.refusal_for(work)
-                if refused is not None:
-                    trace.error_type = ANTHROPIC_UNSUPPORTED
-                    return refused
+            if _anthropic_skip_unsupported(cand, work, errors):
+                # Tools / n > 1 / images do not map. Skip this hop and keep
+                # walking (Refs #230). A walk that can only offer this hop
+                # still returns 400 after the loop.
+                anthropic_unsupported_skips += 1
+                continue
 
             limited = 0
             already_parked = 0
@@ -1469,6 +1564,10 @@ async def chat_completions(
                     continue
                 _log_budget(cand.provider, model, work.get("max_tokens"), decision)
 
+                hop_timeout = bound.hop_timeout_s(hop_cap)
+                if hop_timeout <= 0:
+                    return _walk_timeout(trace, bound, errors)
+
                 trace.note_attempt()
                 sent_any = True
                 _remember_key_use(cand)
@@ -1476,10 +1575,17 @@ async def chat_completions(
                 try:
                     if cand.provider == ANTHROPIC:
                         resp = await _anthropic_hop_response(
-                            client, secret, hop_body, model, trace=trace
+                            client,
+                            secret,
+                            hop_body,
+                            model,
+                            trace=trace,
+                            timeout=hop_timeout,
                         )
                     else:
-                        resp = await client.post(url, headers=headers, json=hop_body)
+                        resp = await client.post(
+                            url, headers=headers, json=hop_body, timeout=hop_timeout
+                        )
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
                     _ledger_attempt(
@@ -1626,6 +1732,13 @@ async def chat_completions(
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
 
+    if bound.expired():
+        return _walk_timeout(trace, bound, errors)
+
+    if anthropic_unsupported_skips and considered == anthropic_unsupported_skips:
+        trace.error_type = ANTHROPIC_UNSUPPORTED
+        return _anthropic_only_unsupported(errors)
+
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)
 
@@ -1651,6 +1764,7 @@ async def prepare_chat_stream(
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
+    deadline: WalkDeadline | None = None,
 ) -> tuple[int, dict[str, Any] | AsyncIterator[bytes]]:
     """Open a streaming upstream hop before returning bytes to the client.
 
@@ -1677,15 +1791,25 @@ async def prepare_chat_stream(
     considered = 0
     anthropic_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
-    client = httpx.AsyncClient(timeout=timeout_s)
+    bound = _bind_deadline(deadline, timeout_s)
+    hop_cap = hop_timeout_cap_s()
+    stats = recent_hop_stats(vault.db_path)
+    client = httpx.AsyncClient(timeout=max(timeout_s, bound.limit_s))
 
     async def _close_client() -> None:
         await client.aclose()
 
     errors.extend(_role_walk_notes(candidates, spend))
     try:
-        for cand, role_models in _walk_plan(candidates, spend):
+        for cand, role_models in _deprioritize_plan(_walk_plan(candidates, spend), stats):
             considered += 1
+            if bound.expired() or bound.remaining_s() < MIN_HOP_SEND_S:
+                await _close_client()
+                return _walk_timeout(trace, bound, errors)
+            skip = hop_skip_reason(stats.get(cand.key_id), bound.remaining_s(), hop_cap_s=hop_cap)
+            if skip is not None:
+                errors.append(f"{cand.label}: skipped ({skip})")
+                continue
             if _provider_denied(spend, cand, errors):
                 continue
             breaker = _hop_breaker(cand)
@@ -1799,11 +1923,17 @@ async def prepare_chat_stream(
                     continue
                 _log_budget(cand.provider, model, work.get("max_tokens"), decision)
 
+                hop_timeout = bound.hop_timeout_s(hop_cap)
+                if hop_timeout <= 0:
+                    await _close_client()
+                    return _walk_timeout(trace, bound, errors)
+
                 trace.note_attempt()
                 sent_any = True
                 _remember_key_use(cand)
                 started = time.perf_counter()
                 try:
+                    client.timeout = hop_timeout
                     req = client.build_request("POST", url, headers=headers, json=hop_payload)
                     resp = await client.send(req, stream=True)
                 except httpx.TimeoutException:
@@ -1989,6 +2119,9 @@ async def prepare_chat_stream(
     if context_blocked and context_blocked == considered:
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
+
+    if bound.expired():
+        return _walk_timeout(trace, bound, errors)
 
     if anthropic_stream_skips and considered == anthropic_stream_skips:
         trace.error_type = "openvault_anthropic_unsupported"

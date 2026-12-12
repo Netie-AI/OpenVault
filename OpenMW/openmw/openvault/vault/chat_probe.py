@@ -430,6 +430,9 @@ def _apply_http(
     plan_429 = code == 429 and _plan_level_429(headers, raw)
     if 200 <= code < 300:
         unusable = False
+        record = vault.get(key_id)
+        if record is not None and record.precheck_status == "auth_fail":
+            vault.set_precheck(key_id, status="ok", latency_ms=None, error=None)
     elif code in (401, 402, 403) or plan_429:
         unusable = True
     elif code == 429:

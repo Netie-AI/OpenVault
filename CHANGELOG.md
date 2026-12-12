@@ -2,6 +2,25 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-12 - Walk deadline, latency skip, sticky auth_fail (Refs #201, #230, #190)
+
+- Honour `X-OpenVault-Max-Wait-S` plus server default `OPENVAULT_WALK_DEADLINE_S`
+  (45s, clamped 2-120). The whole provider walk stops at that wall-clock budget
+  and returns 504 `openvault_walk_timeout`. Per-hop send time is the remaining
+  budget, capped at `OPENVAULT_HOP_TIMEOUT_S` (20s). Hops with a recent slow
+  median or consecutive timeouts/errors are skipped or moved later. Routing
+  stays in OpenVault.
+- A chat 401/403 stays `auth_fail` until a real chat 2xx or chat-probe 2xx.
+  A models-list or OpenRouter `/api/v1/key` precheck can no longer mark that
+  key `ok` (Refs #201 slice C).
+- A tools (or `n > 1`) request whose role list starts on Claude skips that hop
+  as unsupported and continues; 404/410 on a retired model also continue
+  (Refs #230). Anthropic-only still 400 `openvault_anthropic_unsupported`.
+- DMS top-level `schema` and `reading` are stripped before any upstream call.
+  `response_format` is forwarded unchanged (Refs #190).
+- Claude caller caps, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are
+  unchanged. No public bind.
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.

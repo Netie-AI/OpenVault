@@ -523,3 +523,60 @@ def test_stream_falls_through_to_the_next_hop(
     assert all("anthropic.com" not in url for url in urls)
     assert urls[0].startswith(_GROQ)
     assert "hi" in resp.text
+
+
+def test_tools_on_claude_walk_to_the_next_hop(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tools body used to 400 the whole walk when Claude was first. Refs #230."""
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {
+                "sql": [
+                    {"provider": "anthropic", "model": _MODEL},
+                    {"provider": "groq", "model": "openai/gpt-oss-20b"},
+                ]
+            },
+            "models": {
+                f"anthropic/{_MODEL}": {
+                    "free": False,
+                    "usd_per_1m_in": _IN_USD,
+                    "usd_per_1m_out": _OUT_USD,
+                }
+            },
+            "caps": {"callers": {"cortex": {"daily_usd": 10}}},
+        },
+    )
+    urls: list[str] = []
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        try:
+            bodies.append(json.loads(request.content.decode("utf-8")))
+        except ValueError:
+            bodies.append({})
+        if "anthropic.com" in str(request.url):
+            raise AssertionError("tools request must not be posted to Anthropic")
+        return httpx.Response(200, json=_groq_ok())
+
+    tools = [
+        {"type": "function", "function": {"name": "run_sql", "parameters": {"type": "object"}}}
+    ]
+    resp = _post(
+        _client(vault),
+        handler,
+        {"role": "sql", "service_id": "cortex", "tools": tools},
+    )
+    assert resp.status_code == 200, resp.text
+    assert urls
+    assert all("anthropic.com" not in url for url in urls)
+    assert urls[0].startswith(_GROQ)
+    served = resp.headers.get("x-openvault-served-provider")
+    assert resp.json()["provider"] == "groq" or served == "groq"
+    assert bodies and "tools" in bodies[0]
+    assert _SECRET not in resp.text
