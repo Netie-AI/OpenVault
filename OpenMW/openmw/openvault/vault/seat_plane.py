@@ -46,6 +46,7 @@ import structlog
 from openmw.openvault.paths import keys_db_path
 from openmw.openvault.vault.accounts import AccountStore
 from openmw.openvault.vault.route_policy import ROUTE_ROLES
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.system_plane import EntitlementStore, metering_overlay
 from openmw.openvault.vault.usage_store import (
     CURRENCY_CODE,
@@ -968,9 +969,7 @@ class SeatStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _run(self, fn: Any) -> Any:
         conn = self._connect()

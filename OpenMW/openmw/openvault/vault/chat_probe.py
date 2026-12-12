@@ -52,6 +52,7 @@ from openmw.openvault.vault.providers import (
     get_provider,
     is_reasoning_model,
 )
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.store import KeyVault
 
 log = structlog.get_logger()
@@ -200,10 +201,7 @@ def chat_probe_target(provider: str) -> ChatProbeTarget | None:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_keys_db(db_path)
 
 
 def _ensure(conn: sqlite3.Connection) -> None:

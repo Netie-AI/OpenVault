@@ -55,6 +55,7 @@ from typing import Any
 
 from openmw.openvault.paths import keys_db_path
 from openmw.openvault.vault.route_policy import COST_UNKNOWN
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 #: Usage $/unit is a founder decision. A number here would read as a real rate.
 #: Display SKUs and this ledger still label the currency as USD (prefix + sign).
@@ -256,9 +257,7 @@ class UsageStore:
         return self._db_path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _ensure_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
@@ -432,6 +431,9 @@ class UsageStore:
 
                 note_recorded_safely(conn, event, self._db_path)
             conn.commit()
+        from openmw.openvault.vault.quota import note_usage_written
+
+        note_usage_written()
         return event
 
     def counter_billable(self, api_key_id: str) -> int:

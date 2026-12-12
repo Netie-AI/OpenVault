@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 from openmw.openvault.paths import keys_db_path
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 HistoryStatus = Literal["ok", "auth_fail", "rate_limit", "error", "timeout"]
 _VALID_STATUSES = frozenset({"ok", "auth_fail", "rate_limit", "error", "timeout"})
@@ -104,9 +105,7 @@ class HealthStore:
         return self._db_path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:

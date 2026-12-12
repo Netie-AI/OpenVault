@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import math
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 
 from openmw.openvault.vault.providers import get_provider
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 log = structlog.get_logger()
 
@@ -95,29 +97,45 @@ def park_wait_s(provider: str, cooldown_s: float, reason: str) -> float:
     return seconds_until_reset(spec.quota_reset_tz)
 
 
+_quota_lock = threading.Lock()
+_tokens_cache: dict[tuple[str, str, float], int] = {}
+_by_key_cache: dict[tuple[str, str, float], dict[str, int]] = {}
+
+
+def note_usage_written() -> None:
+    """Drop quota sums after a ledger write so the next read is fresh."""
+    with _quota_lock:
+        _tokens_cache.clear()
+        _by_key_cache.clear()
+
+
 def _tokens_since(db_path: Path, provider: str, since: float) -> int:
     if not db_path.is_file():
         return 0
+    cache_key = (str(db_path.resolve()), provider, float(since))
+    with _quota_lock:
+        cached = _tokens_cache.get(cache_key)
+        if cached is not None:
+            return cached
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
-    except sqlite3.Error:
-        return 0
-    try:
+        conn = connect_keys_db(db_path)
         found = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'"
         ).fetchone()
         if found is None:
-            return 0
-        row = conn.execute(
-            "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events "
-            "WHERE provider=? AND created_at>=? AND status>=200 AND status<300",
-            (provider, float(since)),
-        ).fetchone()
-        return int(row[0] if row is not None else 0)
+            used = 0
+        else:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events "
+                "WHERE provider=? AND created_at>=? AND status>=200 AND status<300",
+                (provider, float(since)),
+            ).fetchone()
+            used = int(row[0] if row is not None else 0)
     except sqlite3.Error:
         return 0
-    finally:
-        conn.close()
+    with _quota_lock:
+        _tokens_cache[cache_key] = used
+    return used
 
 
 def quota_view(provider: str, db_path: Path, *, now: float | None = None) -> QuotaView:
@@ -158,9 +176,7 @@ def quota_window(provider: str, now: float | None = None) -> tuple[float, float,
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_keys_db(db_path)
 
 
 def tokens_used_for_key(
@@ -207,24 +223,33 @@ def tokens_used_by_key(
     """
     if not db_path.is_file():
         return {}
+    cache_key = (str(db_path.resolve()), provider, float(since))
+    with _quota_lock:
+        cached = _by_key_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
     try:
         with contextlib.closing(_connect(db_path)) as conn, conn:
             found = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'"
             ).fetchone()
             if found is None:
-                return {}
-            rows = conn.execute(
-                "SELECT vault_key_id, COALESCE(SUM(total_tokens), 0) "
-                "FROM usage_events "
-                "WHERE provider=? AND created_at>=? "
-                "AND status>=200 AND status<300 AND vault_key_id!='' "
-                "GROUP BY vault_key_id",
-                (provider, float(since)),
-            ).fetchall()
-            return {str(row[0]): int(row[1]) for row in rows}
+                grouped: dict[str, int] = {}
+            else:
+                rows = conn.execute(
+                    "SELECT vault_key_id, COALESCE(SUM(total_tokens), 0) "
+                    "FROM usage_events "
+                    "WHERE provider=? AND created_at>=? "
+                    "AND status>=200 AND status<300 AND vault_key_id!='' "
+                    "GROUP BY vault_key_id",
+                    (provider, float(since)),
+                ).fetchall()
+                grouped = {str(row[0]): int(row[1]) for row in rows}
     except sqlite3.Error:
         return {}
+    with _quota_lock:
+        _by_key_cache[cache_key] = grouped
+    return dict(grouped)
 
 
 def quota_retry_after_s(provider: str) -> int | None:

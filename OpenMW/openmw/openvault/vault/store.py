@@ -6,6 +6,7 @@ import base64
 import contextlib
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from typing import Literal, cast
 
 from openmw.openvault.paths import keys_db_path
 from openmw.openvault.vault.crypto import Seal, mask_secret
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 ProviderKind = Literal[
     "openai",
@@ -92,7 +94,21 @@ class KeyVault:
         self._db_path = db_path if db_path is not None else keys_db_path()
         self._seal = seal if seal is not None else Seal()
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cache_lock = threading.Lock()
+        self._list_cache: list[KeyRecord] | None = None
+        self._secret_cache: dict[str, str] = {}
         self._init_schema()
+
+    def _invalidate_records(self) -> None:
+        with self._cache_lock:
+            self._list_cache = None
+
+    def _invalidate_secrets(self, key_id: str | None = None) -> None:
+        with self._cache_lock:
+            if key_id is None:
+                self._secret_cache.clear()
+            else:
+                self._secret_cache.pop(key_id, None)
 
     @property
     def seal(self) -> Seal:
@@ -105,9 +121,7 @@ class KeyVault:
         return self._db_path
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
@@ -240,23 +254,31 @@ class KeyVault:
         )
 
     def list_keys(self, *, account_id: str | None = None) -> list[KeyRecord]:
-        with contextlib.closing(self._connect()) as conn, conn:
+        with self._cache_lock:
+            listed = self._list_cache
+        if listed is not None:
             if account_id is None:
-                rows = conn.execute(
-                    "SELECT * FROM keys ORDER BY priority ASC, created_at ASC"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT * FROM keys
-                    WHERE account_id = ?
-                    ORDER BY priority ASC, created_at ASC
-                    """,
-                    (account_id,),
-                ).fetchall()
-        return [self._row_to_record(r) for r in rows]
+                return list(listed)
+            return [row for row in listed if row.account_id == account_id]
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT * FROM keys ORDER BY priority ASC, created_at ASC"
+            ).fetchall()
+        records = [self._row_to_record(r) for r in rows]
+        with self._cache_lock:
+            self._list_cache = records
+        if account_id is None:
+            return list(records)
+        return [row for row in records if row.account_id == account_id]
 
     def get(self, key_id: str) -> KeyRecord | None:
+        with self._cache_lock:
+            listed = self._list_cache
+        if listed is not None:
+            for record in listed:
+                if record.id == key_id:
+                    return record
+            return None
         with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM keys WHERE id = ?", (key_id,)).fetchone()
         if row is None:
@@ -264,11 +286,22 @@ class KeyVault:
         return self._row_to_record(row)
 
     def get_secret(self, key_id: str) -> str | None:
+        if self._seal.is_sealed:
+            self._invalidate_secrets()
+        else:
+            with self._cache_lock:
+                cached = self._secret_cache.get(key_id)
+            if cached is not None:
+                return cached
         with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT secret_blob FROM keys WHERE id = ?", (key_id,)).fetchone()
         if row is None:
             return None
-        return self._seal.decrypt(row["secret_blob"])
+        secret = self._seal.decrypt(row["secret_blob"])
+        if not self._seal.is_sealed:
+            with self._cache_lock:
+                self._secret_cache[key_id] = secret
+        return secret
 
     def get_or_create_fingerprint_secret(self) -> bytes:
         """Random HMAC key for this vault, encrypted at rest.
@@ -367,6 +400,7 @@ class KeyVault:
                 ),
             )
             conn.commit()
+        self._invalidate_records()
         record = self.get(key_id)
         assert record is not None
         return record
@@ -423,6 +457,9 @@ class KeyVault:
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(f"UPDATE keys SET {', '.join(fields)} WHERE id = ?", values)
             conn.commit()
+        self._invalidate_records()
+        if secret is not None:
+            self._invalidate_secrets(key_id)
         return self.get(key_id)
 
     def set_owner_service(
@@ -459,13 +496,18 @@ class KeyVault:
                 (owner, space, tenant, time.time(), key_id),
             )
             conn.commit()
+        self._invalidate_records()
         return self.get(key_id)
 
     def delete(self, key_id: str) -> bool:
         with contextlib.closing(self._connect()) as conn, conn:
             cur = conn.execute("DELETE FROM keys WHERE id = ?", (key_id,))
             conn.commit()
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+        if deleted:
+            self._invalidate_records()
+            self._invalidate_secrets(key_id)
+        return deleted
 
     def revoke(self, key_id: str, *, reason: str = "operator_revoke") -> KeyRecord | None:
         """Disable and mark revoked — secret retained encrypted for audit until delete."""
@@ -482,6 +524,7 @@ class KeyVault:
                 (f"revoked:{reason}", time.time(), key_id),
             )
             conn.commit()
+        self._invalidate_records()
         return self.get(key_id)
 
     def rotate(
@@ -518,6 +561,8 @@ class KeyVault:
                 (replacement.id, "rotated:replaced", time.time(), key_id),
             )
             conn.commit()
+        self._invalidate_records()
+        self._invalidate_secrets(key_id)
         return replacement
 
     def incident_kill(
@@ -552,6 +597,8 @@ class KeyVault:
                 )
                 conn.commit()
             killed.append(key.id)
+            self._invalidate_records()
+            self._invalidate_secrets(key.id)
             seen_providers.add(str(key.provider))
 
         secrets = replacement_secrets or {}
@@ -598,6 +645,7 @@ class KeyVault:
                 (status, latency_ms, error, time.time(), time.time(), key_id),
             )
             conn.commit()
+        self._invalidate_records()
 
     def enabled_ordered(self) -> list[KeyRecord]:
         """Every enabled, active key regardless of who owns it.

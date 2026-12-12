@@ -13,12 +13,25 @@ Card numbers below are the standard vendor test PANs (Luhn-valid, not issued).
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
 from openmw.openvault.app import create_app
 
 REVEAL_HEADER = {"X-OpenVault-Reveal": "intentional"}
+
+
+def _keys_db_bytes(home: Path) -> bytes:
+    """keys.db plus WAL/SHM. WAL writes land in the sidecar until checkpoint."""
+    path = home / "keys.db"
+    parts = [path.read_bytes()] if path.is_file() else [b""]
+    for suffix in ("-wal", "-shm"):
+        extra = Path(str(path) + suffix)
+        if extra.is_file():
+            parts.append(extra.read_bytes())
+    return b"".join(parts)
+
 
 VISA_PAN = "4242424242424242"
 VISA_PAN_2 = "4000056655665556"
@@ -67,7 +80,7 @@ def test_card_pan_is_never_written_in_the_clear(tmp_path, monkeypatch):
     client = _client()
     _make_card(client)
 
-    raw = (tmp_path / "keys.db").read_bytes()
+    raw = _keys_db_bytes(tmp_path)
     assert VISA_PAN.encode() not in raw, "the PAN reached disk unencrypted"
     # last4 and brand are stored in the clear on purpose — they are what a
     # chooser UI needs and cannot be used to charge the card.
@@ -79,7 +92,7 @@ def test_password_is_never_written_in_the_clear(tmp_path, monkeypatch):
     client = _client()
     _make_password(client, "correct-horse-battery")
 
-    raw = (tmp_path / "keys.db").read_bytes()
+    raw = _keys_db_bytes(tmp_path)
     assert b"correct-horse-battery" not in raw
 
 
