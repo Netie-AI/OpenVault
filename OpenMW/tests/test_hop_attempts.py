@@ -6,8 +6,8 @@ import asyncio
 import json
 import os
 import sqlite3
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,8 +15,6 @@ from cryptography.fernet import Fernet
 
 from openmw.openvault.route.breaker import reset_all_circuit_breakers
 from openmw.openvault.vault import hop_attempts as hop_mod
-from openmw.openvault.vault import openrouter_probe as probe_mod
-from openmw.openvault.vault import quota as quota_mod
 from openmw.openvault.vault.crypto import Seal
 from openmw.openvault.vault.fallback import FallbackManager
 from openmw.openvault.vault.hop_attempts import load_hop_attempts, record_hop_attempt
@@ -30,46 +28,6 @@ _SECRET = "sk-test-ov93-hop-not-live"
 _REQ = "REQBODY-ov93-unique"
 _MARKER = "RESPBODY-ov93-unique"
 _MODEL = "openai/gpt-oss-120b"
-
-
-class _CloseRecorder:
-    def __init__(self, conn: sqlite3.Connection, closes: list[int]) -> None:
-        self._conn = conn
-        self._closes = closes
-
-    def close(self) -> None:
-        self._closes.append(1)
-        self._conn.close()
-
-    def __enter__(self) -> _CloseRecorder:
-        self._conn.__enter__()
-        return self
-
-    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool | None:
-        result = self._conn.__exit__(exc_type, exc, tb)
-        return bool(result) if result is not None else None
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in {"_conn", "_closes"}:
-            object.__setattr__(self, name, value)
-            return
-        setattr(self._conn, name, value)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._conn, name)
-
-
-class _ConnectProxy:
-    def __init__(self, opens: list[int], closes: list[int]) -> None:
-        self._opens = opens
-        self._closes = closes
-
-    def connect(self, *args: Any, **kwargs: Any) -> _CloseRecorder:
-        self._opens.append(1)
-        return _CloseRecorder(sqlite3.connect(*args, **kwargs), self._closes)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(sqlite3, name)
 
 
 def _db_fd_count(db: Path) -> int | None:
@@ -89,7 +47,7 @@ def _db_fd_count(db: Path) -> int | None:
 
 
 @pytest.fixture(autouse=True)
-def _reset_breakers() -> Any:
+def _reset_breakers() -> Iterator[None]:
     reset_all_circuit_breakers()
     yield
     reset_all_circuit_breakers()
@@ -205,42 +163,39 @@ def test_hop_attempt_retention_prunes_by_age_and_count(
     assert [row.request_id for row in load_hop_attempts(cap_db)] == ["r2", "r3"]
 
 
-def test_hop_attempt_connections_are_closed(tmp_path: Path) -> None:
+def test_hop_attempt_connections_are_pooled(tmp_path: Path) -> None:
+    from openmw.openvault.vault.sqlite_pool import close_pooled_connections, journal_mode
+
     db = tmp_path / "keys.db"
-    opens: list[int] = []
-    closes: list[int] = []
     rounds = 25
-    per_round = 5
-    before = _db_fd_count(db)
-    proxy = _ConnectProxy(opens, closes)
-    with (
-        patch.object(hop_mod, "sqlite3", proxy),
-        patch.object(probe_mod, "sqlite3", proxy),
-        patch.object(quota_mod, "sqlite3", proxy),
-    ):
-        for i in range(rounds):
-            record_hop_attempt(
-                db,
-                request_id=f"req-{i}",
-                key_id="key-ov93",
-                model="m",
-                status="200",
-                latency_ms=i,
-                reason="ok",
-            )
-            assert load_hop_attempts(db)
-            save_openrouter_probe(
-                db,
-                key_id="key-ov93",
-                limit_remaining=float(i),
-                is_free_tier=i % 2 == 0,
-            )
-            assert "key-ov93" in load_openrouter_probes(db)
-            assert tokens_used_for_key(db, provider="groq", vault_key_id="key-ov93", since=0) == 0
-            open_now = _db_fd_count(db)
-            if open_now is not None:
-                assert open_now == 0
-    assert len(opens) == rounds * per_round
-    assert len(closes) == len(opens)
-    if before is not None:
-        assert _db_fd_count(db) == 0
+    after_first: int | None = None
+    for i in range(rounds):
+        record_hop_attempt(
+            db,
+            request_id=f"req-{i}",
+            key_id="key-ov93",
+            model="m",
+            status="200",
+            latency_ms=i,
+            reason="ok",
+        )
+        assert load_hop_attempts(db)
+        save_openrouter_probe(
+            db,
+            key_id="key-ov93",
+            limit_remaining=float(i),
+            is_free_tier=i % 2 == 0,
+        )
+        assert "key-ov93" in load_openrouter_probes(db)
+        assert tokens_used_for_key(db, provider="groq", vault_key_id="key-ov93", since=0) == 0
+        open_now = _db_fd_count(db)
+        if open_now is not None:
+            if after_first is None:
+                after_first = open_now
+            assert open_now == after_first
+            assert 1 <= open_now <= 6
+    assert journal_mode(db) == "wal"
+    close_pooled_connections()
+    leftover = _db_fd_count(db)
+    if leftover is not None:
+        assert leftover == 0

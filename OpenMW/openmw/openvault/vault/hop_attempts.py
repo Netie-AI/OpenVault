@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from openmw.openvault.vault.parks import clip_error_text
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 HOP_ATTEMPT_RETENTION_S = 7 * 24 * 60 * 60
 HOP_ATTEMPT_MAX_ROWS = 2000
@@ -39,10 +40,7 @@ class HopAttempt:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_keys_db(db_path)
 
 
 def _plain(text: str, limit: int) -> str:

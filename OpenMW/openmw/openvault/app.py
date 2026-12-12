@@ -172,6 +172,7 @@ from openmw.openvault.vault.providers import (
 )
 from openmw.openvault.vault.proxy import (
     STRICT_PIN_HEADER,
+    aclose_upstream_client,
     chat_completions,
     drop_gateway_fields,
     prepare_chat_stream,
@@ -1438,6 +1439,10 @@ def create_app(
             openide_url=openide_url,
         )
         yield
+        await aclose_upstream_client()
+        from openmw.openvault.vault.sqlite_pool import close_pooled_connections
+
+        close_pooled_connections()
         if loop_holder["loop"] is not None:
             loop_holder["loop"].stop()
         if chat_holder["loop"] is not None:
@@ -1537,7 +1542,7 @@ def create_app(
     )
 
     @app.get("/api/healthz")
-    def healthz() -> dict[str, Any]:
+    async def healthz() -> dict[str, Any]:
         return {
             "status": "ok",
             "service": "openvault",
@@ -3926,15 +3931,20 @@ def create_app(
     @app.post("/v1/chat/completions", response_model=None)
     async def v1_chat(body: ChatBody, request: Request) -> JSONResponse | StreamingResponse:
         try:
-            caller = resolve_caller(request, api_keys=state_api_keys)
+            caller = await asyncio.to_thread(
+                resolve_caller, request, api_keys=state_api_keys
+            )
         except AuthRefusedError as refusal:
             return JSONResponse(status_code=refusal.status_code, content=refusal.payload)
         identity, tier = caller.identity, caller.tier
         started_at = time.time()
         trace = HopTrace()
         if caller.api_key_id:
-            billable = billable_for_gate(state_usage, caller.api_key_id)
-            blocked = seat_block(
+            billable = await asyncio.to_thread(
+                billable_for_gate, state_usage, caller.api_key_id
+            )
+            blocked = await asyncio.to_thread(
+                seat_block,
                 caller.api_key_id,
                 str(body.model or ""),
                 body.role,
@@ -3954,7 +3964,9 @@ def create_app(
                         **empty_stamps(),
                     },
                 )
-            pack_gate = evaluate_pack(caller.api_key_id, billable)
+            pack_gate = await asyncio.to_thread(
+                evaluate_pack, caller.api_key_id, billable
+            )
             if not pack_gate.get("allowed"):
                 return JSONResponse(
                     status_code=402,
@@ -3968,14 +3980,15 @@ def create_app(
                         **empty_stamps(),
                     },
                 )
-            maybe_capture_question(
+            await asyncio.to_thread(
+                maybe_capture_question,
                 caller.api_key_id,
                 body.messages,
                 db_path=state_usage.db_path,
             )
 
         try:
-            policy = load_route_policy()
+            policy = await asyncio.to_thread(load_route_policy)
         except RoutePolicyError as exc:
             # Fail closed: a cap file nobody can read is not "no caps".
             log.warning("route_policy_invalid", error=str(exc))
@@ -4100,14 +4113,18 @@ def create_app(
             spend.route_role = parse_route_role(body.role)
         except ValueError:
             trace.error_type = "openvault_unknown_role"
-            _record_usage(status=422, total_tokens=0, estimated=False, stream=bool(body.stream))
+            await asyncio.to_thread(
+                _record_usage, status=422, total_tokens=0, estimated=False, stream=bool(body.stream)
+            )
             return JSONResponse(status_code=422, content=unknown_role_body(body.role))
         strict_requested = body.strict is True or strict_header_on(
             request.headers.get(STRICT_PIN_HEADER)
         )
         if spend.route_role is not None and (strict_requested or body.local_only is True):
             trace.error_type = "openvault_role_conflict"
-            _record_usage(status=422, total_tokens=0, estimated=False, stream=bool(body.stream))
+            await asyncio.to_thread(
+                _record_usage, status=422, total_tokens=0, estimated=False, stream=bool(body.stream)
+            )
             flag = "strict" if strict_requested else "local_only"
             return JSONResponse(status_code=422, content=role_conflict_body(flag))
         if ask_budget_enabled():
@@ -4116,8 +4133,12 @@ def create_app(
             if ask_refusal is not None:
                 ask_status, ask_body = ask_refusal
                 trace.error_type = str(ask_body["error"]["type"])
-                _record_usage(
-                    status=ask_status, total_tokens=0, estimated=False, stream=bool(body.stream)
+                await asyncio.to_thread(
+                    _record_usage,
+                    status=ask_status,
+                    total_tokens=0,
+                    estimated=False,
+                    stream=bool(body.stream),
                 )
                 return JSONResponse(status_code=ask_status, content=ask_body)
             trace.route_tier = spend.route_tier
@@ -4129,7 +4150,9 @@ def create_app(
         token_block = spend.check_request_tokens(requested_out)
         if token_block is not None:
             trace.error_type = BUDGET_ERROR_TYPE
-            _record_usage(status=402, total_tokens=0, estimated=False, stream=bool(body.stream))
+            await asyncio.to_thread(
+                _record_usage, status=402, total_tokens=0, estimated=False, stream=bool(body.stream)
+            )
             return JSONResponse(status_code=402, content=token_block.to_body())
 
         # Reserve request + (prompt + max_tokens) budget up front (denial-of-wallet guard).
@@ -4146,7 +4169,8 @@ def create_app(
         )
         if not decision.allowed:
             trace.error_type = "rate_limited"
-            _record_usage(
+            await asyncio.to_thread(
+                _record_usage,
                 status=429,
                 total_tokens=0,
                 estimated=False,
@@ -4182,7 +4206,9 @@ def create_app(
                     reservation_id=decision.reservation_id,
                 )
                 stamped_err = _stamped(result)
-                _record_usage(status=status, total_tokens=0, estimated=False, stream=True)
+                await asyncio.to_thread(
+                    _record_usage, status=status, total_tokens=0, estimated=False, stream=True
+                )
                 return JSONResponse(
                     status_code=status,
                     content=stamped_err,
@@ -4266,7 +4292,9 @@ def create_app(
                 reservation_id=decision.reservation_id,
             )
             trace.error_type = "openvault_vault_sealed"
-            _record_usage(status=403, total_tokens=0, estimated=False, stream=False)
+            await asyncio.to_thread(
+                _record_usage, status=403, total_tokens=0, estimated=False, stream=False
+            )
             return JSONResponse(
                 status_code=403,
                 content={
@@ -4288,7 +4316,9 @@ def create_app(
                 reservation_id=decision.reservation_id,
             )
             trace.error_type = type(exc).__name__
-            _record_usage(status=500, total_tokens=0, estimated=False, stream=False)
+            await asyncio.to_thread(
+                _record_usage, status=500, total_tokens=0, estimated=False, stream=False
+            )
             return JSONResponse(
                 status_code=500,
                 content={
@@ -4321,7 +4351,8 @@ def create_app(
                 cache_read=cache_read,
                 cache_write=cache_write,
             )
-        _record_usage(
+        await asyncio.to_thread(
+            _record_usage,
             status=status,
             total_tokens=actual,
             estimated=measured is None,

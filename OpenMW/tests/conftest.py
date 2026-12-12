@@ -82,6 +82,22 @@ def _send_admin_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(TestClient, "request", _request_with_admin)
 
 
+@pytest.fixture(autouse=True)
+def _reset_gateway_perf_caches() -> None:
+    """Drop pooled sqlite handles and the shared upstream client between tests."""
+    from openmw.openvault.vault.proxy import drop_upstream_client
+    from openmw.openvault.vault.route_policy import reset_policy_cache
+    from openmw.openvault.vault.sqlite_pool import close_pooled_connections
+
+    drop_upstream_client()
+    reset_policy_cache()
+    close_pooled_connections()
+    yield
+    drop_upstream_client()
+    reset_policy_cache()
+    close_pooled_connections()
+
+
 def issue_key(
     client: Any, *, tier: str = "free", label: str = "test-suite"
 ) -> tuple[str, dict[str, str]]:

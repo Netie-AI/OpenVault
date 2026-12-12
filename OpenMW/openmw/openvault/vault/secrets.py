@@ -44,6 +44,7 @@ from typing import Literal, cast
 from urllib.parse import parse_qs, urlparse
 
 from openmw.openvault.paths import keys_db_path
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 from openmw.openvault.vault.crypto import Seal
 
 SecretKind = Literal["password", "payment_card", "recovery_codes", "identity", "totp"]
@@ -357,9 +358,7 @@ class SecretStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _init_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:

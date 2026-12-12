@@ -14,6 +14,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
+
 _DDL = """
 CREATE TABLE IF NOT EXISTS openrouter_probe (
   key_id TEXT PRIMARY KEY,
@@ -60,10 +62,7 @@ def _free_tier(value: object) -> bool | None:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_keys_db(db_path)
 
 
 def _ensure(conn: sqlite3.Connection) -> None:

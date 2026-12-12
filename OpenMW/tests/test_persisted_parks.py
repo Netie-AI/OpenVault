@@ -287,6 +287,8 @@ def _db_fd_count(db: Path) -> int | None:
 
 
 def test_park_db_connections_are_closed(tmp_path: Any) -> None:
+    from openmw.openvault.vault.sqlite_pool import close_pooled_connections
+
     db = tmp_path / "parks.db"
     ensure_park_schema(db)
     closes: list[int] = []
@@ -296,7 +298,7 @@ def test_park_db_connections_are_closed(tmp_path: Any) -> None:
         return _CloseRecorder(real_connect(db_path), closes)
 
     rounds = 25
-    before = _db_fd_count(db)
+    after_first: int | None = None
     with patch.object(parks_mod, "_connect", _wrapped):
         for i in range(rounds):
             save_park(
@@ -313,10 +315,15 @@ def test_park_db_connections_are_closed(tmp_path: Any) -> None:
             assert load_parks(db) == []
             open_now = _db_fd_count(db)
             if open_now is not None:
-                assert open_now == 0
+                if after_first is None:
+                    after_first = open_now
+                assert open_now == after_first
+                assert 1 <= open_now <= 6
     assert len(closes) == rounds * 4
-    if before is not None:
-        assert _db_fd_count(db) == 0
+    close_pooled_connections()
+    leftover = _db_fd_count(db)
+    if leftover is not None:
+        assert leftover == 0
 
 
 def test_scrub_redacts_long_hex_and_csk_key() -> None:

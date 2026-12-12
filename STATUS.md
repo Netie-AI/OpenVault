@@ -20,7 +20,7 @@ Building the product comes before cleanup.
 - One vault: `E:\OpenVault\.openvault`. No second vault.
 - HUMAN_STOP: do not bind `:5000` on a public or LAN interface.
 - HT1-HT5 on epic 18 are cleared (founder 2026-09-04; boxes ticked 2026-09-07). The epic is closed.
-- test-openmw 1504 passed / 7 skipped, run 40998550545 @ 3ba51cdc
+- Gateway hot path (Refs #201, not merged): pooled upstream client, keys.db WAL, cached policy/key lookups, async healthz. Load: `cd OpenMW && uv run python ../scripts/verify/gateway_load.py` (loopback, mock 200 ms upstream). Cap 500 and bind `127.0.0.1` unchanged.
 - CI job `test-web` runs `apps/web` `npm test` on ubuntu-latest with Node 20 (`.github/workflows/ci.yml`).
 - #136 merged at `2483c6c3` (apps/web source-map-js 1.2.2).
 - #142 merged at `122c07e8` (unreferenced real-device smoke script deleted).

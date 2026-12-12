@@ -27,6 +27,7 @@ import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -34,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from openmw.openvault.paths import keys_db_path
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
 
 #: Every issued token starts with this, so a leaked one is greppable in logs and
 #: a support ticket can say "that is an OpenVault key" without seeing the value.
@@ -145,14 +147,37 @@ def looks_like_issued_token(value: str) -> bool:
 class ApiKeyStore:
     """Mint, verify and revoke the keys third-party callers present."""
 
+    _TOUCH_MIN_INTERVAL_S = 30.0
+
     def __init__(self, db_path: Path | None = None) -> None:
         self._db_path = db_path if db_path is not None else keys_db_path()
+        self._verify_lock = threading.Lock()
+        self._verify_cache: dict[str, ApiKeyRecord] = {}
+        self._touch_at: dict[str, float] = {}
         self._ensure_schema()
 
+    def _cache_get(self, digest: str) -> ApiKeyRecord | None:
+        with self._verify_lock:
+            return self._verify_cache.get(digest)
+
+    def _cache_put(self, digest: str, record: ApiKeyRecord) -> None:
+        with self._verify_lock:
+            self._verify_cache[digest] = record
+
+    def _cache_drop_key(self, key_id: str) -> None:
+        with self._verify_lock:
+            drop = [digest for digest, rec in self._verify_cache.items() if rec.key_id == key_id]
+            for digest in drop:
+                del self._verify_cache[digest]
+            self._touch_at.pop(key_id, None)
+
+    def _cache_clear(self) -> None:
+        with self._verify_lock:
+            self._verify_cache.clear()
+            self._touch_at.clear()
+
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self._db_path))
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect_keys_db(self._db_path)
 
     def _ensure_schema(self) -> None:
         with contextlib.closing(self._connect()) as conn, conn:
@@ -230,6 +255,9 @@ class ApiKeyStore:
         if not token:
             return None
         offered = token_digest(token)
+        cached = self._cache_get(offered)
+        if cached is not None:
+            return cached if cached.active else None
         with contextlib.closing(self._connect()) as conn, conn:
             row = conn.execute("SELECT * FROM api_keys WHERE token_sha256=?", (offered,)).fetchone()
         if row is None:
@@ -237,7 +265,10 @@ class ApiKeyStore:
         if not hmac.compare_digest(offered, row["token_sha256"]):
             return None
         record = self._row(row)
-        return record if record.active else None
+        if not record.active:
+            return None
+        self._cache_put(offered, record)
+        return record
 
     def match_issued(self, token: str) -> ApiKeyRecord | None:
         """Hash lookup plus one constant-time digest compare.
@@ -270,10 +301,16 @@ class ApiKeyStore:
 
     def touch(self, key_id: str, *, when: float | None = None) -> None:
         """Record last use. Best-effort — never fails a request that worked."""
+        now = when if when is not None else time.time()
+        with self._verify_lock:
+            last = self._touch_at.get(key_id)
+            if last is not None and now - last < self._TOUCH_MIN_INTERVAL_S:
+                return
+            self._touch_at[key_id] = now
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 "UPDATE api_keys SET last_used_at=? WHERE key_id=?",
-                (when if when is not None else time.time(), key_id),
+                (now, key_id),
             )
             conn.commit()
 
@@ -308,6 +345,7 @@ class ApiKeyStore:
             )
             conn.commit()
             changed = cur.rowcount > 0
+        self._cache_drop_key(clean_id)
         if not changed:
             raise ApiKeyError("no key with that id")
         record = self.get(clean_id)
@@ -323,7 +361,9 @@ class ApiKeyStore:
                 (reason.strip()[:200], key_id),
             )
             conn.commit()
-            return cur.rowcount > 0
+            changed = cur.rowcount > 0
+        self._cache_drop_key(key_id)
+        return changed
 
 
 __all__ = [

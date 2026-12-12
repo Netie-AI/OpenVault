@@ -1,7 +1,7 @@
 """FreeRoute role routing, price table, and hard spend caps (ROUTE-ROLE-BUDGET-01).
 
-One policy file, loaded per request so an operator edit applies without a
-restart:
+One policy file, cached in process and reloaded when a source file's mtime
+or size changes, so an operator edit still applies without a restart:
 
 * ``route_policy.json`` next to this module holds the shipped defaults.
 * ``OPENVAULT_ROUTE_POLICY`` names an operator file layered on top. A role list
@@ -23,6 +23,7 @@ Three rules the gateway relies on:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -333,6 +334,36 @@ def _parse_provider_access(raw: Any, where: str) -> dict[str, frozenset[str]]:
     return out
 
 
+_POLICY_LOCK = threading.Lock()
+_policy_cache_key: tuple[object, ...] | None = None
+_policy_cache: RoutePolicy | None = None
+_policy_cache_error: RoutePolicyError | None = None
+
+
+def _stat_fingerprint(path: Path) -> tuple[str, str]:
+    """``(resolved path, sha256 of bytes)``. Missing files use an empty digest."""
+    resolved = str(path)
+    try:
+        resolved = str(path.resolve())
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        return (resolved, digest)
+    except OSError:
+        return (resolved, "")
+
+
+def _policy_fingerprint(paths: list[Path], override: str) -> tuple[object, ...]:
+    return (override, tuple(_stat_fingerprint(path) for path in paths))
+
+
+def reset_policy_cache() -> None:
+    """Drop the cached policy. Tests that swap env paths call this."""
+    global _policy_cache_key, _policy_cache, _policy_cache_error
+    with _POLICY_LOCK:
+        _policy_cache_key = None
+        _policy_cache = None
+        _policy_cache_error = None
+
+
 def _read_layer(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -348,10 +379,34 @@ def _read_layer(path: Path) -> dict[str, Any]:
 
 def load_route_policy() -> RoutePolicy:
     """Shipped defaults plus the ``OPENVAULT_ROUTE_POLICY`` file, if set."""
+    global _policy_cache_key, _policy_cache, _policy_cache_error
     paths = [DEFAULT_POLICY_PATH]
     override = (os.environ.get(POLICY_ENV) or "").strip()
     if override:
         paths.append(Path(override))
+    key = _policy_fingerprint(paths, override)
+    with _POLICY_LOCK:
+        if _policy_cache_key == key:
+            if _policy_cache_error is not None:
+                raise RoutePolicyError(str(_policy_cache_error))
+            if _policy_cache is not None:
+                return _policy_cache
+    try:
+        policy = _load_route_policy_uncached(paths)
+    except RoutePolicyError as exc:
+        with _POLICY_LOCK:
+            _policy_cache_key = key
+            _policy_cache = None
+            _policy_cache_error = RoutePolicyError(str(exc))
+        raise
+    with _POLICY_LOCK:
+        _policy_cache_key = key
+        _policy_cache = policy
+        _policy_cache_error = None
+    return policy
+
+
+def _load_route_policy_uncached(paths: list[Path]) -> RoutePolicy:
     roles: dict[str, tuple[RoleHop, ...]] = {}
     models: list[tuple[str, ModelPrice]] = []
     key_caps: dict[str, SpendCap] = {}
@@ -788,6 +843,7 @@ _PENDING: dict[str, float] = {}
 def reset_pending() -> None:
     with _PENDING_LOCK:
         _PENDING.clear()
+    reset_policy_cache()
 
 
 @dataclass
@@ -1225,6 +1281,7 @@ __all__ = [
     "requested_completions",
     "reset_escalations",
     "reset_pending",
+    "reset_policy_cache",
     "role_conflict_body",
     "unknown_role_body",
     "usage_cache_counts",

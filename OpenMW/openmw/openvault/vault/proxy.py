@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import json
 import math
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 import httpx
 import structlog
@@ -63,6 +65,83 @@ from openmw.openvault.vault.store import KeyRecord, KeyVault
 from openmw.openvault.vault.usage_store import HopTrace
 
 log = structlog.get_logger()
+
+_T = TypeVar("_T")
+_UPSTREAM_LIMITS = httpx.Limits(max_keepalive_connections=32, max_connections=100)
+_upstream_client: httpx.AsyncClient | None = None
+_upstream_factory: Any = None
+_upstream_lock: asyncio.Lock | None = None
+
+
+def _client_is_closed(client: object) -> bool:
+    """True only for a real closed httpx client. MagicMock.is_closed is not a bool."""
+    return getattr(client, "is_closed", False) is True
+
+
+def _upstream_lock_obj() -> asyncio.Lock:
+    global _upstream_lock
+    if _upstream_lock is None:
+        _upstream_lock = asyncio.Lock()
+    return _upstream_lock
+
+
+async def _aclose_quietly(client: object) -> None:
+    aclose = getattr(client, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        result = aclose()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        return
+
+
+async def get_upstream_client(timeout_s: float = 60.0) -> httpx.AsyncClient:
+    """One pooled AsyncClient for the process. TLS certs load once."""
+    global _upstream_client, _upstream_factory
+    factory = httpx.AsyncClient
+    client = _upstream_client
+    if client is not None and _upstream_factory is factory and not _client_is_closed(client):
+        return client
+    async with _upstream_lock_obj():
+        factory = httpx.AsyncClient
+        client = _upstream_client
+        if client is not None and _upstream_factory is factory and not _client_is_closed(client):
+            return client
+        old = _upstream_client
+        _upstream_client = None
+        if old is not None:
+            await _aclose_quietly(old)
+        try:
+            created = factory(timeout=timeout_s, limits=_UPSTREAM_LIMITS)
+        except TypeError:
+            created = factory()
+        _upstream_client = created
+        _upstream_factory = factory
+        return created
+
+
+async def aclose_upstream_client() -> None:
+    """Close the shared client. App lifespan calls this on shutdown."""
+    global _upstream_client, _upstream_factory
+    client = _upstream_client
+    _upstream_client = None
+    _upstream_factory = None
+    if client is not None:
+        await _aclose_quietly(client)
+
+
+def drop_upstream_client() -> None:
+    """Drop the cached client without awaiting aclose. Tests only."""
+    global _upstream_client, _upstream_factory
+    _upstream_client = None
+    _upstream_factory = None
+
+
+async def _run_blocking(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
+    return await asyncio.to_thread(fn, *args, **kwargs)
+
 
 _SEALED_MESSAGE = "vault is sealed; POST /api/vault/unseal with the passphrase first"
 
@@ -1343,7 +1422,9 @@ async def chat_completions(
     trace = trace if trace is not None else HopTrace()
     request_id = uuid.uuid4().hex
     work = dict(body)
-    walk = _open_walk(vault, fallback, work, tenant=tenant, trace=trace, path="chat_completions")
+    walk = await _run_blocking(
+        _open_walk, vault, fallback, work, tenant=tenant, trace=trace, path="chat_completions"
+    )
     if walk.early is not None:
         return walk.early
     local_only = walk.local_only
@@ -1357,7 +1438,8 @@ async def chat_completions(
     considered = 0
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
-    async with httpx.AsyncClient(timeout=timeout_s) as client:
+    client = await get_upstream_client(timeout_s)
+    if client is not None:
         for cand, role_models in _walk_plan(candidates, spend):
             considered += 1
             if _provider_denied(spend, cand, errors):
@@ -1369,7 +1451,7 @@ async def chat_completions(
                 continue
 
             try:
-                secret = _secret_for_candidate(vault, cand, errors)
+                secret = await _run_blocking(_secret_for_candidate, vault, cand, errors)
             except VaultSealedError:
                 trace.error_type = "openvault_vault_sealed"
                 return _sealed_refusal()
@@ -1455,10 +1537,13 @@ async def chat_completions(
                     continue
                 hop_body = decision.body
                 before_admit = resolve_requested_budget(hop_body)[0]
-                blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
+                blocked = await _run_blocking(
+                    _admit_hop, spend, cand, model, hop_body, prompt_estimate
+                )
                 if blocked is not None:
                     other_skips += 1
-                    _note_budget_skip(
+                    await _run_blocking(
+                        _note_budget_skip,
                         vault,
                         request_id=request_id,
                         cand=cand,
@@ -1479,10 +1564,13 @@ async def chat_completions(
                             client, secret, hop_body, model, trace=trace
                         )
                     else:
-                        resp = await client.post(url, headers=headers, json=hop_body)
+                        resp = await client.post(
+                            url, headers=headers, json=hop_body, timeout=timeout_s
+                        )
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
-                    _ledger_attempt(
+                    await _run_blocking(
+                        _ledger_attempt,
                         vault,
                         request_id=request_id,
                         key_id=cand.key_id,
@@ -1491,7 +1579,9 @@ async def chat_completions(
                         started=started,
                         reason="timeout",
                     )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
+                    await _run_blocking(
+                        _apply_candidate_outcome, vault, fallback, cand, outcome, "timeout"
+                    )
                     errors.append(f"{cand.label}: timeout")
                     if cand.served_local:
                         local_fail_reason = REASON_UNREACHABLE
@@ -1499,7 +1589,8 @@ async def chat_completions(
                     break
                 except (httpx.HTTPError, OSError) as exc:
                     outcome = classify_attempt(None, str(exc))
-                    _ledger_attempt(
+                    await _run_blocking(
+                        _ledger_attempt,
                         vault,
                         request_id=request_id,
                         key_id=cand.key_id,
@@ -1508,7 +1599,9 @@ async def chat_completions(
                         started=started,
                         reason="transport_error",
                     )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
+                    await _run_blocking(
+                        _apply_candidate_outcome, vault, fallback, cand, outcome, str(exc)
+                    )
                     errors.append(f"{cand.label}: {exc}")
                     if cand.served_local:
                         local_fail_reason = REASON_UNREACHABLE
@@ -1525,7 +1618,8 @@ async def chat_completions(
                     body_text if status_code >= 400 else None,
                     headers=dict(resp.headers),
                 )
-                _ledger_attempt(
+                await _run_blocking(
+                    _ledger_attempt,
                     vault,
                     request_id=request_id,
                     key_id=cand.key_id,
@@ -1536,8 +1630,15 @@ async def chat_completions(
                 )
                 err = f"HTTP {status_code}"
                 snippet = provider_error_text(body_text, status=status_code)
-                step = _on_model_outcome(
-                    vault, fallback, cand, outcome, err, model, error_text=snippet
+                step = await _run_blocking(
+                    _on_model_outcome,
+                    vault,
+                    fallback,
+                    cand,
+                    outcome,
+                    err,
+                    model,
+                    error_text=snippet,
                 )
                 _remember_pin_failure(pin_fail, outcome)
                 _stamp_pin_wait(
@@ -1661,7 +1762,9 @@ async def prepare_chat_stream(
     trace = trace if trace is not None else HopTrace()
     request_id = uuid.uuid4().hex
     work = dict(body)
-    walk = _open_walk(vault, fallback, work, tenant=tenant, trace=trace, path="prepare_chat_stream")
+    walk = await _run_blocking(
+        _open_walk, vault, fallback, work, tenant=tenant, trace=trace, path="prepare_chat_stream"
+    )
     if walk.early is not None:
         return walk.early
     local_only = walk.local_only
@@ -1677,10 +1780,11 @@ async def prepare_chat_stream(
     considered = 0
     anthropic_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
-    client = httpx.AsyncClient(timeout=timeout_s)
+    client = await get_upstream_client(timeout_s)
 
     async def _close_client() -> None:
-        await client.aclose()
+        # Shared pooled client: lifespan closes it. Do not aclose per stream.
+        return None
 
     errors.extend(_role_walk_notes(candidates, spend))
     try:
@@ -1695,7 +1799,7 @@ async def prepare_chat_stream(
                 continue
 
             try:
-                secret = _secret_for_candidate(vault, cand, errors)
+                secret = await _run_blocking(_secret_for_candidate, vault, cand, errors)
             except VaultSealedError:
                 await _close_client()
                 trace.error_type = "openvault_vault_sealed"
@@ -1785,10 +1889,19 @@ async def prepare_chat_stream(
                 hop_payload = decision.body
                 hop_payload["stream"] = True
                 before_admit = resolve_requested_budget(hop_payload)[0]
-                blocked = _admit_hop(spend, cand, model, hop_payload, prompt_estimate, stream=True)
+                blocked = await _run_blocking(
+                    _admit_hop,
+                    spend,
+                    cand,
+                    model,
+                    hop_payload,
+                    prompt_estimate,
+                    stream=True,
+                )
                 if blocked is not None:
                     other_skips += 1
-                    _note_budget_skip(
+                    await _run_blocking(
+                        _note_budget_skip,
                         vault,
                         request_id=request_id,
                         cand=cand,
@@ -1808,7 +1921,8 @@ async def prepare_chat_stream(
                     resp = await client.send(req, stream=True)
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
-                    _ledger_attempt(
+                    await _run_blocking(
+                        _ledger_attempt,
                         vault,
                         request_id=request_id,
                         key_id=cand.key_id,
@@ -1817,7 +1931,9 @@ async def prepare_chat_stream(
                         started=started,
                         reason="timeout",
                     )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
+                    await _run_blocking(
+                        _apply_candidate_outcome, vault, fallback, cand, outcome, "timeout"
+                    )
                     errors.append(f"{cand.label}: timeout")
                     if cand.served_local:
                         local_fail_reason = REASON_UNREACHABLE
@@ -1825,7 +1941,8 @@ async def prepare_chat_stream(
                     break
                 except (httpx.HTTPError, OSError) as exc:
                     outcome = classify_attempt(None, str(exc))
-                    _ledger_attempt(
+                    await _run_blocking(
+                        _ledger_attempt,
                         vault,
                         request_id=request_id,
                         key_id=cand.key_id,
@@ -1834,7 +1951,9 @@ async def prepare_chat_stream(
                         started=started,
                         reason="transport_error",
                     )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
+                    await _run_blocking(
+                        _apply_candidate_outcome, vault, fallback, cand, outcome, str(exc)
+                    )
                     errors.append(f"{cand.label}: {exc}")
                     if cand.served_local:
                         local_fail_reason = REASON_UNREACHABLE
@@ -1851,7 +1970,8 @@ async def prepare_chat_stream(
                     outcome = classify_attempt(
                         resp.status_code, body_text, headers=dict(resp.headers)
                     )
-                    _ledger_attempt(
+                    await _run_blocking(
+                        _ledger_attempt,
                         vault,
                         request_id=request_id,
                         key_id=cand.key_id,
@@ -1862,8 +1982,15 @@ async def prepare_chat_stream(
                     )
                     err = f"HTTP {resp.status_code}"
                     snippet = provider_error_text(body_text, status=resp.status_code)
-                    step = _on_model_outcome(
-                        vault, fallback, cand, outcome, err, model, error_text=snippet
+                    step = await _run_blocking(
+                        _on_model_outcome,
+                        vault,
+                        fallback,
+                        cand,
+                        outcome,
+                        err,
+                        model,
+                        error_text=snippet,
                     )
                     _remember_pin_failure(pin_fail, outcome)
                     _stamp_pin_wait(
@@ -1898,7 +2025,8 @@ async def prepare_chat_stream(
                     break
 
                 outcome = classify_attempt(resp.status_code, "", headers=dict(resp.headers))
-                _ledger_attempt(
+                await _run_blocking(
+                    _ledger_attempt,
                     vault,
                     request_id=request_id,
                     key_id=cand.key_id,
@@ -1907,7 +2035,9 @@ async def prepare_chat_stream(
                     started=started,
                     reason=outcome.reason or "",
                 )
-                _on_model_outcome(vault, fallback, cand, outcome, "", model)
+                await _run_blocking(
+                    _on_model_outcome, vault, fallback, cand, outcome, "", model
+                )
                 log.info(
                     "openvault_proxy_stream_ok",
                     key_ref=cand.key_id[:8],

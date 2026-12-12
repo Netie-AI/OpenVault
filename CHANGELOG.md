@@ -2,6 +2,23 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-12 - Gateway hot path: pooled HTTP client, WAL sqlite, cached policy (Refs #201)
+
+- One shared `httpx.AsyncClient` for upstream hops. TLS certs load once. Lifespan `aclose`s it. MagicMock `is_closed` is not treated as a real close.
+- `keys.db` opens in WAL (`PRAGMA journal_mode=WAL`, `synchronous=NORMAL`) through `sqlite_pool.py`. Thread-local handles survive `contextlib.closing`. `close_all()` really closes every thread so tests can delete temp files.
+- Route policy, issued-key verify, vault list/secret, and quota sums are cached with invalidation on write (or file hash for policy). `v1_chat` and hop sqlite/file work run in `asyncio.to_thread`. `GET /api/healthz` is async so a blocked pool cannot stall it.
+- Load script: `OpenMW && uv run python ../scripts/verify/gateway_load.py`. Temp `OPENVAULT_HOME`, mock 200 ms upstream, bind `127.0.0.1` only. Does not set `OPENVAULT_ALLOW_PUBLIC_BIND`. Does not print tokens. Daily Claude cap (500) is unchanged. One vault.
+- This rig, mock 200 ms upstream, healthz probed under chat load (not a second 100-wide flood):
+
+  | conc | before req/s | after req/s | before healthz p95 | after healthz p95 |
+  | --- | --- | --- | --- | --- |
+  | 10 | 18.85 | 45.59 | 226 ms | 14 ms |
+  | 50 | 27.05 | 125.42 | 925 ms | 15 ms |
+  | 100 | 27.92 | 121.14 | 1799 ms | 14 ms |
+
+- OpenMW pytest: 1843 passed, 7 skipped (baseline 1835 passed).
+- `tier:full` (auth, keys, sqlite, proxy client).
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.

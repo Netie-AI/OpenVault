@@ -17,6 +17,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from openmw.openvault.vault.sqlite_pool import connect_keys_db
+
 ERROR_TEXT_MAX = 200
 
 # Prefixes before the 32+ catch-all so a short csk- or xai- key still matches.
@@ -100,10 +102,7 @@ def provider_error_text(raw: str | None, *, status: int | None = None) -> str:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect_keys_db(db_path)
 
 
 def ensure_park_schema(db_path: Path) -> None:
