@@ -230,6 +230,30 @@ def test_every_model_429_parks_the_key(vault: KeyVault) -> None:
         assert mgr.model_is_parked(key.id, model)
 
 
+def test_410_is_model_unavailable_and_walk_continues(vault: KeyVault) -> None:
+    gone = classify_attempt(410, '{"error":{"message":"model is gone"}}')
+    assert gone.attempt_class == "model_unavailable"
+    assert gone.job == "continue_chain"
+    assert gone.candidate == "eject_for_job"
+
+    primary = _hop(vault, "groq-gone", role="primary", secret="gsk-test-ov230-gone")
+    backup = _hop(vault, "groq-ok", role="backup", secret="gsk-test-ov230-ok")
+    mgr = FallbackManager(vault)
+    dead = _response(410, '{"error":{"message":"This model has been retired"}}')
+    ok = _response(200, '{"id":"chatcmpl-hop2"}', {"id": "chatcmpl-hop2", "choices": []})
+    mock = _client(dead, ok)
+
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        status, payload = asyncio.run(chat_completions(vault, mgr, _chat(_MODEL_A)))
+
+    assert status == 200
+    assert isinstance(payload, dict)
+    assert payload.get("id") == "chatcmpl-hop2"
+    assert mock.post.await_count == 2
+    assert mgr._circuit(primary.id).failures == 0
+    assert mgr._circuit(backup.id).failures == 0
+
+
 def test_404_is_model_unavailable_and_plain_400_is_dead() -> None:
     missing = classify_attempt(404, f'{{"code":"model_not_found","message":"{_RESP}"}}')
     assert missing.attempt_class == "model_unavailable"

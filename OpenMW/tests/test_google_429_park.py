@@ -519,6 +519,40 @@ def test_four_hundred_digit_delay_does_not_crash_the_handler(vault: KeyVault) ->
     assert mgr.key_park_reason(google.id) == "credits_exhausted"
 
 
+def test_google_hop_forwards_openai_tools(vault: KeyVault) -> None:
+    """Gemini uses the OpenAI-compat URL. Tools are not translated or refused."""
+    _google, mgr = _two_hops(vault)
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "run_sql",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        }
+    ]
+    ok = _response(
+        200,
+        '{"id":"gemini-tools"}',
+        {"id": "gemini-tools", "choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+    )
+    mock = _client(ok)
+    body = {
+        "model": _GEMINI,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": tools,
+        "tool_choice": "auto",
+    }
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        status, payload = asyncio.run(chat_completions(vault, mgr, body))
+    assert status == 200
+    assert isinstance(payload, dict)
+    posted = mock.post.await_args_list[0].kwargs.get("json") or {}
+    assert posted["tools"] == tools
+    assert posted["tool_choice"] == "auto"
+    assert _urls(mock) == [f"{_GOOGLE}/chat/completions"]
+
+
 def test_deeply_nested_429_does_not_crash_the_handler(vault: KeyVault) -> None:
     nested = '{"error":' * 20_000 + '"x"' + "}" * 20_000
     google, mgr = _two_hops(vault)

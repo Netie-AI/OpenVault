@@ -126,6 +126,25 @@ def _openai_ok(model: str) -> MagicMock:
     return resp
 
 
+def _claude_tool_reply() -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.text = ""
+    resp.headers = {"request-id": "req_tools"}
+    resp.json = MagicMock(
+        return_value={
+            "id": "msg_tools",
+            "type": "message",
+            "model": _SONNET,
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_f", "name": "f", "input": {"x": 1}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 40, "output_tokens": 10},
+        }
+    )
+    return resp
+
+
 def _claude_ok(
     text: str = "claude says hi", tokens_in: int = 40, tokens_out: int = 10
 ) -> MagicMock:
@@ -476,26 +495,53 @@ def test_a_per_request_cap_below_the_floor_skips_claude_with_a_reason(
 # --- request shapes the adapter will not translate ---------------------------
 
 
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {"tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]},
-        {"n": 2},
-        {"stream": True},
-    ],
-)
-def test_unsupported_requests_are_a_typed_400_with_no_hold_or_call(
-    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any]
+def test_n_gt_1_against_only_anthropic_is_a_typed_400_with_no_hold_or_call(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     claude = _key(vault, "anthropic")
     _policy(tmp_path, monkeypatch, _optin_policy(claude.id))
     rec = _Recorder()
 
-    resp = _post(_client(vault), rec, {"role": "escalate", "service_id": "cortex", **extra})
+    resp = _post(_client(vault), rec, {"role": "escalate", "service_id": "cortex", "n": 2})
 
     assert resp.status_code == 400
     assert resp.json()["error"]["type"] == "openvault_anthropic_unsupported"
     assert rec.urls == []
+    details = resp.json()["error"]["details"]
+    assert any("n > 1" in d for d in details)
+
+
+def test_tools_are_posted_to_anthropic_and_mapped_back(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    claude = _key(vault, "anthropic")
+    _policy(tmp_path, monkeypatch, _optin_policy(claude.id))
+    rec = _Recorder(_claude_tool_reply())
+
+    resp = _post(
+        _client(vault),
+        rec,
+        {
+            "role": "escalate",
+            "service_id": "cortex",
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "f",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert rec.urls == [_ANTHROPIC_URL]
+    assert rec.bodies[0]["tools"][0]["name"] == "f"
+    call = resp.json()["choices"][0]["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "f"
+    assert call["id"] == "toolu_f"
 
 
 # --- secrets -----------------------------------------------------------------

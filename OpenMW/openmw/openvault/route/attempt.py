@@ -59,8 +59,8 @@ def _body_says_model_unavailable(error_text: str | None) -> bool:
 
 
 def _is_model_unavailable(status: int, error_text: str | None) -> bool:
-    """404 always. 400/422 only when the body names a dead model."""
-    if status == 404:
+    """404/410 always. 400/422 only when the body names a dead model."""
+    if status in (404, 410):
         return True
     return status in (400, 422) and _body_says_model_unavailable(error_text)
 
