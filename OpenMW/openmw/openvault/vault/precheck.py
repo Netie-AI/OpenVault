@@ -265,6 +265,35 @@ async def precheck_one(vault: KeyVault, key_id: str) -> PrecheckResult:
         )
         return PrecheckResult(key_id, "error", None, "secret missing")
     result = await probe_key(record, secret)
+    # A models-list or /api/v1/key probe must not revive a key that chat just
+    # refused with 401/403. OpenRouter GET /api/v1/key answers 200 while chat
+    # is 403, so a 60s precheck used to put dead keys back in rotation.
+    # Only a chat 2xx (this walk, or chat_probe) clears auth_fail. Refs #201.
+    current = vault.get(key_id)
+    if (
+        current is not None
+        and current.precheck_status == "auth_fail"
+        and result.status != "auth_fail"
+    ):
+        log.info(
+            "openvault_precheck_auth_fail_sticky",
+            key_ref=_key_ref(key_id),
+            label=record.label,
+            provider=record.provider,
+            role=record.role,
+            probed=result.status,
+            status="auth_fail",
+            latency_ms=result.latency_ms,
+            error=current.last_error,
+        )
+        return PrecheckResult(
+            key_id,
+            "auth_fail",
+            result.latency_ms,
+            current.last_error,
+            limit_remaining=result.limit_remaining,
+            is_free_tier=result.is_free_tier,
+        )
     vault.set_precheck(
         key_id,
         status=result.status,

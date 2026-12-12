@@ -119,6 +119,26 @@ def test_404_model_not_found_is_served_by_hop_2(vault: KeyVault) -> None:
     assert mgr._circuit(primary.id).failures == 0
 
 
+def test_410_retired_model_is_served_by_hop_2(vault: KeyVault) -> None:
+    primary = _hop(vault, "groq-a", role="primary", secret="gsk-test-ov230-aaaa")
+    backup = _hop(vault, "groq-b", role="backup", secret="gsk-test-ov230-bbbb")
+    mgr = FallbackManager(vault)
+    dead = _response(410, '{"error":{"message":"this model has been retired"}}')
+    ok = _response(200, '{"id":"chatcmpl-hop2"}', {"id": "chatcmpl-hop2", "choices": []})
+    mock = _client(dead, ok)
+    trace = HopTrace()
+
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        status, payload = asyncio.run(chat_completions(vault, mgr, _chat(_MODEL_A), trace=trace))
+
+    assert status == 200
+    assert isinstance(payload, dict)
+    assert payload.get("id") == "chatcmpl-hop2"
+    assert trace.vault_key_id == backup.id
+    assert trace.vault_key_id != primary.id
+    assert mock.post.await_count == 2
+
+
 def test_malformed_400_returns_400_after_one_upstream_call(vault: KeyVault) -> None:
     _hop(vault, "groq-a", role="primary", secret="gsk-test-ov76-cccc")
     _hop(vault, "groq-b", role="backup", secret="gsk-test-ov76-dddd")
@@ -244,6 +264,11 @@ def test_404_is_model_unavailable_and_plain_400_is_dead() -> None:
     retired = classify_attempt(422, "The model has been decommissioned")
     assert retired.attempt_class == "model_unavailable"
     assert retired.job == "continue_chain"
+
+    gone = classify_attempt(410, "this model has been retired")
+    assert gone.attempt_class == "model_unavailable"
+    assert gone.job == "continue_chain"
+    assert gone.candidate == "eject_for_job"
 
     caller = classify_attempt(400, "model field is required")
     assert caller.attempt_class == "non_retryable"

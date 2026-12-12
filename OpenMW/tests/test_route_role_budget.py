@@ -385,23 +385,48 @@ def test_a_schema_label_never_goes_upstream(vault: KeyVault) -> None:
     resp = _post(
         _client(vault),
         rec,
-        {"role": "reason", "schema": "QualifierVerifyReply", "response_format": fmt},
+        {
+            "role": "reason",
+            "schema": "QualifierVerifyReply",
+            "reading": 1,
+            "response_format": fmt,
+        },
     )
 
     assert resp.status_code == 200, resp.text
     assert "schema" not in rec.bodies[0]
+    assert "reading" not in rec.bodies[0]
     assert rec.bodies[0]["response_format"] == fmt
     assert resp.json()["model"] == first.model
+
+
+def test_a_reading_field_never_goes_upstream(vault: KeyVault) -> None:
+    """DMS grain_ai posts top-level reading=1 with schema=GrainReading. Refs #190."""
+    for provider in _ALLOWED_PROVIDERS:
+        _key(vault, provider)
+    first = load_route_policy().hops_for("grain")[0]
+    rec = _Recorder(_ok(first.model))
+    resp = _post(
+        _client(vault),
+        rec,
+        {"role": "grain", "schema": "GrainReading", "reading": 1},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert rec.bodies
+    assert "schema" not in rec.bodies[0]
+    assert "reading" not in rec.bodies[0]
+    assert "role" not in rec.bodies[0]
 
 
 def test_a_schema_label_never_goes_upstream_on_the_pool_walk(vault: KeyVault) -> None:
     for provider in _ALLOWED_PROVIDERS:
         _key(vault, provider)
     rec = _Recorder(*[_ok("any") for _ in range(4)])
-    resp = _post(_client(vault), rec, {"schema": "ChartSpec"})
+    resp = _post(_client(vault), rec, {"schema": "ChartSpec", "reading": 3})
 
     assert resp.status_code == 200, resp.text
-    assert rec.bodies and all("schema" not in b for b in rec.bodies)
+    assert rec.bodies and all("schema" not in b and "reading" not in b for b in rec.bodies)
 
 
 @pytest.mark.parametrize("role", ROUTE_ROLES)

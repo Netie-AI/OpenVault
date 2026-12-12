@@ -237,6 +237,7 @@ from openmw.openvault.vault.store import (
 )
 from openmw.openvault.vault.system_plane import EntitlementStore
 from openmw.openvault.vault.usage_store import HopTrace, UsageEvent, UsageStore
+from openmw.openvault.vault.walk_deadline import MAX_WAIT_HEADER, WalkDeadline
 
 log = structlog.get_logger()
 
@@ -4169,9 +4170,16 @@ def create_app(
             payload["strict"] = True
         rate_headers = limiter.headers_for(identity, tier=tier)
 
+        deadline = WalkDeadline.from_header(request.headers.get(MAX_WAIT_HEADER))
         if body.stream:
             status, result = await prepare_chat_stream(
-                state_vault, fallback, payload, trace=trace, tenant=identity, spend=spend
+                state_vault,
+                fallback,
+                payload,
+                trace=trace,
+                tenant=identity,
+                spend=spend,
+                deadline=deadline,
             )
             if isinstance(result, dict):
                 limiter.settle(
@@ -4255,7 +4263,13 @@ def create_app(
 
         try:
             status, result = await chat_completions(
-                state_vault, fallback, payload, trace=trace, tenant=identity, spend=spend
+                state_vault,
+                fallback,
+                payload,
+                trace=trace,
+                tenant=identity,
+                spend=spend,
+                deadline=deadline,
             )
         except VaultSealedError:
             limiter.settle(

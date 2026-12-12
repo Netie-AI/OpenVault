@@ -13,8 +13,26 @@ Contract for Cortex #303/#304 on `POST /v1/chat/completions`. Code:
 | `role` anything else (`""`, `"SQL"`, `"chat"`, `7`) | - | **422** `openvault_unknown_role`, with `allowed: ["sql","tool","reason","summarize","grain","ontology","escalate"]`. No upstream call. |
 | `role` with `strict` (or `X-OpenVault-Strict`) or `local_only` | - | **422** `openvault_role_conflict`, with `conflicts_with`. |
 | `service_id` | string, max 128 | Budget scope for a loopback caller, e.g. `cortex`. An issued `ov_` key is always its own scope (its key id), and this field is ignored for keyed callers. Default: the loopback host. |
+| `schema` | string label | Gateway only. DMS names its response schema here (`QualifierVerifyReply`, `GrainReading`). Not an OpenAI field. Stripped before any upstream call. The real JSON schema stays in `response_format`. |
+| `reading` | number | Gateway only. DMS grain index. Stripped before any upstream call. |
 
-Neither `role` nor `service_id` is forwarded upstream.
+Neither `role`, `service_id`, `schema`, nor `reading` is forwarded upstream.
+
+Header `X-OpenVault-Max-Wait-S` is the caller's wall-clock budget for the whole
+provider walk (seconds). Missing or junk keeps the server default
+(`OPENVAULT_WALK_DEADLINE_S`, else 45s). Values are clamped to 2-120s, so a
+caller cannot ask for a 58-minute walk. When the budget is gone the gateway
+returns **504** `openvault_walk_timeout` with `deadline_s` and the hops already
+tried in `details`. Each hop's send timeout is the remaining budget, capped at
+`OPENVAULT_HOP_TIMEOUT_S` (else 20s). Hops whose recent p50 cannot fit in the
+remaining budget, or that have consecutive timeouts/errors, are skipped or
+moved later. A chat 401/403 keeps the key `auth_fail` until a real chat 2xx
+(or chat probe 2xx); a models-list precheck cannot put it back in rotation.
+
+A hop that answers 404 or 410 (retired model) is recorded against that hop and
+the walk continues. Tools / `n > 1` on an Anthropic hop skip that hop as
+`unsupported` (named in `details`) and continue; they are a 400 for the whole
+request only when no later hop can serve.
 
 ## Response stamps
 
@@ -216,9 +234,9 @@ request names a role. The same #148 caps and `model` / `provider` / `tokens_in` 
 `tokens_out` / `est_cost_usd` stamps apply. A 401, 429, or 529 (overload,
 mapped to 503) walks to the next hop in that role.
 
-`stream: true` is not translated. If a later hop can stream, the walk uses it.
-If anthropic was the only hop, the response is 400
-`openvault_anthropic_unsupported`.
+`stream: true`, `tools`, and `n > 1` are not translated. If a later hop can
+serve that shape, the walk uses it. If anthropic was the only hop, the
+response is 400 `openvault_anthropic_unsupported`.
 
 ## Per-ask budget and light-first tiers (COST-ROUTER-01, Refs #195)
 
