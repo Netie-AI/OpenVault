@@ -2,6 +2,24 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-12 - Claude hop translates OpenAI tools and streams (Refs #230)
+
+- The Anthropic Messages adapter maps OpenAI `tools` / `functions`, `tool_choice`,
+  assistant `tool_calls`, and `role: tool` messages to Anthropic `tools`,
+  `tool_choice`, `tool_use`, and `tool_result`. Reply `tool_use` blocks become
+  OpenAI `choices[0].message.tool_calls` with JSON-string `arguments` and
+  `finish_reason: tool_calls`. Streaming Anthropic SSE is translated to OpenAI
+  chunks in both text and tool-call form.
+- A remaining untranslatable shape (`n > 1`, images) skips that hop, is named in
+  `details`, and does not 400 the whole request unless every hop was that skip.
+- HTTP 410 (retired model) is `model_unavailable` like 404: record the hop and
+  continue the walk. A caller 400 still dies.
+- Google/Gemini stays on the OpenAI-compat URL and already forwards `tools`; it
+  has no Messages-style adapter refusal. A Google 400 on a tool schema still
+  stops the walk (same as any other non-retryable 400).
+- Caps, keys, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are unchanged.
+  Tests use recorded/mocked provider bodies. No live Claude API calls.
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.

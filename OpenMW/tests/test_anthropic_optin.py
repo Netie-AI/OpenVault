@@ -454,7 +454,95 @@ def test_auth_rate_limit_and_overload_walk_to_the_next_hop(
     assert _SECRET not in resp.text
 
 
-def test_stream_against_only_anthropic_is_a_typed_400(
+def _anthropic_first_policy() -> dict[str, Any]:
+    return {
+        "roles": {
+            "reason": [
+                {"provider": "anthropic", "model": _MODEL},
+                {"provider": "groq", "model": "openai/gpt-oss-20b"},
+            ]
+        },
+        "models": {
+            f"anthropic/{_MODEL}": {
+                "free": False,
+                "usd_per_1m_in": _IN_USD,
+                "usd_per_1m_out": _OUT_USD,
+            }
+        },
+        "caps": {"callers": {"cortex": {"daily_usd": 10}}},
+    }
+
+
+def _anthropic_text_sse() -> bytes:
+    events = [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_stream",
+                    "role": "assistant",
+                    "model": _MODEL,
+                    "content": [],
+                    "usage": {"input_tokens": 11, "output_tokens": 1},
+                },
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "hello from claude"},
+            },
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"output_tokens": 4},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(payload)}\n\n" for name, payload in events
+    ).encode("utf-8")
+
+
+def _anthropic_tool_payload() -> dict[str, Any]:
+    return {
+        "id": "msg_tools",
+        "type": "message",
+        "role": "assistant",
+        "model": _MODEL,
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "toolu_sql",
+                "name": "run_sql",
+                "input": {"q": "select 1"},
+            }
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 1000, "output_tokens": 20},
+    }
+
+
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_sql",
+            "description": "Run SQL",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        },
+    }
+]
+
+
+def test_stream_against_only_anthropic_is_translated(
     vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _key(vault, "anthropic")
@@ -463,50 +551,39 @@ def test_stream_against_only_anthropic_is_a_typed_400(
 
     def handler(request: httpx.Request) -> httpx.Response:
         urls.append(str(request.url))
-        return httpx.Response(200, json=_anthropic_ok())
+        body = json.loads(request.content)
+        assert body.get("stream") is True
+        return httpx.Response(
+            200,
+            content=_anthropic_text_sse(),
+            headers={"content-type": "text/event-stream"},
+        )
 
     resp = _post(
         _client(vault),
         handler,
         {"role": "reason", "service_id": "cortex", "stream": True},
     )
-    assert resp.status_code == 400
-    err = resp.json()["error"]
-    assert err["type"] == "openvault_anthropic_unsupported"
-    assert err["provider"] == "anthropic"
-    assert "stream is not supported" in err["message"]
-    assert urls == []
+    assert resp.status_code == 200, resp.text
+    assert urls == [_ANTHROPIC]
+    assert "hello from claude" in resp.text
+    assert "chat.completion.chunk" in resp.text
+    assert "[DONE]" in resp.text
+    assert _SECRET not in resp.text
 
 
-def test_stream_falls_through_to_the_next_hop(
+def test_stream_falls_through_when_anthropic_overloads(
     vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _key(vault, "anthropic")
     _key(vault, "groq")
-    _policy(
-        tmp_path,
-        monkeypatch,
-        {
-            "roles": {
-                "reason": [
-                    {"provider": "anthropic", "model": _MODEL},
-                    {"provider": "groq", "model": "openai/gpt-oss-20b"},
-                ]
-            },
-            "models": {
-                f"anthropic/{_MODEL}": {
-                    "free": False,
-                    "usd_per_1m_in": _IN_USD,
-                    "usd_per_1m_out": _OUT_USD,
-                }
-            },
-            "caps": {"callers": {"cortex": {"daily_usd": 10}}},
-        },
-    )
+    _policy(tmp_path, monkeypatch, _anthropic_first_policy())
     urls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         urls.append(str(request.url))
+        if "anthropic.com" in str(request.url):
+            return _err(529)
         return httpx.Response(
             200,
             content=b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n',
@@ -519,7 +596,66 @@ def test_stream_falls_through_to_the_next_hop(
         {"role": "reason", "service_id": "cortex", "stream": True},
     )
     assert resp.status_code == 200, resp.text
+    assert urls[0] == _ANTHROPIC
+    assert urls[1].startswith(_GROQ)
+    assert "hi" in resp.text
+
+
+def test_tools_are_served_by_anthropic_as_openai_tool_calls(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch, _anthropic_first_policy())
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        assert str(request.url) == _ANTHROPIC
+        return httpx.Response(200, json=_anthropic_tool_payload())
+
+    resp = _post(
+        _client(vault),
+        handler,
+        {
+            "role": "reason",
+            "service_id": "cortex",
+            "tools": _TOOLS,
+            "tool_choice": "auto",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen[0]["tools"][0]["name"] == "run_sql"
+    assert seen[0]["tool_choice"] == {"type": "auto"}
+    body = resp.json()
+    assert body["provider"] == "anthropic"
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    call = body["choices"][0]["message"]["tool_calls"][0]
+    assert call["id"] == "toolu_sql"
+    assert call["function"]["name"] == "run_sql"
+    assert json.loads(call["function"]["arguments"]) == {"q": "select 1"}
+    assert _SECRET not in resp.text
+
+
+def test_n_gt_1_skips_anthropic_and_is_served_by_the_free_hop(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch, _anthropic_first_policy())
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(200, json=_groq_ok())
+
+    resp = _post(
+        _client(vault),
+        handler,
+        {"role": "reason", "service_id": "cortex", "n": 2},
+    )
+    assert resp.status_code == 200, resp.text
     assert urls
     assert all("anthropic.com" not in url for url in urls)
     assert urls[0].startswith(_GROQ)
-    assert "hi" in resp.text
+    assert resp.json()["provider"] == "groq"

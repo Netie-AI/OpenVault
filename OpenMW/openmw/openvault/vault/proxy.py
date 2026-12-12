@@ -79,7 +79,6 @@ def _sealed_refusal() -> tuple[int, dict[str, Any]]:
 
 ANTHROPIC = "anthropic"
 ANTHROPIC_UNSUPPORTED = "openvault_anthropic_unsupported"
-_ANTHROPIC_STREAM_UNSUPPORTED = "stream is not supported by the Anthropic adapter yet"
 
 
 def _policy_enables_anthropic(provider: str, role_models: tuple[str, ...] | None) -> bool:
@@ -151,6 +150,30 @@ async def _anthropic_hop_response(
         if isinstance(retry, int):
             headers["retry-after"] = str(retry)
     return _HopResponse(status, body, headers)
+
+
+def _anthropic_skip_reason(err_body: dict[str, Any]) -> str:
+    err = err_body.get("error")
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])
+    return "unsupported by the Anthropic adapter"
+
+
+def _anthropic_unsupported_refusal(
+    trace: HopTrace, errors: list[str]
+) -> tuple[int, dict[str, Any]]:
+    trace.error_type = ANTHROPIC_UNSUPPORTED
+    message = errors[-1] if errors else "unsupported by the Anthropic adapter"
+    if ": " in message:
+        message = message.split(": ", 1)[1]
+    return 400, {
+        "error": {
+            "message": message,
+            "type": ANTHROPIC_UNSUPPORTED,
+            "provider": ANTHROPIC,
+            "details": errors,
+        }
+    }
 
 
 def _is_multimodal(body: dict[str, Any]) -> bool:
@@ -1355,6 +1378,7 @@ async def chat_completions(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
+    anthropic_unsupported_skips = 0
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
@@ -1414,13 +1438,14 @@ async def chat_completions(
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
             if cand.provider == ANTHROPIC:
-                # Tools and n > 1 do not map. Say so with a typed 400 before any
-                # hold, key use or upstream call. Images were skipped above (no
-                # vision model) and stream takes prepare_chat_stream, which skips.
+                # Images and n > 1 still do not map. Record a named skip and
+                # keep walking: a later hop may serve. Tools and stream map.
                 refused = anthropic_messages.refusal_for(work)
                 if refused is not None:
-                    trace.error_type = ANTHROPIC_UNSUPPORTED
-                    return refused
+                    _st, err_body = refused
+                    errors.append(f"{cand.label}: {_anthropic_skip_reason(err_body)}")
+                    anthropic_unsupported_skips += 1
+                    continue
 
             limited = 0
             already_parked = 0
@@ -1626,6 +1651,9 @@ async def chat_completions(
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
 
+    if anthropic_unsupported_skips and considered == anthropic_unsupported_skips:
+        return _anthropic_unsupported_refusal(trace, errors)
+
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)
 
@@ -1675,7 +1703,7 @@ async def prepare_chat_stream(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
-    anthropic_stream_skips = 0
+    anthropic_unsupported_skips = 0
     local_fail_reason = REASON_UNREACHABLE
     client = httpx.AsyncClient(timeout=timeout_s)
 
@@ -1746,12 +1774,12 @@ async def prepare_chat_stream(
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
             if cand.provider == ANTHROPIC:
-                # The Messages adapter has no SSE translation. Say so and keep
-                # walking, before any hold or key use. A walk that can only offer
-                # this hop returns 400.
-                errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
-                anthropic_stream_skips += 1
-                continue
+                refused = anthropic_messages.refusal_for(payload)
+                if refused is not None:
+                    _st, err_body = refused
+                    errors.append(f"{cand.label}: {_anthropic_skip_reason(err_body)}")
+                    anthropic_unsupported_skips += 1
+                    continue
 
             limited = 0
             already_parked = 0
@@ -1804,6 +1832,127 @@ async def prepare_chat_stream(
                 _remember_key_use(cand)
                 started = time.perf_counter()
                 try:
+                    if cand.provider == ANTHROPIC:
+
+                        def _key(bound: str = secret) -> str:
+                            return bound
+
+                        an_status, an_result = await anthropic_messages.call_stream(
+                            client,
+                            _key,
+                            hop_payload,
+                            default_model=model,
+                            trace=trace,
+                        )
+                        if an_status >= 400:
+                            err_body = an_result if isinstance(an_result, dict) else {}
+                            body_text = json.dumps(err_body)
+                            outcome = classify_attempt(an_status, body_text, headers={})
+                            _ledger_attempt(
+                                vault,
+                                request_id=request_id,
+                                key_id=cand.key_id,
+                                model=model,
+                                status=str(an_status),
+                                started=started,
+                                reason=outcome.reason or "",
+                            )
+                            err = f"HTTP {an_status}"
+                            snippet = provider_error_text(body_text, status=an_status)
+                            step = _on_model_outcome(
+                                vault,
+                                fallback,
+                                cand,
+                                outcome,
+                                err,
+                                model,
+                                error_text=snippet,
+                            )
+                            _remember_pin_failure(pin_fail, outcome)
+                            _stamp_pin_wait(
+                                pin_fail,
+                                fallback,
+                                key_id=cand.key_id,
+                                model=model,
+                                provider=cand.provider,
+                            )
+                            if step == "dead":
+                                errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
+                                await _close_client()
+                                return _non_retryable(
+                                    trace,
+                                    outcome,
+                                    errors,
+                                    local_only=local_only,
+                                    local_fail_reason=local_fail_reason,
+                                )
+                            errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
+                            if step == "next_model":
+                                if outcome.attempt_class == "rate_limit":
+                                    limited += 1
+                                    limit_cooldown = outcome.cooldown_ms
+                                    limit_reason = outcome.reason or "rate_limited"
+                                    limit_error = snippet
+                                    limit_honor = outcome.honor_cooldown
+                                continue
+                            leave_hop = True
+                            break
+                        outcome = classify_attempt(an_status, "")
+                        _ledger_attempt(
+                            vault,
+                            request_id=request_id,
+                            key_id=cand.key_id,
+                            model=model,
+                            status=str(an_status),
+                            started=started,
+                            reason=outcome.reason or "",
+                        )
+                        _on_model_outcome(vault, fallback, cand, outcome, "", model)
+                        log.info(
+                            "openvault_proxy_stream_ok",
+                            key_ref=cand.key_id[:8],
+                            provider=cand.provider,
+                            role=cand.role,
+                        )
+                        trace.note_served(
+                            provider=cand.provider,
+                            model=model,
+                            vault_key_id="" if cand.served_local else cand.key_id,
+                            served_local=cand.served_local,
+                        )
+                        downgrade = _with_downgrade(
+                            trace, spend, {}, provider=cand.provider, model=model
+                        )
+                        cap = _output_cap_written(
+                            payload, before_admit, hop_payload, decision, cand.provider
+                        )
+                        trace.note_output_cap(cap)
+                        stamp = _sse_stamp(spend, cand.provider, model, downgrade, cap)
+                        assert not isinstance(an_result, dict)
+                        openai_sse: AsyncIterator[bytes] = an_result
+
+                        async def _anthropic_bytes(
+                            chunks: AsyncIterator[bytes] = openai_sse,
+                            inj_provider: str = cand.provider,
+                            inj_model: str = model,
+                            inj_local: bool = cand.served_local,
+                            inj_stamp: Callable[[dict[str, Any]], dict[str, Any]] | None = stamp,
+                        ) -> AsyncIterator[bytes]:
+                            try:
+                                async for chunk in chunks:
+                                    if chunk:
+                                        yield inject_served_into_sse_chunk(
+                                            chunk,
+                                            provider=inj_provider,
+                                            model=inj_model,
+                                            served_local=inj_local,
+                                            stamp=inj_stamp,
+                                        )
+                            finally:
+                                await _close_client()
+
+                        return an_status, _anthropic_bytes()
+
                     req = client.build_request("POST", url, headers=headers, json=hop_payload)
                     resp = await client.send(req, stream=True)
                 except httpx.TimeoutException:
@@ -1990,16 +2139,8 @@ async def prepare_chat_stream(
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
 
-    if anthropic_stream_skips and considered == anthropic_stream_skips:
-        trace.error_type = "openvault_anthropic_unsupported"
-        return 400, {
-            "error": {
-                "message": _ANTHROPIC_STREAM_UNSUPPORTED,
-                "type": "openvault_anthropic_unsupported",
-                "provider": "anthropic",
-                "details": errors,
-            }
-        }
+    if anthropic_unsupported_skips and considered == anthropic_unsupported_skips:
+        return _anthropic_unsupported_refusal(trace, errors)
 
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)
