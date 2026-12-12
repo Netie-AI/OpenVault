@@ -105,9 +105,9 @@ def _walk_guarded_routes(app: FastAPI) -> list[tuple[str, str]]:
     return sorted(set(found))
 
 
-def test_allowlist_is_exactly_healthz() -> None:
-    assert len(AUTH_ALLOWLIST) == 1
-    assert frozenset({"/api/healthz"}) == AUTH_ALLOWLIST
+def test_allowlist_is_exactly_healthz_and_readyz() -> None:
+    assert len(AUTH_ALLOWLIST) == 2
+    assert frozenset({"/api/healthz", "/api/readyz"}) == AUTH_ALLOWLIST
 
 
 def test_route_walk_unauthenticated_remote_is_refused(home: Path) -> None:
@@ -139,6 +139,10 @@ def test_healthz_allowlist_answers_unauthenticated_remote(home: Path) -> None:
     response = remote.get("/api/healthz")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+    ready = remote.get("/api/readyz")
+    assert ready.status_code == 200
+    assert ready.json()["status"] == "ready"
+    assert ready.json()["sealed"] is False
 
 
 @pytest.mark.parametrize("flag", [None, "0", "false", "1", "true"])
@@ -269,3 +273,4 @@ def test_console_launch_disables_proxy_headers(home: Path, monkeypatch: pytest.M
     assert len(seen) == 2
     for kwargs in seen:
         assert kwargs.get("proxy_headers") is False
+        assert kwargs.get("timeout_graceful_shutdown") == 30

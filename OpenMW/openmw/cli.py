@@ -206,6 +206,8 @@ def console_cmd(
     from openmw.openvault.app import create_app
     from openmw.openvault.mesh.local_mesh import cortex_base_url
     from openmw.openvault.ports import resolve_port
+    from openmw.openvault.vault.ops_http import drain_timeout_s
+    from openmw.openvault.vault.ops_log import configure_api_logging
     from openmw.openvault.vault.system_plane import SystemPlaneError, require_private_bind
 
     # An explicit --port still wins; otherwise honour the port the operator
@@ -225,6 +227,7 @@ def console_cmd(
         mock_health=mock_health,
         precheck_interval_s=precheck_interval,
     )
+    configure_api_logging()
     url = f"http://{host}:{port}/"
     typer.echo(f"OpenVault console at {url}")
     typer.echo(f"Secure API endpoint: {url}v1/chat/completions")
@@ -234,7 +237,14 @@ def console_cmd(
     typer.echo(f"Connect pack: {url}api/local/connect-pack")
     if open_browser and host in ("127.0.0.1", "localhost"):
         webbrowser.open(url)
-    uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=False)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        proxy_headers=False,
+        timeout_graceful_shutdown=int(drain_timeout_s()),
+    )
 
 
 @app.command("demo-ui")

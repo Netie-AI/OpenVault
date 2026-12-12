@@ -2,6 +2,24 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-12 - Ops: readyz, drain, rotating logs, metrics, request ids
+
+- Restarts still listen while sealed. `GET /api/healthz` stays 200 liveness.
+  `GET /api/readyz` is 503 until the vault is unsealed, `keys.db` opens, Redis
+  (when `OPENVAULT_REDIS_URL` is set) answers, and the process is not draining.
+  Callers poll readyz instead of connection-refused then sealed refusals.
+- SIGTERM/lifespan drain: new work is 503 `openvault_draining`; in-flight
+  requests finish up to `OPENVAULT_DRAIN_TIMEOUT_S` (default 30). uvicorn
+  `timeout_graceful_shutdown` uses the same cap. healthz still answers.
+- Logs: rotating `ov-api.log` under `OPENVAULT_HOME` (size and backup count
+  env-capped). structlog request ids go into the file.
+- `GET /api/metrics` is Prometheus text: request counts, latency histograms,
+  per-provider hop success/failure, walk depth. Loopback plus
+  `X-OpenVault-Admin`. An `ov_` key is not enough. Remote is refused.
+- `X-Request-Id` is accepted when it is a short token, else minted, then
+  echoed on every response and bound into logs. Key-shaped values are dropped.
+- Caps, keys, bind address, and `OPENVAULT_ALLOW_PUBLIC_BIND` are unchanged.
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.

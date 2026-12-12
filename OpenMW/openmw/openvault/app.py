@@ -162,6 +162,8 @@ from openmw.openvault.vault.migrate_passwords import (
     migrate_site_password_keys,
     site_password_candidates,
 )
+from openmw.openvault.vault.ops_http import DrainGate, OpsHttpMiddleware, drain_timeout_s
+from openmw.openvault.vault.ops_log import configure_api_logging
 from openmw.openvault.vault.pm_import import ingest_import_dir, ingest_pm_csv
 from openmw.openvault.vault.precheck import PrecheckLoop, precheck_all, precheck_one
 from openmw.openvault.vault.providers import (
@@ -1392,15 +1394,26 @@ def create_app(
     task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
     chat_holder: dict[str, ChatProbeLoop | None] = {"loop": None}
     chat_task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
+    drain = DrainGate()
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
         # OpenVault#189: the URLs this app was given (--cortex-url and the
         # rest) are the operator's defaults while it runs, for approval,
         # migration and what the pack and resolve advertise.
+        drain.reset()
         with operator_urls({"cortex": cortex_url, "openide": openide_url}):
             async with _mesh_lifespan(app_):
-                yield
+                try:
+                    yield
+                finally:
+                    # Stop admitting new work, then wait for in-flight hops
+                    # before the mesh loops are cancelled. Reset afterwards so
+                    # a TestClient close does not 503 a later ASGITransport on
+                    # the same app object (production exits here).
+                    drain.begin()
+                    await drain.wait_idle(drain_timeout_s())
+                    drain.reset()
 
     @asynccontextmanager
     async def _mesh_lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -1467,7 +1480,10 @@ def create_app(
     # /keys/intermediate 500s while /api/vault/status says sealed=false.
     app.state.seal = state_seal
     app.state.api_keys = state_api_keys
+    app.state.vault_db_path = state_vault.db_path
+    app.state.drain = drain
     app.add_middleware(HttpGuardMiddleware, api_keys=state_api_keys)
+    app.add_middleware(OpsHttpMiddleware, drain=drain)
 
     # Stage-3 integrator mount: routers own their paths; app.py only wires them.
     from openmw.openvault.routers.freeroute import build_freeroute_router
@@ -1476,6 +1492,7 @@ def create_app(
     from openmw.openvault.routers.key_ui import build_key_ui_router
     from openmw.openvault.routers.keys import router as keys_router
     from openmw.openvault.routers.lease import build_lease_router
+    from openmw.openvault.routers.ops import build_ops_router
     from openmw.openvault.routers.provider_cards import build_provider_cards_router
     from openmw.openvault.routers.route import router as route_router
     from openmw.openvault.routers.seat_plane import build_seat_router
@@ -1483,6 +1500,7 @@ def create_app(
     from openmw.openvault.routers.ship import router as ship_router
     from openmw.openvault.routers.system import build_system_router
 
+    app.include_router(build_ops_router())
     app.include_router(ship_router)
     app.include_router(sentinel_router)
     app.include_router(route_router)
@@ -4403,5 +4421,13 @@ def run_console(
         mock_health=mock_health,
         precheck_interval_s=precheck_interval_s,
     )
+    configure_api_logging()
     log.info("openvault_console_start", host=host, port=port, cortex_url=cortex_url)
-    uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=False)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        log_level="info",
+        proxy_headers=False,
+        timeout_graceful_shutdown=int(drain_timeout_s()),
+    )

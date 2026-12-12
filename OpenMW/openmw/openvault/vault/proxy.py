@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import time
-import uuid
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -40,6 +39,8 @@ from openmw.openvault.vault.local_hop import (
     probe_local,
     walkable_local_base,
 )
+from openmw.openvault.vault.ops_http import current_request_id
+from openmw.openvault.vault.ops_metrics import record_provider, record_walk_depth
 from openmw.openvault.vault.parks import provider_error_text
 from openmw.openvault.vault.precheck import _default_base_url
 from openmw.openvault.vault.providers import (
@@ -1255,6 +1256,13 @@ def _open_walk(
     )
 
 
+def _hop_success(status: str) -> bool:
+    if status.isdigit():
+        code = int(status)
+        return 200 <= code < 300
+    return False
+
+
 def _ledger_attempt(
     vault: KeyVault,
     *,
@@ -1264,6 +1272,7 @@ def _ledger_attempt(
     status: str,
     started: float,
     reason: str,
+    provider: str = "",
 ) -> None:
     """One hop_attempts row. ``reason`` is a short code, never a body or a key."""
     latency_ms = max(0, int((time.perf_counter() - started) * 1000.0))
@@ -1279,6 +1288,11 @@ def _ledger_attempt(
         )
     except Exception:
         log.warning("openvault_hop_attempt_ledger_failed", key_ref=key_id[:8])
+    record_provider(provider, success=_hop_success(status))
+
+
+def _note_walk(trace: HopTrace) -> None:
+    record_walk_depth(trace.attempts)
 
 
 def _provider_denied(spend: SpendGuard | None, cand: ProxyCandidate, errors: list[str]) -> bool:
@@ -1318,6 +1332,7 @@ def _note_budget_skip(
         status="402",
         started=time.perf_counter(),
         reason=blocked.cap,
+        provider=cand.provider,
     )
 
 
@@ -1340,8 +1355,32 @@ async def chat_completions(
     ``spend`` carries the route role and the hard caps. Without it the walk
     is exactly the pre-policy pool walk.
     """
-    trace = trace if trace is not None else HopTrace()
-    request_id = uuid.uuid4().hex
+    hop_trace = trace if trace is not None else HopTrace()
+    try:
+        return await _chat_completions_body(
+            vault,
+            fallback,
+            body,
+            timeout_s=timeout_s,
+            trace=hop_trace,
+            tenant=tenant,
+            spend=spend,
+        )
+    finally:
+        _note_walk(hop_trace)
+
+
+async def _chat_completions_body(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    body: dict[str, Any],
+    *,
+    timeout_s: float,
+    trace: HopTrace,
+    tenant: str,
+    spend: SpendGuard | None,
+) -> tuple[int, dict[str, Any] | str]:
+    request_id = current_request_id()
     work = dict(body)
     walk = _open_walk(vault, fallback, work, tenant=tenant, trace=trace, path="chat_completions")
     if walk.early is not None:
@@ -1490,6 +1529,7 @@ async def chat_completions(
                         status="timeout",
                         started=started,
                         reason="timeout",
+                        provider=cand.provider,
                     )
                     _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
                     errors.append(f"{cand.label}: timeout")
@@ -1507,6 +1547,7 @@ async def chat_completions(
                         status="error",
                         started=started,
                         reason="transport_error",
+                        provider=cand.provider,
                     )
                     _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
                     errors.append(f"{cand.label}: {exc}")
@@ -1533,6 +1574,7 @@ async def chat_completions(
                     status=str(status_code),
                     started=started,
                     reason=outcome.reason or "",
+                    provider=cand.provider,
                 )
                 err = f"HTTP {status_code}"
                 snippet = provider_error_text(body_text, status=status_code)
@@ -1658,8 +1700,32 @@ async def prepare_chat_stream(
     ``(status, error_payload)`` so the gateway can still emit a JSON error
     with the correct HTTP status (streaming cannot change status mid-flight).
     """
-    trace = trace if trace is not None else HopTrace()
-    request_id = uuid.uuid4().hex
+    hop_trace = trace if trace is not None else HopTrace()
+    try:
+        return await _prepare_chat_stream_body(
+            vault,
+            fallback,
+            body,
+            timeout_s=timeout_s,
+            trace=hop_trace,
+            tenant=tenant,
+            spend=spend,
+        )
+    finally:
+        _note_walk(hop_trace)
+
+
+async def _prepare_chat_stream_body(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    body: dict[str, Any],
+    *,
+    timeout_s: float,
+    trace: HopTrace,
+    tenant: str,
+    spend: SpendGuard | None,
+) -> tuple[int, dict[str, Any] | AsyncIterator[bytes]]:
+    request_id = current_request_id()
     work = dict(body)
     walk = _open_walk(vault, fallback, work, tenant=tenant, trace=trace, path="prepare_chat_stream")
     if walk.early is not None:
@@ -1816,6 +1882,7 @@ async def prepare_chat_stream(
                         status="timeout",
                         started=started,
                         reason="timeout",
+                        provider=cand.provider,
                     )
                     _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
                     errors.append(f"{cand.label}: timeout")
@@ -1833,6 +1900,7 @@ async def prepare_chat_stream(
                         status="error",
                         started=started,
                         reason="transport_error",
+                        provider=cand.provider,
                     )
                     _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
                     errors.append(f"{cand.label}: {exc}")
@@ -1859,6 +1927,7 @@ async def prepare_chat_stream(
                         status=str(resp.status_code),
                         started=started,
                         reason=outcome.reason or "",
+                        provider=cand.provider,
                     )
                     err = f"HTTP {resp.status_code}"
                     snippet = provider_error_text(body_text, status=resp.status_code)
@@ -1906,6 +1975,7 @@ async def prepare_chat_stream(
                     status=str(resp.status_code),
                     started=started,
                     reason=outcome.reason or "",
+                    provider=cand.provider,
                 )
                 _on_model_outcome(vault, fallback, cand, outcome, "", model)
                 log.info(

@@ -85,12 +85,13 @@ from openmw.openvault.vault.api_keys import TOKEN_PREFIX
 from openmw.openvault.vault.auth import bearer_token
 from openmw.openvault.vault.lease import LEASE_MINT_PATH, LEASE_REDEEM_PATH, OWNER_ASSIGN_PATH
 
-#: The only unauthenticated ``/api/*`` path. Length 1 is a contract test.
-AUTH_ALLOWLIST: frozenset[str] = frozenset({"/api/healthz"})
+#: Unauthenticated ``/api/*`` probes. Length 2 is a contract test: liveness
+#: plus readiness. Neither path is a prefix match.
+AUTH_ALLOWLIST: frozenset[str] = frozenset({"/api/healthz", "/api/readyz"})
 
 #: Exact paths that answer ``GET``/``HEAD`` with no credential. Every other GET
 #: under ``/api/`` or ``/keys/`` needs ``X-OpenVault-Admin`` or an ``ov_`` key.
-#: The first two are liveness and the published signing keys. The rest are the
+#: The first two are liveness and readiness; then the published signing keys. The rest are the
 #: catalog and budget reads DMS and Cortex call with no credential today
 #: (``dms_api/freeroute_client.py``, ``CortexOS/integrations/freeroute.py``).
 #: Moving those callers to a service credential is a follow-up; until then a
@@ -98,6 +99,7 @@ AUTH_ALLOWLIST: frozenset[str] = frozenset({"/api/healthz"})
 PUBLIC_READ_ALLOWLIST: frozenset[str] = frozenset(
     {
         "/api/healthz",
+        "/api/readyz",
         "/.well-known/jwks.json",
         "/keys/jwks",
         "/api/freeroute/status",
