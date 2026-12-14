@@ -622,6 +622,17 @@ def _host_vps_ssh(
     return EngineStep("host", label, "pass", detail), result.url
 
 
+_HOST_TITLES: dict[str, str] = {
+    "spaceship_ftp": "Spaceship FTP",
+    "cloudflare_pages": "Cloudflare Pages",
+    "coolify": "Coolify",
+    "netlify": "Netlify",
+    "vps_ssh": "Your VPS",
+    "aws_guide": "AWS teach plan",
+    "local_demo": "Local demo",
+}
+
+
 def run_ship_engine(
     *,
     target: ShipTarget,
@@ -831,7 +842,30 @@ def _run_ship_engine_locked(
     # response that already carries an observed URL) may set public_url.
     public = ""
     dep_mode = "local_engine"
-    if target == "spaceship_ftp":
+    # A failed detect or local build stops here. The host step would otherwise
+    # upload whatever stale output directory is on disk (or, for Spaceship FTP,
+    # the project folder) and the record would say "failed" about a site that
+    # had just changed.
+    blocker = next(
+        (
+            s
+            for s in steps
+            if s.status == "fail"
+            and (s.id == "detect" or (s.id == "build" and s.title == "Local build"))
+        ),
+        None,
+    )
+    if blocker is not None:
+        what = "build" if blocker.id == "build" else "stack detection"
+        steps.append(
+            EngineStep(
+                "host",
+                _HOST_TITLES.get(target, "Host"),
+                "skipped",
+                f"{what} failed: nothing was published",
+            )
+        )
+    elif target == "spaceship_ftp":
         step, public = _host_spaceship_ftp(
             work_path=Path(work_path),
             stack=stack,

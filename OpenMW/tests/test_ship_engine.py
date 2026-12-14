@@ -537,3 +537,87 @@ def test_build_timeout_kills_the_whole_process_tree(
         if pid_file.is_file() and sys.platform != "win32":
             with contextlib.suppress(ProcessLookupError):
                 os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+# --- ov#191: a failed build or detect publishes nothing ---------------------
+
+
+def _record_deploys(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace every artifact-uploading adapter's deploy() with a recorder."""
+    from collections.abc import Callable
+
+    from openmw.openvault.ship.hosts.base import DeployResult
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+
+    calls: list[str] = []
+
+    def recorder(name: str) -> Callable[..., DeployResult]:
+        def deploy(self: object, artifact_dir: Path, **_: object) -> DeployResult:
+            calls.append(f"{name}:{artifact_dir}")
+            return DeployResult(ok=True, url=f"https://{name}.example", detail="uploaded")
+
+        return deploy
+
+    monkeypatch.setattr(CloudflarePagesAdapter, "deploy", recorder("cloudflare_pages"))
+    monkeypatch.setattr(NetlifyAdapter, "deploy", recorder("netlify"))
+    monkeypatch.setattr(SpaceshipFtpAdapter, "deploy", recorder("spaceship_ftp"))
+    return calls
+
+
+@pytest.mark.parametrize("target", ["cloudflare_pages", "netlify", "spaceship_ftp"])
+def test_failed_build_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """ov#191: a TypeScript error failed the build, and the stale dist/ went live anyway."""
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    app_dir = tmp_path / "site"
+    (app_dir / "dist").mkdir(parents=True)
+    (app_dir / "dist" / "index.html").write_text("stale release", encoding="utf-8")
+    (app_dir / "build.py").write_text(
+        "import sys\nprint('error TS2322: bad type')\nsys.exit(2)\n", encoding="utf-8"
+    )
+    _fake_stack(monkeypatch, app_dir, build=_py(app_dir / "build.py"))
+    calls = _record_deploys(monkeypatch)
+
+    out = run_ship_engine(target=target, project_path=str(app_dir), hostname="site.example.com")
+
+    steps = {s["id"]: s for s in out["deployment"]["steps"]}
+    assert steps["build"]["status"] == "fail"
+    assert "TS2322" in steps["build"]["detail"]
+    assert calls == [], f"{target} published after a failed build: {calls}"
+    assert steps["host"]["status"] == "skipped"
+    assert "nothing was published" in steps["host"]["detail"]
+    assert out["ok"] is False
+    assert out["deployment"]["status"] == "failed"
+    assert out["deployment"]["public_url"] == ""
+
+
+def test_failed_detect_publishes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GitHub source with no detectable stack fell through to the host step."""
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    clone = tmp_path / "clone"
+    (clone / "dist").mkdir(parents=True)
+    (clone / "dist" / "notes.txt").write_text("not an app", encoding="utf-8")
+    from openmw.openvault.ship import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "inspect_github_url", lambda url: {"ok": True})
+    monkeypatch.setattr(
+        engine_mod,
+        "ensure_local_clone",
+        lambda url: {"ok": True, "path": str(clone), "action": "clone"},
+    )
+    calls = _record_deploys(monkeypatch)
+
+    out = run_ship_engine(
+        target="spaceship_ftp",
+        github_url="https://github.com/example/notes",
+        hostname="notes.example.com",
+    )
+
+    steps = {s["id"]: s for s in out["deployment"]["steps"]}
+    assert steps["detect"]["status"] == "fail"
+    assert calls == [], f"published with no detected stack: {calls}"
+    assert steps["host"]["status"] == "skipped"
+    assert out["ok"] is False
