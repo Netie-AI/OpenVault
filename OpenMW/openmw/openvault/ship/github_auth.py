@@ -11,7 +11,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -20,6 +19,7 @@ import httpx
 import structlog
 
 from openmw.openvault.paths import ensure_home
+from openmw.openvault.ship.proc import run_tree
 from openmw.openvault.vault.crypto import VaultSealedError
 from openmw.openvault.vault.store import KeyVault
 
@@ -104,17 +104,12 @@ def parse_github_url(url: str) -> tuple[str, str] | None:
 
 def _run(cmd: list[str], *, timeout: float = 30.0) -> tuple[int, str]:
     try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = run_tree(cmd, timeout_s=timeout)
+    except OSError as exc:
         return 1, str(exc)
-    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    return proc.returncode, out
+    if proc.code is None:
+        return 1, f"Command {cmd!r} timed out after {timeout} seconds"
+    return proc.code, proc.output.strip()
 
 
 def _token_from_gh() -> str | None:

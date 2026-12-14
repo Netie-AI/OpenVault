@@ -13,9 +13,16 @@ import { WarningCallout } from "@/components/ui/WarningCallout";
 import { Button } from "@/components/ui/button";
 import { apiGet, isApiError, isNotFound } from "@/lib/api/client";
 import { frameworks } from "@/lib/frameworks";
+import { deliveredEnvNames, isRunning } from "@/lib/ship/deploy";
 import { buildStreamUrl } from "@/lib/sse/client";
 
-type EngineStep = { id?: string; title?: string; status?: string; detail?: string };
+type EngineStep = {
+  id?: string;
+  title?: string;
+  status?: string;
+  detail?: string;
+  env_delivered?: string[];
+};
 
 type Deployment = {
   deployment_id?: string;
@@ -57,6 +64,14 @@ function appType(dep: Deployment): string {
 
 function outcome(dep: Deployment): { tone: StatusTone; label: string; text: string } {
   switch (dep.status) {
+    case "running":
+      return { tone: "info", label: "Running", text: "The log below follows it live." };
+    case "interrupted":
+      return {
+        tone: "warning",
+        label: "Interrupted",
+        text: "OpenVault stopped while this deploy was running. Start it again from the Ship page.",
+      };
     case "failed":
       return { tone: "danger", label: "Failed", text: "The failed step below says what went wrong." };
     case "blocked":
@@ -211,6 +226,26 @@ export default function ShipDeployPage() {
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
+  /** Re-read the record without leaving the page (the log pane stays open). */
+  const refresh = useCallback(async () => {
+    if (!id) return;
+    try {
+      const dep = await apiGet<Deployment>(`/api/ship/engine/${encodeURIComponent(id)}`);
+      setLoad((prev) => (prev.state === "found" ? { state: "found", dep } : prev));
+    } catch {
+      /* the next tick, or the stream's end, tries again */
+    }
+  }, [id]);
+
+  // While the engine works, keep the step list current. The log pane follows
+  // the stream on its own; this is for the badges above it.
+  const running = load.state === "found" && isRunning(load.dep.status);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => void refresh(), 3000);
+    return () => window.clearInterval(timer);
+  }, [running, refresh]);
+
   // Only open the log stream once we know the deploy exists.
   const streamUrl = useMemo(
     () => (load.state === "found" && id ? buildStreamUrl(id) : undefined),
@@ -282,6 +317,8 @@ export default function ShipDeployPage() {
         : `Deploy to ${where}`;
   const description = `${what}${when ? `, started ${when}` : ""}.`;
   const steps = dep.steps ?? [];
+  // Only what the host step reports it delivered, never what was selected.
+  const delivered = deliveredEnvNames(dep);
 
   return (
     <PageContainer>
@@ -312,6 +349,12 @@ export default function ShipDeployPage() {
               {dep.public_url}
               <ExternalLink className="size-3 shrink-0" aria-hidden />
             </a>
+          ) : null}
+
+          {delivered.length ? (
+            <p className="mt-2 text-sm text-muted-foreground">
+              App settings placed on the host: <span className="font-mono">{delivered.join(", ")}</span>
+            </p>
           ) : null}
 
           {steps.length > 0 ? (
@@ -363,7 +406,13 @@ export default function ShipDeployPage() {
           <h2 id="deploy-log" className="mb-4 text-sm font-semibold text-foreground">
             Log
           </h2>
-          <BuildLogPane streamUrl={streamUrl} autoStart height="360px" />
+          <BuildLogPane
+            streamUrl={streamUrl}
+            autoStart
+            height="360px"
+            onSuccess={() => void refresh()}
+            onFailure={() => void refresh()}
+          />
         </section>
       </div>
     </PageContainer>
