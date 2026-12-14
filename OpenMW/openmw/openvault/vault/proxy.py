@@ -1698,6 +1698,9 @@ async def _chat_completions_pass(
                     sent_any = True
                     _remember_key_use(cand)
                     started = time.perf_counter()
+                    if gate is not None:
+                        # The window counts arrivals: stamp at hand-off, not at admit.
+                        gate.sending(cand.key_id)
                     try:
                         if cand.provider == ANTHROPIC:
                             resp = await _anthropic_hop_response(
@@ -2134,6 +2137,9 @@ async def _prepare_chat_stream_pass(
                 started = time.perf_counter()
                 try:
                     req = client.build_request("POST", url, headers=headers, json=hop_payload)
+                    if gate is not None:
+                        # The window counts arrivals: stamp at hand-off, not at admit.
+                        gate.sending(cand.key_id)
                     resp = await client.send(req, stream=True)
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
