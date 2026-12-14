@@ -158,6 +158,11 @@ from openmw.openvault.vault.local_hop import (
     output_cap_headers,
     served_response_headers,
 )
+from openmw.openvault.vault.lookup_cache import (
+    CachingApiKeyStore,
+    RoutePolicyCache,
+    lookup_cache_enabled,
+)
 from openmw.openvault.vault.migrate_passwords import (
     migrate_site_password_keys,
     site_password_candidates,
@@ -1360,7 +1365,11 @@ def create_app(
     )
     # Who is calling the gateway, and what did it cost them. Both live in the
     # same keys.db as the vault - one backup surface, no second store.
-    state_api_keys = ApiKeyStore()
+    # OPENVAULT_LOOKUP_CACHE=1 or dev mode: verify and policy stay in memory
+    # until they change. Off, both are the uncached store and loader.
+    cache_on = lookup_cache_enabled()
+    state_api_keys = CachingApiKeyStore() if cache_on else ApiKeyStore()
+    policy_cache = RoutePolicyCache() if cache_on else None
     state_usage = UsageStore()
     # Flag on: rebuild seat counters from the ledger. Flag off: no-op, no table.
     reset_counters_at_startup(state_usage.db_path)
@@ -3975,7 +3984,7 @@ def create_app(
             )
 
         try:
-            policy = load_route_policy()
+            policy = policy_cache.load() if policy_cache is not None else load_route_policy()
         except RoutePolicyError as exc:
             # Fail closed: a cap file nobody can read is not "no caps".
             log.warning("route_policy_invalid", error=str(exc))
@@ -4393,12 +4402,17 @@ def run_console(
 ) -> None:
     import uvicorn
 
+    from openmw.openvault.dev_mode import dev_mode_requested, open_dev_vault
     from openmw.openvault.vault.system_plane import require_private_bind
 
     if cortex_url is None:
         cortex_url = cortex_base_url()
     host = require_private_bind(host)
+    # OPENVAULT_DEV_MODE=1 only: loopback + no production marker, then a
+    # throwaway vault that starts unsealed. Unset, the vault is the normal one.
+    dev_vault = open_dev_vault(host) if dev_mode_requested() else None
     app = create_app(
+        vault=dev_vault,
         cortex_url=cortex_url,
         mock_health=mock_health,
         precheck_interval_s=precheck_interval_s,
