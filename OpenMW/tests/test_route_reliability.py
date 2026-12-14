@@ -10,6 +10,7 @@ import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, ClassVar
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -298,3 +299,101 @@ def test_repeated_broken_streams_route_around_the_key(vault: KeyVault) -> None:
     assert status == 200
     assert b"[DONE]" in data
     assert [b["model"] for b in sent] == ["gemini-3.1-flash-lite"]
+
+
+# --- defect 3: rprobe-malformed-200-served -----------------------------------
+
+
+class _Recorder:
+    """Non-streaming httpx stand-in that answers each POST from a queue."""
+
+    def __init__(self, *responses: MagicMock) -> None:
+        self.models: list[str] = []
+        self._responses = list(responses)
+        mock = MagicMock()
+        mock.post = AsyncMock(side_effect=self._post)
+        mock.__aenter__ = AsyncMock(return_value=mock)
+        mock.__aexit__ = AsyncMock(return_value=None)
+        mock.aclose = AsyncMock(return_value=None)
+        self.mock = mock
+
+    async def _post(self, url: str, **kwargs: Any) -> MagicMock:
+        self.models.append(str((kwargs.get("json") or {}).get("model")))
+        if not self._responses:
+            raise AssertionError(f"unexpected upstream call {url}")
+        return self._responses.pop(0)
+
+
+def _resp(status: int, *, body: Any = None, text: str = "", headers: Any = None) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = text if text else (json.dumps(body) if body is not None else "")
+    resp.headers = dict(headers or {})
+    if body is None:
+        resp.json = MagicMock(side_effect=json.JSONDecodeError("Expecting value", text, 0))
+    else:
+        resp.json = MagicMock(return_value=body)
+    return resp
+
+
+def _ok(model: str) -> MagicMock:
+    return _resp(
+        200,
+        body={
+            "id": "chatcmpl-mock",
+            "model": model,
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
+        },
+    )
+
+
+def _post(client: TestClient, rec: _Recorder, body: dict[str, Any]) -> Any:
+    payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}], **body}
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=rec.mock):
+        return client.post("/v1/chat/completions", json=payload)
+
+
+_TRUNCATED = '{"id": "x", "choices": [ {"message": '
+
+
+def test_malformed_200_falls_back_to_the_next_hop(vault: KeyVault) -> None:
+    """Before the fix the client got 200 {"raw": ...} and groq kept a success."""
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    rec = _Recorder(_resp(200, text=_TRUNCATED), _ok("gemini-3.1-flash-lite"))
+    resp = _post(_client(vault), rec, {"role": "tool"})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert "raw" not in data
+    assert data["choices"][0]["message"]["content"] == "ok"
+    assert data["provider"] == "google"
+    assert rec.models == ["openai/gpt-oss-20b", "gemini-3.1-flash-lite"]
+
+    attempts = [a for a in load_hop_attempts(vault.db_path) if a.key_id == groq.id]
+    assert [(a.status, a.reason) for a in attempts] == [("bad_body", "bad_upstream_body")]
+    assert get_circuit_breaker(groq.id).failure_count == 1
+
+
+def test_200_without_choices_is_not_served(vault: KeyVault) -> None:
+    """A parseable body with no ``choices`` (a proxy page, an error dict) is a failed hop."""
+    groq = _key(vault, "groq")
+    rec = _Recorder(_resp(200, body={"error": "upstream maintenance"}))
+    resp = _post(_client(vault), rec, {"role": "tool"})
+    assert resp.status_code == 502, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_fallback_exhausted"
+    assert "maintenance" not in resp.text
+    assert get_circuit_breaker(groq.id).failure_count == 1
+    event = _ledger().events()[-1]
+    assert event["status"] == 502
+
+
+def test_malformed_200_on_a_pool_walk_is_a_typed_502_not_raw(vault: KeyVault) -> None:
+    _key(vault, "groq")
+    rec = _Recorder(*[_resp(200, text=_TRUNCATED) for _ in range(8)])
+    resp = _post(_client(vault), rec, {})
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["error"]["type"] == "openvault_fallback_exhausted"
+    assert '"raw"' not in resp.text
+    assert len(rec.models) == 1  # a hard failure leaves the hop; no sibling model on it

@@ -1351,6 +1351,49 @@ def _note_stream_broken(
     )
 
 
+def _completion_body(resp: httpx.Response | _HopResponse) -> dict[str, Any] | None:
+    """The parsed chat completion, or None when a 2xx body is not one.
+
+    Truncated JSON, a proxy page served as 200, or a dict without ``choices``
+    cannot be what an OpenAI-compatible client expects, so it is never served.
+    """
+    try:
+        body = resp.json()
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("choices"), list):
+        return None
+    return body
+
+
+def _note_bad_body(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    cand: ProxyCandidate,
+    model: str,
+    *,
+    request_id: str,
+    started: float,
+) -> None:
+    """Count a 2xx with no readable completion as a hard failure on the key."""
+    outcome = classify_attempt(None, "bad_upstream_body")
+    _ledger_attempt(
+        vault,
+        request_id=request_id,
+        key_id=cand.key_id,
+        model=model,
+        status="bad_body",
+        started=started,
+        reason="bad_upstream_body",
+    )
+    _apply_candidate_outcome(vault, fallback, cand, outcome, "bad_upstream_body")
+    log.warning(
+        "openvault_proxy_bad_upstream_body",
+        key_ref=cand.key_id[:8],
+        provider=cand.provider,
+    )
+
+
 def _provider_denied(spend: SpendGuard | None, cand: ProxyCandidate, errors: list[str]) -> bool:
     """True when the route policy closes this hop's provider to this caller.
 
@@ -1668,6 +1711,27 @@ async def _chat_completions_pass(
                 # copy it into errors, the trace, a usage row, or hop_attempts.
                 # A park may keep a scrubbed message of at most 200 characters.
                 status_code = resp.status_code
+                completion: dict[str, Any] | None = None
+                if 200 <= status_code < 300:
+                    completion = _completion_body(resp)
+                    if completion is None:
+                        # A 2xx with no readable completion is a failed hop, not
+                        # a served one. The body is never forwarded or logged.
+                        _note_bad_body(
+                            vault,
+                            fallback,
+                            cand,
+                            model,
+                            request_id=request_id,
+                            started=started,
+                        )
+                        errors.append(
+                            f"{cand.label}: HTTP {status_code} without a readable completion"
+                        )
+                        if cand.served_local:
+                            local_fail_reason = REASON_UNREACHABLE
+                        leave_hop = True
+                        break
                 body_text = resp.text if status_code >= 400 else ""
                 outcome = classify_attempt(
                     status_code,
@@ -1700,7 +1764,8 @@ async def _chat_completions_pass(
                 )
                 if cand.served_local and status_code >= 400:
                     local_fail_reason = _local_fail_reason(status_code, body_text, model)
-                if step == "served":
+                # ``completion`` is set for every 2xx that reaches this point.
+                if step == "served" and completion is not None:
                     log.info(
                         "openvault_proxy_ok",
                         key_ref=cand.key_id[:8],
@@ -1713,13 +1778,9 @@ async def _chat_completions_pass(
                         vault_key_id="" if cand.served_local else cand.key_id,
                         served_local=cand.served_local,
                     )
-                    try:
-                        payload: dict[str, Any] | str = resp.json()
-                    except Exception:
-                        payload = {"raw": resp.text}
                     cap = _output_cap_written(work, before_admit, hop_body, decision, cand.provider)
                     trace.note_output_cap(cap)
-                    stamped = _with_output_cap(_stamp_served(payload, cand, model), cap)
+                    stamped = _with_output_cap(_stamp_served(completion, cand, model), cap)
                     return status_code, _with_downgrade(
                         trace, spend, stamped, provider=cand.provider, model=model
                     )
