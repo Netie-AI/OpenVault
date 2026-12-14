@@ -1501,6 +1501,123 @@ def _note_budget_skip(
     )
 
 
+#: Every role-ladder step ended rate limited: a 429, or the model already parked.
+ALL_HOPS_RATE_LIMITED = "openvault_all_hops_rate_limited"
+#: A role ladder that had no step to try, or whose steps were all skipped.
+ROLE_NO_HOPS = "openvault_role_no_hops"
+_ALL_HOPS_PARKED = "openvault_all_hops_parked"
+
+
+@dataclass
+class _LadderTally:
+    """How each role-ladder step ended in one pass. Read only for a role walk."""
+
+    steps: int = 0
+    sent: int = 0
+    limited: int = 0
+    retries: list[int] | None = None
+
+    def note_step(
+        self,
+        fallback: FallbackManager,
+        cand: ProxyCandidate,
+        models: tuple[str, ...],
+        *,
+        sent_any: bool,
+        limited: int,
+        already_parked: int,
+        leave_hop: bool,
+    ) -> None:
+        """Count one step that reached its model loop."""
+        if sent_any:
+            self.sent += 1
+        if leave_hop or not models or limited + already_parked != len(models):
+            return
+        self.limited += 1
+        if self.retries is None:
+            self.retries = []
+        if cand.served_local:
+            return
+        for model in models:
+            retry = fallback.park_retry_after_s(cand.key_id, model)
+            if retry is not None:
+                self.retries.append(retry)
+
+
+def _ladder_providers(spend: SpendGuard) -> list[str]:
+    role = spend.route_role
+    if role is None:
+        return []
+    seen: list[str] = []
+    for hop in spend.policy.hops_for(role):
+        if hop.provider not in seen:
+            seen.append(hop.provider)
+    return seen
+
+
+def _ladder_exhausted(
+    trace: HopTrace,
+    vault: KeyVault,
+    fallback: FallbackManager,
+    spend: SpendGuard | None,
+    tally: _LadderTally,
+    errors: list[str],
+) -> tuple[int, dict[str, Any]] | None:
+    """Say why a role ladder served nothing, when it is not a plain 502.
+
+    * Every step rate limited: 429 with ``Retry-After`` from the soonest park,
+      so a caller can back off instead of retrying into the same limits.
+    * No step at all: no ladder provider had a usable key. A 503 that names the
+      ladder, with the soonest key park as ``Retry-After`` when one is parked.
+    * Steps, but none sent (circuit open, no secret, no model): a 503 that says
+      no hop was tried.
+
+    None keeps the generic 502: at least one hop was tried and failed for a
+    reason other than a rate limit.
+    """
+    if spend is None or spend.route_role is None:
+        return None
+    role = spend.route_role
+    if tally.steps and tally.limited == tally.steps:
+        retry = min(tally.retries) if tally.retries else 1
+        trace.error_type = ALL_HOPS_RATE_LIMITED
+        trace.retry_after_s = retry
+        return 429, {
+            "error": {
+                "message": f"every hop on role {role} is rate limited; retry in {retry}s",
+                "type": ALL_HOPS_RATE_LIMITED,
+                "retry_after_s": retry,
+                "details": errors,
+            }
+        }
+    if tally.steps and tally.sent:
+        return None
+    providers = _ladder_providers(spend)
+    named = ", ".join(providers) or "none"
+    if not tally.steps:
+        keyed = [
+            r for r in vault.pooled_ordered() if r.provider in providers and r.custody == "pooled"
+        ]
+        until = fallback.soonest_key_park_until([r.id for r in keyed])
+        if until is not None:
+            trace.error_type = _ALL_HOPS_PARKED
+            trace.retry_after_s = max(1, math.ceil(until - time.time()))
+            body = _all_hops_parked_body(until)
+            body["error"]["details"] = errors
+            return 503, body
+        have = {r.provider for r in keyed}
+        for provider in providers:
+            if provider in have:
+                errors.append(f"{provider}: no usable key (quota, auth or circuit)")
+            else:
+                errors.append(f"{provider}: no pooled key in the vault")
+        message = f"no usable key for any provider on role {role} ({named})"
+    else:
+        message = f"no hop on role {role} ({named}) could be tried"
+    trace.error_type = ROLE_NO_HOPS
+    return 503, {"error": {"message": message, "type": ROLE_NO_HOPS, "details": errors}}
+
+
 async def chat_completions(
     vault: KeyVault,
     fallback: FallbackManager,
@@ -1589,6 +1706,7 @@ async def _chat_completions_pass(
     considered = 0
     anthropic_skips: list[tuple[int, dict[str, Any]]] = []
     local_fail_reason = REASON_UNREACHABLE
+    tally = _LadderTally()
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         probe: _ProbeHold | None = None
@@ -1881,6 +1999,15 @@ async def _chat_completions_pass(
                     leave_hop = True
                     break
 
+                tally.note_step(
+                    fallback,
+                    cand,
+                    models,
+                    sent_any=sent_any,
+                    limited=limited,
+                    already_parked=already_parked,
+                    leave_hop=leave_hop,
+                )
                 if (
                     not sent_any
                     and context_skips
@@ -1930,6 +2057,11 @@ async def _chat_completions_pass(
 
     if strict_pin is not None and pin_fail is not None:
         return _finish_pin(trace, strict_pin, pin_fail)
+
+    tally.steps = considered
+    exhausted = _ladder_exhausted(trace, vault, fallback, spend, tally, errors)
+    if exhausted is not None:
+        return exhausted
 
     trace.error_type = "openvault_fallback_exhausted"
     return 502, {
@@ -2020,6 +2152,7 @@ async def _prepare_chat_stream_pass(
     considered = 0
     anthropic_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
+    tally = _LadderTally()
     client = httpx.AsyncClient(timeout=timeout_s)
 
     async def _close_client() -> None:
@@ -2368,6 +2501,15 @@ async def _prepare_chat_stream_pass(
                     body_iter, gate.hand_off(), on_close=_close_unread
                 )
 
+            tally.note_step(
+                fallback,
+                cand,
+                models,
+                sent_any=sent_any,
+                limited=limited,
+                already_parked=already_parked,
+                leave_hop=leave_hop,
+            )
             if (
                 not sent_any
                 and context_skips
@@ -2421,6 +2563,11 @@ async def _prepare_chat_stream_pass(
 
     if strict_pin is not None and pin_fail is not None:
         return _finish_pin(trace, strict_pin, pin_fail)
+
+    tally.steps = considered
+    exhausted = _ladder_exhausted(trace, vault, fallback, spend, tally, errors)
+    if exhausted is not None:
+        return exhausted
 
     trace.error_type = "openvault_fallback_exhausted"
     return 502, {

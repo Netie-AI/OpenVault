@@ -823,7 +823,9 @@ def test_token_cap_beats_the_reasoning_floor(
     rec = _Recorder()
     resp = _post(_client(vault), rec, {"role": "reason", "max_tokens": 32})
     assert rec.urls == []
-    assert resp.status_code == 502
+    # No hop could be sent: a typed 503 that says so, not "all hops failed" (#190).
+    assert resp.status_code == 503
+    assert resp.json()["error"]["type"] == "openvault_role_no_hops"
     _assert_stamped(resp.json())
     assert resp.json()["model"] is None
 

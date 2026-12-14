@@ -14,7 +14,32 @@ Contract for Cortex #303/#304 on `POST /v1/chat/completions`. Code:
 | `role` with `strict` (or `X-OpenVault-Strict`) or `local_only` | - | **422** `openvault_role_conflict`, with `conflicts_with`. |
 | `service_id` | string, max 128 | Budget scope for a loopback caller, e.g. `cortex`. An issued `ov_` key is always its own scope (its key id), and this field is ignored for keyed callers. Default: the loopback host. |
 
-Neither `role` nor `service_id` is forwarded upstream.
+Gateway-owned fields never go upstream. The one list is `GATEWAY_ONLY_FIELDS` in
+`OpenMW/openmw/openvault/vault/proxy.py`: `role`, `service_id`, `schema` (a caller's
+schema name; the real schema travels in `response_format`, forwarded unchanged),
+`reading` (the DMS grain reading number), `local_only` and `strict`. Any other
+undeclared top-level field is forwarded as sent.
+
+## How a walk ends (Refs #190)
+
+| Upstream answer | Effect |
+|---|---|
+| 400/422 naming a top-level field OpenVault wrote into that hop (for example `stream_options` on a capped paid stream) | `gateway_body`: the walk moves on. Key health unchanged. |
+| 400 with Groq `error.code` `tool_use_failed` or `json_validate_failed`, or a `failed_generation` field | `output_failed`: the model's tool call or JSON failed, not the request. The next model or hop is tried. Key health unchanged; the model's text is never matched against the rate-limit or context phrase tables. |
+| Any other 400/422 | The caller's request: **400** `openvault_non_retryable`, the walk ends. |
+
+When a role walk serves nothing:
+
+| Case | Response |
+|---|---|
+| Every ladder step was rate limited (a 429, or the model already parked) | **429** `openvault_all_hops_rate_limited`, `Retry-After` and `error.retry_after_s` from the soonest park. |
+| No ladder provider has a usable key, and at least one ladder key is parked | **503** `openvault_all_hops_parked` with `Retry-After` from the soonest key park. |
+| No ladder provider has a usable key (none in the vault, or quota, auth or circuit) | **503** `openvault_role_no_hops`; the message names the ladder providers. |
+| Ladder steps existed but none could be sent (circuit open, no model, a cap below the reasoning floor, an empty opt-in list) | **503** `openvault_role_no_hops`, reasons in `details`. |
+| At least one hop was sent and failed for another reason | **502** `openvault_fallback_exhausted`, as before. |
+
+With `OPENVAULT_EGRESS_PACE=1`, `openvault_role_no_hops` is one of the outcomes the
+gate waits on when a key was busy.
 
 ## Response stamps
 
@@ -286,8 +311,8 @@ the `models` price table, and a cap.
 
 **Shipped default.** No role list names Anthropic, no `anthropic/*` or `claude-*`
 entry is in `route_policy.json`, and `escalate` is an accepted role whose shipped
-list is empty. `role: "escalate"` with the shipped policy returns **502**
-`openvault_fallback_exhausted` with `details` containing `role escalate: the route
+list is empty. `role: "escalate"` with the shipped policy returns **503**
+`openvault_role_no_hops` with `details` containing `role escalate: the route
 policy lists no hops for it (opt-in tier is off)`. No upstream call is made.
 
 **Turning it on takes all four of these.** Remove any one and nothing is sent to

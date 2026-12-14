@@ -447,3 +447,125 @@ def test_classify_output_failed_400() -> None:
     assert classify_attempt(400, bare).attempt_class == "output_failed"
     # Any other 400 is still the caller's request.
     assert classify_attempt(400, '{"error":{"message":"messages is required"}}').job == "dead"
+
+
+# --- defect 3: rprobe-ladder-exhaust-502 ---------------------------------------
+
+
+def _limited() -> MagicMock:
+    return _resp(
+        429,
+        body={"error": {"message": "slow down"}},
+        headers={"retry-after": "7"},
+    )
+
+
+def _sql_keys(vault: KeyVault) -> dict[str, KeyRecord]:
+    return {p: _key(vault, p) for p in ("groq", "openrouter", "sea_lion")}
+
+
+def test_every_ladder_hop_rate_limited_is_a_429_with_retry_after(vault: KeyVault) -> None:
+    """Before the fix: 502 openvault_fallback_exhausted and no Retry-After."""
+    _sql_keys(vault)
+    client = _client(vault)
+    rec = _Recorder(_limited(), _limited(), _limited())
+    resp = _post(client, rec, {"role": "sql"})
+    assert resp.status_code == 429, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_all_hops_rate_limited"
+    retry = int(resp.headers["Retry-After"])
+    assert 1 <= retry <= 7
+    assert err["retry_after_s"] == retry
+    assert rec.providers == ["groq", "openrouter", "sea_lion"]
+
+    # The next request finds every ladder model parked: same answer, nothing sent.
+    again = _Recorder()
+    second = _post(client, again, {"role": "sql"})
+    assert second.status_code == 429, second.text
+    assert second.json()["error"]["type"] == "openvault_all_hops_rate_limited"
+    assert 1 <= int(second.headers["Retry-After"]) <= 7
+    assert again.urls == []
+
+
+def test_every_ladder_hop_rate_limited_on_a_stream_is_a_429(vault: KeyVault) -> None:
+    _sql_keys(vault)
+    sent: list[dict[str, Any]] = []
+    answers = [_StreamResp(429, [], err=b'{"error":{"message":"slow down"}}') for _ in range(3)]
+    for a in answers:
+        a.headers = {"retry-after": "7"}
+    status, data, headers = _stream_post(
+        _client(vault), _stream_client(sent, answers), {"role": "sql"}
+    )
+    assert status == 429, data
+    assert json.loads(data)["error"]["type"] == "openvault_all_hops_rate_limited"
+    assert 1 <= int(headers["retry-after"]) <= 7
+
+
+def test_a_ladder_with_one_real_failure_is_still_a_502(vault: KeyVault) -> None:
+    _sql_keys(vault)
+    rec = _Recorder(_limited(), _resp(503, text="down"), _limited())
+    resp = _post(_client(vault), rec, {"role": "sql"})
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["error"]["type"] == "openvault_fallback_exhausted"
+
+
+def test_a_ladder_with_no_keyed_provider_says_so(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before the fix: 502 'all OpenVault fallback hops failed' with details []."""
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {
+                "sql": [
+                    {"provider": "mistral", "model": "mistral-small-latest"},
+                    {"provider": "cerebras", "model": "llama3.1-8b"},
+                ]
+            }
+        },
+    )
+    _key(vault, "groq")
+    rec = _Recorder()
+    resp = _post(_client(vault), rec, {"role": "sql"})
+    assert resp.status_code == 503, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_role_no_hops"
+    assert "mistral" in err["message"] and "cerebras" in err["message"]
+    assert err["details"]
+    assert rec.urls == []
+    assert "Retry-After" not in resp.headers
+
+
+def test_a_ladder_whose_keys_are_all_parked_gives_the_soonest_park(vault: KeyVault) -> None:
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    keys = _sql_keys(vault)
+    _key(vault, "google")  # off the sql ladder, healthy: the pool is not empty
+    fallback = FallbackManager(vault)
+    fallback.record_park(keys["groq"].id, 40_000, "rate_limited", honor_cooldown=True)
+    fallback.record_park(keys["openrouter"].id, 90_000, "rate_limited", honor_cooldown=True)
+    fallback.record_park(keys["sea_lion"].id, 90_000, "rate_limited", honor_cooldown=True)
+    rec = _Recorder()
+    resp = _post(_client(vault), rec, {"role": "sql"})
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"]["type"] == "openvault_all_hops_parked"
+    assert 30 <= int(resp.headers["Retry-After"]) <= 40
+    assert rec.urls == []
+
+
+def test_a_ladder_whose_steps_were_all_skipped_says_no_hop_was_tried(vault: KeyVault) -> None:
+    from openmw.openvault.route.breaker import get_circuit_breaker
+
+    keys = _sql_keys(vault)
+    for record in keys.values():
+        breaker = get_circuit_breaker(record.id)
+        for _ in range(5):
+            breaker.record_failure(status=500)
+    rec = _Recorder()
+    resp = _post(_client(vault), rec, {"role": "sql"})
+    assert resp.status_code == 503, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_role_no_hops"
+    assert any("circuit open" in d for d in err["details"])
+    assert rec.urls == []

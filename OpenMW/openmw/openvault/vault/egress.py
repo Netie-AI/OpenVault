@@ -49,7 +49,9 @@ ALL_HOPS_BUSY = "openvault_all_hops_busy"
 #: daily reset; the existing park handles that.
 MAX_RETRY_HINT_S = 3600.0
 #: Walk outcomes a busy key could still turn into a served answer.
-_WAITABLE_ERRORS = frozenset({"openvault_fallback_exhausted", "pin_unavailable"})
+_WAITABLE_ERRORS = frozenset(
+    {"openvault_fallback_exhausted", "pin_unavailable", "openvault_role_no_hops"}
+)
 
 _window = SlidingWindowLimiter()
 _window_lock = threading.Lock()
