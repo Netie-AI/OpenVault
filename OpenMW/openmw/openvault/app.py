@@ -139,6 +139,7 @@ from openmw.openvault.vault.auth import AuthRefusedError, resolve_caller
 from openmw.openvault.vault.budget import configured_ceiling, resolve_requested_budget
 from openmw.openvault.vault.chat_probe import (
     ChatProbeLoop,
+    QuarantineProbeLoop,
     chat_probe_interval_s,
     chat_probe_timeout_s,
 )
@@ -1393,6 +1394,10 @@ def create_app(
     task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
     chat_holder: dict[str, ChatProbeLoop | None] = {"loop": None}
     chat_task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
+    quarantine_holder: dict[str, QuarantineProbeLoop | asyncio.Task[None] | None] = {
+        "loop": None,
+        "task": None,
+    }
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
@@ -1433,6 +1438,13 @@ def create_app(
                 interval_s=chat_loop.interval_s,
                 timeout_s=chat_loop.timeout_s,
             )
+            # OpenVault#201: a chat-refused key is re-probed on a 15m/1h/6h
+            # ladder, not the 86400s pass. Only a chat 2xx lets it back in.
+            quarantine_loop = QuarantineProbeLoop(
+                state_vault, fallback, timeout_s=chat_probe_timeout_s()
+            )
+            quarantine_holder["loop"] = quarantine_loop
+            quarantine_holder["task"] = asyncio.create_task(quarantine_loop.run_forever())
         log.info(
             "openvault_local_mesh_ready",
             cortex_url=cortex_url,
@@ -1453,6 +1465,14 @@ def create_app(
             chat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_task
+        q_loop = quarantine_holder["loop"]
+        if isinstance(q_loop, QuarantineProbeLoop):
+            q_loop.stop()
+        q_task = quarantine_holder["task"]
+        if isinstance(q_task, asyncio.Task):
+            q_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await q_task
 
     docs_on = dev_docs_enabled()
     app = FastAPI(

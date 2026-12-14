@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -23,6 +24,7 @@ from openmw.openvault.vault.budget import (
     prepare_hop_body,
     resolve_requested_budget,
 )
+from openmw.openvault.vault.chat_probe import mark_chat_refused
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
 from openmw.openvault.vault.egress import (
     EgressGate,
@@ -672,6 +674,12 @@ def _apply_outcome(
 
     if outcome.candidate == "quarantine_key":
         vault.set_precheck(key_id, status="auth_fail", latency_ms=None, error=error)
+        # Sticky (OpenVault#201): a models-list precheck 200 cannot clear a
+        # chat refusal. Only a chat probe 2xx does.
+        try:
+            mark_chat_refused(vault.db_path, key_id, error_text=error_text or error)
+        except sqlite3.Error:
+            log.warning("openvault_chat_refusal_not_recorded", key_ref=key_id[:8])
         return
 
     if outcome.candidate == "eject_for_job":
