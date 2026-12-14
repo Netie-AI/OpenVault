@@ -8,6 +8,7 @@ import math
 import sqlite3
 import time
 import uuid
+import weakref
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -17,7 +18,7 @@ import structlog
 
 from openmw.openvault.dev_mode import dev_hop_refusal
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
-from openmw.openvault.route.breaker import CircuitBreaker, get_circuit_breaker
+from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
 from openmw.openvault.vault.budget import (
     BudgetDecision,
@@ -302,6 +303,32 @@ def _hop_breaker(cand: ProxyCandidate) -> CircuitBreaker:
     """Per-key breaker. A local hop has no vault key, so it keeps its provider name."""
     name = cand.provider if cand.served_local else cand.key_id
     return get_circuit_breaker(name)
+
+
+class _ProbeHold:
+    """A HALF_OPEN probe slot this walk took, given back at most once.
+
+    Released when the walk leaves the hop. A hop that recorded a verdict has
+    moved its breaker off HALF_OPEN, so the release is then a no-op.
+    """
+
+    def __init__(self, breaker: CircuitBreaker) -> None:
+        self._breaker: CircuitBreaker | None = breaker
+
+    @classmethod
+    def taken(cls, breaker: CircuitBreaker) -> _ProbeHold | None:
+        """Call right after ``acquire_probe_slot`` succeeded. None when no slot was used."""
+        return cls(breaker) if breaker.state == STATE_HALF_OPEN else None
+
+    def release(self) -> None:
+        breaker, self._breaker = self._breaker, None
+        if breaker is not None:
+            breaker.release_probe_slot()
+
+
+def _release_probe(hold: _ProbeHold | None) -> None:
+    if hold is not None:
+        hold.release()
 
 
 def _remember_key_use(cand: ProxyCandidate) -> None:
@@ -1524,309 +1551,320 @@ async def _chat_completions_pass(
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
-        for cand, role_models in _walk_plan(candidates, spend):
-            if gate is not None:
-                # The previous hop is done; its key slot goes back now.
-                gate.release_held()
-            considered += 1
-            if _provider_denied(spend, cand, errors):
-                continue
-            if (
-                gate is not None
-                and not cand.served_local
-                and gate.enter_hop(cand.provider, cand.key_id) is None
-            ):
-                # A full or held key is skipped, not waited on (OpenVault#201).
-                # Before the breaker, so a busy skip never spends a probe slot.
-                errors.append(f"{cand.label}: key busy")
-                continue
-            breaker = _hop_breaker(cand)
-            if not breaker.acquire_probe_slot():
-                errors.append(f"{cand.label}: key circuit open")
-                _remember_circuit(pin_fail, cand.provider)
-                continue
-
-            try:
-                secret = _secret_for_candidate(vault, cand, errors)
-            except VaultSealedError:
-                trace.error_type = "openvault_vault_sealed"
-                return _sealed_refusal()
-            if secret is None:
-                continue
-            base = (
-                cand.base_url.rstrip("/")
-                if cand.served_local
-                else _default_base_url(cand.provider, cand.base_url)
-            )
-            if not base:
-                if not cand.served_local:
-                    fallback.record_failure(cand.key_id, "missing base_url")
-                errors.append(f"{cand.label}: missing base_url")
-                continue
-
-            url = f"{base}/chat/completions"
-            headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
-            anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
-            skip = _compat_skip(
-                cand.label, cand.provider, anthropic_enabled=anthropic_enabled, base_url=base
-            )
-            if skip is not None:
-                errors.append(skip)
-                continue
-
-            # Translate the model per hop. Forwarding the caller's value verbatim sent
-            # "auto" upstream as a model name, and every provider answered 404.
-            wants_images = _is_multimodal(work)
-            raw_model = work.get("model")
-            requested = raw_model if isinstance(raw_model, str) else None
-            models = (
-                _role_models(cand.provider, role_models, multimodal=wants_images)
-                if role_models is not None
-                else _models_to_send(
-                    cand.provider,
-                    requested,
-                    multimodal=wants_images,
-                    strict_pin=strict_pin,
-                )
-            )
-            if not models:
-                why = "no vision model" if wants_images else "no catalogued model"
-                errors.append(f"{cand.label}: {why} for provider {cand.provider}")
-                continue
-            if cand.provider == ANTHROPIC:
-                # A shape the adapter cannot map (forced tool_choice, n > 1) skips
-                # this hop before any hold, key use or upstream call, and the walk
-                # goes on (OpenVault#230). Images were skipped above (no vision
-                # model) and stream takes prepare_chat_stream, which also skips.
-                refused = anthropic_messages.refusal_for(work)
-                if refused is not None:
-                    reason = refused[1]["error"]["message"]
-                    errors.append(f"{cand.label}: unsupported ({reason})")
-                    anthropic_skips.append(refused)
+        probe: _ProbeHold | None = None
+        try:
+            for cand, role_models in _walk_plan(candidates, spend):
+                # The previous hop is done; an unjudged probe slot goes back now.
+                _release_probe(probe)
+                probe = None
+                if gate is not None:
+                    # The previous hop is done; its key slot goes back now.
+                    gate.release_held()
+                considered += 1
+                if _provider_denied(spend, cand, errors):
                     continue
-
-            limited = 0
-            already_parked = 0
-            limit_cooldown = 0
-            limit_reason = "rate_limited"
-            limit_error = ""
-            limit_honor = False
-            sent_any = False
-            context_skips = 0
-            other_skips = 0
-            leave_hop = False
-            for model in models:
-                if not cand.served_local and fallback.model_is_parked(cand.key_id, model):
-                    already_parked += 1
-                    errors.append(f"{cand.label}: {model} parked")
-                    continue
-                decision = prepare_hop_body(
-                    work,
-                    provider=cand.provider,
-                    model=model,
-                    prompt_tokens=prompt_estimate,
-                    request_cap=spend.max_tokens_cap if spend is not None else None,
-                )
-                if decision.body is None:
-                    # Not a hop failure. This model cannot hold the prompt, so
-                    # it must not count against the key's health.
-                    if decision.context_exceeded:
-                        context_skips += 1
-                    else:
-                        other_skips += 1
-                    errors.append(f"{cand.label}: {decision.refusal}")
-                    continue
-                hop_body = decision.body
                 if (
                     gate is not None
                     and not cand.served_local
-                    and not gate.may_send(cand.provider, cand.key_id)
+                    and gate.enter_hop(cand.provider, cand.key_id) is None
                 ):
-                    # Paced or held by a 429 hint. Checked before the spend hold.
-                    errors.append(f"{cand.label}: key paced")
-                    leave_hop = True
-                    break
-                before_admit = resolve_requested_budget(hop_body)[0]
-                blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
-                if blocked is not None:
-                    other_skips += 1
-                    _note_budget_skip(
-                        vault,
-                        request_id=request_id,
-                        cand=cand,
-                        model=model,
-                        blocked=blocked,
-                        errors=errors,
-                    )
+                    # A full or held key is skipped, not waited on (OpenVault#201).
+                    # Before the breaker, so a busy skip never spends a probe slot.
+                    errors.append(f"{cand.label}: key busy")
                     continue
-                _log_budget(cand.provider, model, work.get("max_tokens"), decision)
+                breaker = _hop_breaker(cand)
+                if not breaker.acquire_probe_slot():
+                    errors.append(f"{cand.label}: key circuit open")
+                    _remember_circuit(pin_fail, cand.provider)
+                    continue
+                probe = _ProbeHold.taken(breaker)
 
-                trace.note_attempt()
-                sent_any = True
-                _remember_key_use(cand)
-                started = time.perf_counter()
                 try:
-                    if cand.provider == ANTHROPIC:
-                        resp = await _anthropic_hop_response(
-                            client, secret, hop_body, model, trace=trace
-                        )
-                    else:
-                        resp = await client.post(url, headers=headers, json=hop_body)
-                except httpx.TimeoutException:
-                    outcome = classify_attempt(None, "timeout")
-                    _ledger_attempt(
-                        vault,
-                        request_id=request_id,
-                        key_id=cand.key_id,
-                        model=model,
-                        status="timeout",
-                        started=started,
-                        reason="timeout",
-                    )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
-                    errors.append(f"{cand.label}: timeout")
-                    if cand.served_local:
-                        local_fail_reason = REASON_UNREACHABLE
-                    leave_hop = True
-                    break
-                except (httpx.HTTPError, OSError) as exc:
-                    outcome = classify_attempt(None, str(exc))
-                    _ledger_attempt(
-                        vault,
-                        request_id=request_id,
-                        key_id=cand.key_id,
-                        model=model,
-                        status="error",
-                        started=started,
-                        reason="transport_error",
-                    )
-                    _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
-                    errors.append(f"{cand.label}: {exc}")
-                    if cand.served_local:
-                        local_fail_reason = REASON_UNREACHABLE
-                    leave_hop = True
-                    break
+                    secret = _secret_for_candidate(vault, cand, errors)
+                except VaultSealedError:
+                    trace.error_type = "openvault_vault_sealed"
+                    return _sealed_refusal()
+                if secret is None:
+                    continue
+                base = (
+                    cand.base_url.rstrip("/")
+                    if cand.served_local
+                    else _default_base_url(cand.provider, cand.base_url)
+                )
+                if not base:
+                    if not cand.served_local:
+                        fallback.record_failure(cand.key_id, "missing base_url")
+                    errors.append(f"{cand.label}: missing base_url")
+                    continue
 
-                # Upstream body is for classification only. Do not log it or
-                # copy it into errors, the trace, a usage row, or hop_attempts.
-                # A park may keep a scrubbed message of at most 200 characters.
-                status_code = resp.status_code
-                completion: dict[str, Any] | None = None
-                if 200 <= status_code < 300:
-                    completion = _completion_body(resp)
-                    if completion is None:
-                        # A 2xx with no readable completion is a failed hop, not
-                        # a served one. The body is never forwarded or logged.
-                        _note_bad_body(
+                url = f"{base}/chat/completions"
+                headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+                anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
+                skip = _compat_skip(
+                    cand.label, cand.provider, anthropic_enabled=anthropic_enabled, base_url=base
+                )
+                if skip is not None:
+                    errors.append(skip)
+                    continue
+
+                # Translate the model per hop. Forwarding the caller's value verbatim sent
+                # "auto" upstream as a model name, and every provider answered 404.
+                wants_images = _is_multimodal(work)
+                raw_model = work.get("model")
+                requested = raw_model if isinstance(raw_model, str) else None
+                models = (
+                    _role_models(cand.provider, role_models, multimodal=wants_images)
+                    if role_models is not None
+                    else _models_to_send(
+                        cand.provider,
+                        requested,
+                        multimodal=wants_images,
+                        strict_pin=strict_pin,
+                    )
+                )
+                if not models:
+                    why = "no vision model" if wants_images else "no catalogued model"
+                    errors.append(f"{cand.label}: {why} for provider {cand.provider}")
+                    continue
+                if cand.provider == ANTHROPIC:
+                    # A shape the adapter cannot map (forced tool_choice, n > 1) skips
+                    # this hop before any hold, key use or upstream call, and the walk
+                    # goes on (OpenVault#230). Images were skipped above (no vision
+                    # model) and stream takes prepare_chat_stream, which also skips.
+                    refused = anthropic_messages.refusal_for(work)
+                    if refused is not None:
+                        reason = refused[1]["error"]["message"]
+                        errors.append(f"{cand.label}: unsupported ({reason})")
+                        anthropic_skips.append(refused)
+                        continue
+
+                limited = 0
+                already_parked = 0
+                limit_cooldown = 0
+                limit_reason = "rate_limited"
+                limit_error = ""
+                limit_honor = False
+                sent_any = False
+                context_skips = 0
+                other_skips = 0
+                leave_hop = False
+                for model in models:
+                    if not cand.served_local and fallback.model_is_parked(cand.key_id, model):
+                        already_parked += 1
+                        errors.append(f"{cand.label}: {model} parked")
+                        continue
+                    decision = prepare_hop_body(
+                        work,
+                        provider=cand.provider,
+                        model=model,
+                        prompt_tokens=prompt_estimate,
+                        request_cap=spend.max_tokens_cap if spend is not None else None,
+                    )
+                    if decision.body is None:
+                        # Not a hop failure. This model cannot hold the prompt, so
+                        # it must not count against the key's health.
+                        if decision.context_exceeded:
+                            context_skips += 1
+                        else:
+                            other_skips += 1
+                        errors.append(f"{cand.label}: {decision.refusal}")
+                        continue
+                    hop_body = decision.body
+                    if (
+                        gate is not None
+                        and not cand.served_local
+                        and not gate.may_send(cand.provider, cand.key_id)
+                    ):
+                        # Paced or held by a 429 hint. Checked before the spend hold.
+                        errors.append(f"{cand.label}: key paced")
+                        leave_hop = True
+                        break
+                    before_admit = resolve_requested_budget(hop_body)[0]
+                    blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
+                    if blocked is not None:
+                        other_skips += 1
+                        _note_budget_skip(
                             vault,
-                            fallback,
-                            cand,
-                            model,
                             request_id=request_id,
+                            cand=cand,
+                            model=model,
+                            blocked=blocked,
+                            errors=errors,
+                        )
+                        continue
+                    _log_budget(cand.provider, model, work.get("max_tokens"), decision)
+
+                    trace.note_attempt()
+                    sent_any = True
+                    _remember_key_use(cand)
+                    started = time.perf_counter()
+                    try:
+                        if cand.provider == ANTHROPIC:
+                            resp = await _anthropic_hop_response(
+                                client, secret, hop_body, model, trace=trace
+                            )
+                        else:
+                            resp = await client.post(url, headers=headers, json=hop_body)
+                    except httpx.TimeoutException:
+                        outcome = classify_attempt(None, "timeout")
+                        _ledger_attempt(
+                            vault,
+                            request_id=request_id,
+                            key_id=cand.key_id,
+                            model=model,
+                            status="timeout",
                             started=started,
+                            reason="timeout",
                         )
-                        errors.append(
-                            f"{cand.label}: HTTP {status_code} without a readable completion"
-                        )
+                        _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
+                        errors.append(f"{cand.label}: timeout")
                         if cand.served_local:
                             local_fail_reason = REASON_UNREACHABLE
                         leave_hop = True
                         break
-                body_text = resp.text if status_code >= 400 else ""
-                outcome = classify_attempt(
-                    status_code,
-                    body_text if status_code >= 400 else None,
-                    headers=dict(resp.headers),
-                )
-                _ledger_attempt(
-                    vault,
-                    request_id=request_id,
-                    key_id=cand.key_id,
-                    model=model,
-                    status=str(status_code),
-                    started=started,
-                    reason=outcome.reason or "",
-                )
-                err = f"HTTP {status_code}"
-                if gate is not None and status_code == 429 and not cand.served_local:
-                    gate.note_upstream_429(cand.key_id, dict(resp.headers))
-                snippet = provider_error_text(body_text, status=status_code)
-                step = _on_model_outcome(
-                    vault, fallback, cand, outcome, err, model, error_text=snippet
-                )
-                _remember_pin_failure(pin_fail, outcome)
-                _stamp_pin_wait(
-                    pin_fail,
-                    fallback,
-                    key_id=cand.key_id,
-                    model=model,
-                    provider=cand.provider,
-                )
-                if cand.served_local and status_code >= 400:
-                    local_fail_reason = _local_fail_reason(status_code, body_text, model)
-                # ``completion`` is set for every 2xx that reaches this point.
-                if step == "served" and completion is not None:
-                    log.info(
-                        "openvault_proxy_ok",
-                        key_ref=cand.key_id[:8],
-                        provider=cand.provider,
-                        role=cand.role,
-                    )
-                    trace.note_served(
-                        provider=cand.provider,
-                        model=model,
-                        vault_key_id="" if cand.served_local else cand.key_id,
-                        served_local=cand.served_local,
-                    )
-                    cap = _output_cap_written(work, before_admit, hop_body, decision, cand.provider)
-                    trace.note_output_cap(cap)
-                    stamped = _with_output_cap(_stamp_served(completion, cand, model), cap)
-                    return status_code, _with_downgrade(
-                        trace, spend, stamped, provider=cand.provider, model=model
-                    )
-                if step == "dead":
-                    errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
-                    return _non_retryable(
-                        trace,
-                        outcome,
-                        errors,
-                        local_only=local_only,
-                        local_fail_reason=local_fail_reason,
-                    )
-                errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
-                if step == "next_model":
-                    if outcome.attempt_class == "rate_limit":
-                        limited += 1
-                        limit_cooldown = outcome.cooldown_ms
-                        limit_reason = outcome.reason or "rate_limited"
-                        limit_error = snippet
-                        limit_honor = outcome.honor_cooldown
-                    continue
-                leave_hop = True
-                break
+                    except (httpx.HTTPError, OSError) as exc:
+                        outcome = classify_attempt(None, str(exc))
+                        _ledger_attempt(
+                            vault,
+                            request_id=request_id,
+                            key_id=cand.key_id,
+                            model=model,
+                            status="error",
+                            started=started,
+                            reason="transport_error",
+                        )
+                        _apply_candidate_outcome(vault, fallback, cand, outcome, str(exc))
+                        errors.append(f"{cand.label}: {exc}")
+                        if cand.served_local:
+                            local_fail_reason = REASON_UNREACHABLE
+                        leave_hop = True
+                        break
 
-            if (
-                not sent_any
-                and context_skips
-                and not other_skips
-                and not already_parked
-                and not limited
-            ):
-                context_blocked += 1
-            if not leave_hop and role_models is None:
-                # A role step tries one model on this key. Its 429 is a model
-                # park, not proof that every model on the key is limited.
-                _park_key_if_every_model_limited(
-                    fallback,
-                    cand,
-                    models,
-                    limited=limited,
-                    already_parked=already_parked,
-                    cooldown_ms=limit_cooldown,
-                    reason=limit_reason,
-                    error_text=limit_error,
-                    honor_cooldown=limit_honor,
-                )
+                    # Upstream body is for classification only. Do not log it or
+                    # copy it into errors, the trace, a usage row, or hop_attempts.
+                    # A park may keep a scrubbed message of at most 200 characters.
+                    status_code = resp.status_code
+                    completion: dict[str, Any] | None = None
+                    if 200 <= status_code < 300:
+                        completion = _completion_body(resp)
+                        if completion is None:
+                            # A 2xx with no readable completion is a failed hop, not
+                            # a served one. The body is never forwarded or logged.
+                            _note_bad_body(
+                                vault,
+                                fallback,
+                                cand,
+                                model,
+                                request_id=request_id,
+                                started=started,
+                            )
+                            errors.append(
+                                f"{cand.label}: HTTP {status_code} without a readable completion"
+                            )
+                            if cand.served_local:
+                                local_fail_reason = REASON_UNREACHABLE
+                            leave_hop = True
+                            break
+                    body_text = resp.text if status_code >= 400 else ""
+                    outcome = classify_attempt(
+                        status_code,
+                        body_text if status_code >= 400 else None,
+                        headers=dict(resp.headers),
+                    )
+                    _ledger_attempt(
+                        vault,
+                        request_id=request_id,
+                        key_id=cand.key_id,
+                        model=model,
+                        status=str(status_code),
+                        started=started,
+                        reason=outcome.reason or "",
+                    )
+                    err = f"HTTP {status_code}"
+                    if gate is not None and status_code == 429 and not cand.served_local:
+                        gate.note_upstream_429(cand.key_id, dict(resp.headers))
+                    snippet = provider_error_text(body_text, status=status_code)
+                    step = _on_model_outcome(
+                        vault, fallback, cand, outcome, err, model, error_text=snippet
+                    )
+                    _remember_pin_failure(pin_fail, outcome)
+                    _stamp_pin_wait(
+                        pin_fail,
+                        fallback,
+                        key_id=cand.key_id,
+                        model=model,
+                        provider=cand.provider,
+                    )
+                    if cand.served_local and status_code >= 400:
+                        local_fail_reason = _local_fail_reason(status_code, body_text, model)
+                    # ``completion`` is set for every 2xx that reaches this point.
+                    if step == "served" and completion is not None:
+                        log.info(
+                            "openvault_proxy_ok",
+                            key_ref=cand.key_id[:8],
+                            provider=cand.provider,
+                            role=cand.role,
+                        )
+                        trace.note_served(
+                            provider=cand.provider,
+                            model=model,
+                            vault_key_id="" if cand.served_local else cand.key_id,
+                            served_local=cand.served_local,
+                        )
+                        cap = _output_cap_written(
+                            work, before_admit, hop_body, decision, cand.provider
+                        )
+                        trace.note_output_cap(cap)
+                        stamped = _with_output_cap(_stamp_served(completion, cand, model), cap)
+                        return status_code, _with_downgrade(
+                            trace, spend, stamped, provider=cand.provider, model=model
+                        )
+                    if step == "dead":
+                        errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
+                        return _non_retryable(
+                            trace,
+                            outcome,
+                            errors,
+                            local_only=local_only,
+                            local_fail_reason=local_fail_reason,
+                        )
+                    errors.append(f"{cand.label}: {err} ({outcome.attempt_class})")
+                    if step == "next_model":
+                        if outcome.attempt_class == "rate_limit":
+                            limited += 1
+                            limit_cooldown = outcome.cooldown_ms
+                            limit_reason = outcome.reason or "rate_limited"
+                            limit_error = snippet
+                            limit_honor = outcome.honor_cooldown
+                        continue
+                    leave_hop = True
+                    break
+
+                if (
+                    not sent_any
+                    and context_skips
+                    and not other_skips
+                    and not already_parked
+                    and not limited
+                ):
+                    context_blocked += 1
+                if not leave_hop and role_models is None:
+                    # A role step tries one model on this key. Its 429 is a model
+                    # park, not proof that every model on the key is limited.
+                    _park_key_if_every_model_limited(
+                        fallback,
+                        cand,
+                        models,
+                        limited=limited,
+                        already_parked=already_parked,
+                        cooldown_ms=limit_cooldown,
+                        reason=limit_reason,
+                        error_text=limit_error,
+                        honor_cooldown=limit_honor,
+                    )
+        finally:
+            # A hop left without a verdict must not keep the only probe slot.
+            _release_probe(probe)
 
     if local_only:
         trace.error_type = "openvault_local_only_unavailable"
@@ -1947,8 +1985,12 @@ async def _prepare_chat_stream_pass(
         await client.aclose()
 
     errors.extend(_role_walk_notes(candidates, spend))
+    probe: _ProbeHold | None = None
     try:
         for cand, role_models in _walk_plan(candidates, spend):
+            # The previous hop is done; an unjudged probe slot goes back now.
+            _release_probe(probe)
+            probe = None
             if gate is not None:
                 gate.release_held()
             considered += 1
@@ -1968,6 +2010,7 @@ async def _prepare_chat_stream_pass(
                 errors.append(f"{cand.label}: key circuit open")
                 _remember_circuit(pin_fail, cand.provider)
                 continue
+            probe = _ProbeHold.taken(breaker)
 
             try:
                 secret = _secret_for_candidate(vault, cand, errors)
@@ -2232,7 +2275,10 @@ async def _prepare_chat_stream_pass(
                     hop: ProxyCandidate = cand,
                     ok: AttemptOutcome = outcome,
                     hop_started: float = started,
+                    hold: _ProbeHold | None = probe,
                 ) -> AsyncIterator[bytes]:
+                    # The probe slot travels with the body: its verdict comes at
+                    # the end, and a client gone mid-body gives the slot back.
                     try:
                         try:
                             async for chunk in response.aiter_bytes():
@@ -2258,18 +2304,24 @@ async def _prepare_chat_stream_pass(
                             return
                         _apply_candidate_outcome(vault, fallback, hop, ok, "")
                     finally:
+                        _release_probe(hold)
                         await response.aclose()
                         await _close_client()
 
+                body_iter = _byte_iter()
+                if probe is not None:
+                    # A body never read has no finally to run; collection frees it.
+                    weakref.finalize(body_iter, probe.release)
+                    probe = None
                 if gate is None:
-                    return resp.status_code, _byte_iter()
+                    return resp.status_code, body_iter
 
                 async def _close_unread(response: httpx.Response = resp) -> None:
                     await response.aclose()
                     await _close_client()
 
                 return resp.status_code, ReleasingStream(
-                    _byte_iter(), gate.hand_off(), on_close=_close_unread
+                    body_iter, gate.hand_off(), on_close=_close_unread
                 )
 
             if (
@@ -2297,6 +2349,9 @@ async def _prepare_chat_stream_pass(
     except Exception:
         await _close_client()
         raise
+    finally:
+        # A hop left without a verdict must not keep the only probe slot.
+        _release_probe(probe)
 
     await _close_client()
     if local_only:

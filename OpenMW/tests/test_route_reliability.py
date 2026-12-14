@@ -397,3 +397,174 @@ def test_malformed_200_on_a_pool_walk_is_a_typed_502_not_raw(vault: KeyVault) ->
     assert resp.json()["error"]["type"] == "openvault_fallback_exhausted"
     assert '"raw"' not in resp.text
     assert len(rec.models) == 1  # a hard failure leaves the hop; no sibling model on it
+
+
+# --- defect 4: rprobe-breaker-halfopen-leak ----------------------------------
+
+
+def _half_open(key_id: str) -> Any:
+    """OPEN after five 500s, then past the 30 s reset: HALF_OPEN with one probe slot."""
+    breaker = get_circuit_breaker(key_id)
+    for _ in range(5):
+        breaker.record_failure(status=500)
+    assert breaker.state == "OPEN"
+    assert breaker.last_failure_time is not None
+    breaker.last_failure_time -= 31.0
+    assert breaker.can_execute()
+    assert breaker.state == "HALF_OPEN"
+    return breaker
+
+
+def _ask(client: TestClient, rec: _Recorder, role: str) -> Any:
+    return _post(client, rec, {"role": role})
+
+
+def test_half_open_probe_that_gets_429_gives_the_slot_back(vault: KeyVault) -> None:
+    """OPEN -> HALF_OPEN -> 429 probe -> later success closes the breaker.
+
+    Before the fix the 429 used up the only probe slot with no verdict, and
+    every later request logged 'key circuit open' for this healthy key until
+    a restart or a manual reset.
+    """
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    breaker = _half_open(groq.id)
+    client = _client(vault)
+
+    limited = _resp(429, text='{"error":{"message":"rate limited"}}', headers={"retry-after": "1"})
+    first = _ask(client, _Recorder(limited, _ok("gemini-3.1-flash-lite")), "tool")
+    assert first.status_code == 200, first.text
+    assert first.json()["provider"] == "google"
+    assert breaker.state == "HALF_OPEN"
+    assert breaker.can_execute(), "the 429 probe must not keep the only slot"
+
+    # A different groq model (role sql) is not inside the 429's model park.
+    rec = _Recorder(_ok("qwen/qwen3.8-27b"))
+    second = _ask(client, rec, "sql")
+    assert second.status_code == 200, second.text
+    assert second.json()["provider"] == "groq"
+    assert breaker.state == "CLOSED"
+
+
+def test_half_open_probe_skipped_before_send_gives_the_slot_back(vault: KeyVault) -> None:
+    """Every groq model is parked, so the walk takes the slot and sends nothing."""
+    from openmw.openvault.vault.fallback import FallbackManager
+    from openmw.openvault.vault.providers import models_for
+    from openmw.openvault.vault.proxy import chat_completions
+
+    groq = _key(vault, "groq")
+    _key(vault, "google", priority=1)
+    breaker = _half_open(groq.id)
+    fallback = FallbackManager(vault)
+    for model in models_for("groq", multimodal=False):
+        fallback.record_model_park(groq.id, model, 60_000, "rate_limited")
+
+    rec = _Recorder(*[_ok("gemini") for _ in range(4)])
+    body = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
+
+    async def _run() -> tuple[int, Any]:
+        with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=rec.mock):
+            return await chat_completions(vault, fallback, body)
+
+    import asyncio
+
+    status, payload = asyncio.run(_run())
+    assert status == 200, payload
+    assert breaker.state == "HALF_OPEN"
+    assert breaker.can_execute(), "a skip before any send must not keep the slot"
+
+
+def test_half_open_probe_cancelled_mid_send_gives_the_slot_back(vault: KeyVault) -> None:
+    import asyncio
+
+    from openmw.openvault.vault.fallback import FallbackManager
+    from openmw.openvault.vault.proxy import chat_completions
+
+    groq = _key(vault, "groq")
+    breaker = _half_open(groq.id)
+    fallback = FallbackManager(vault)
+    mock = MagicMock()
+    mock.post = AsyncMock(side_effect=asyncio.CancelledError())
+    mock.__aenter__ = AsyncMock(return_value=mock)
+    mock.__aexit__ = AsyncMock(return_value=None)
+    body = {"model": "auto", "messages": [{"role": "user", "content": "hello"}]}
+
+    async def _run() -> None:
+        with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+            await chat_completions(vault, fallback, body)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_run())
+    assert breaker.state == "HALF_OPEN"
+    assert breaker.can_execute()
+
+
+def test_half_open_stream_probe_that_gets_429_gives_the_slot_back(vault: KeyVault) -> None:
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    breaker = _half_open(groq.id)
+
+    class _Resp:
+        def __init__(self, status: int, chunks: list[bytes]) -> None:
+            self.status_code = status
+            self.headers = {"retry-after": "1"} if status == 429 else {}
+            self._chunks = chunks
+
+        async def aiter_bytes(self) -> AsyncIterator[bytes]:
+            for c in self._chunks:
+                yield c
+
+        async def aread(self) -> bytes:
+            return b'{"error":{"message":"rate limited"}}'
+
+        async def aclose(self) -> None:
+            return None
+
+    answers = [_Resp(429, []), _Resp(200, [_DELTA, _DONE])]
+
+    class _Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def build_request(self, *args: Any, **kwargs: Any) -> object:
+            return object()
+
+        async def send(self, request: object, *, stream: bool = False) -> _Resp:
+            return answers.pop(0)
+
+        async def aclose(self) -> None:
+            return None
+
+    status, data = _stream_post(_client(vault), _Client, {"role": "tool"})
+    assert status == 200, data
+    assert b"[DONE]" in data
+    assert breaker.state == "HALF_OPEN"
+    assert breaker.can_execute()
+
+
+def test_half_open_stream_probe_success_closes_after_the_body(vault: KeyVault) -> None:
+    groq = _key(vault, "groq")
+    breaker = _half_open(groq.id)
+    sent: list[dict[str, Any]] = []
+    status, data = _stream_post(
+        _client(vault), _stream_client(sent, [_DELTA, _DONE]), {"role": "tool"}
+    )
+    assert status == 200, data
+    assert breaker.state == "CLOSED"
+
+
+def test_release_probe_slot_only_restores_an_unjudged_half_open_slot() -> None:
+    breaker = _half_open("unit-key")
+    assert breaker.acquire_probe_slot()
+    assert not breaker.can_execute()
+    breaker.release_probe_slot()
+    assert breaker.can_execute()
+    # Never more slots than the profile allows.
+    breaker.release_probe_slot()
+    assert breaker.half_open_allowed == breaker.profile.half_open_requests
+    # After a verdict the slot is not handed back.
+    assert breaker.acquire_probe_slot()
+    breaker.record_failure(status=500)
+    breaker.release_probe_slot()
+    assert breaker.state == "OPEN"
+    assert not breaker.can_execute()
