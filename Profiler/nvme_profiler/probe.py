@@ -12,6 +12,7 @@ from pathlib import Path
 
 import structlog
 from nvme_sentinel.inventory.discovery import list_devices
+from nvme_sentinel.subprocess_boundary import run_captured
 
 from nvme_profiler.schema import (
     AccelerationTier,
@@ -38,12 +39,9 @@ _WINDOWS_IORING_MIN_BUILD = 17763  # Windows 10 1809
 def _run_cmd(argv: list[str], timeout: float = 15.0) -> tuple[int, str]:
     """Run subprocess; return exit code and decoded stdout+stderr."""
     try:
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = run_captured(argv, timeout=timeout, check=False, text=False)
+        assert isinstance(proc.stdout, bytes)
+        assert isinstance(proc.stderr, bytes)
         text = (proc.stdout or proc.stderr).decode(errors="replace").strip()
         return proc.returncode, text
     except (OSError, subprocess.TimeoutExpired) as exc:
