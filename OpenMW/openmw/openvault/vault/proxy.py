@@ -1432,6 +1432,15 @@ async def _chat_completions_pass(
             considered += 1
             if _provider_denied(spend, cand, errors):
                 continue
+            if (
+                gate is not None
+                and not cand.served_local
+                and gate.enter_hop(cand.provider, cand.key_id) is None
+            ):
+                # A full or held key is skipped, not waited on (OpenVault#201).
+                # Before the breaker, so a busy skip never spends a probe slot.
+                errors.append(f"{cand.label}: key busy")
+                continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
                 errors.append(f"{cand.label}: key circuit open")
@@ -1494,15 +1503,6 @@ async def _chat_completions_pass(
                     errors.append(f"{cand.label}: unsupported ({reason})")
                     anthropic_skips.append(refused)
                     continue
-
-            if (
-                gate is not None
-                and not cand.served_local
-                and gate.enter_hop(cand.provider, cand.key_id) is None
-            ):
-                # A full or held key is skipped, not waited on (OpenVault#201).
-                errors.append(f"{cand.label}: key busy")
-                continue
 
             limited = 0
             already_parked = 0
@@ -1835,6 +1835,15 @@ async def _prepare_chat_stream_pass(
             considered += 1
             if _provider_denied(spend, cand, errors):
                 continue
+            if (
+                gate is not None
+                and not cand.served_local
+                and gate.enter_hop(cand.provider, cand.key_id) is None
+            ):
+                # A full or held key is skipped, not waited on (OpenVault#201).
+                # Before the breaker, so a busy skip never spends a probe slot.
+                errors.append(f"{cand.label}: key busy")
+                continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
                 errors.append(f"{cand.label}: key circuit open")
@@ -1898,15 +1907,6 @@ async def _prepare_chat_stream_pass(
                 # this hop returns 400.
                 errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
                 anthropic_stream_skips += 1
-                continue
-
-            if (
-                gate is not None
-                and not cand.served_local
-                and gate.enter_hop(cand.provider, cand.key_id) is None
-            ):
-                # A full or held key is skipped, not waited on (OpenVault#201).
-                errors.append(f"{cand.label}: key busy")
                 continue
 
             limited = 0
