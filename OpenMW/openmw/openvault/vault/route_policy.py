@@ -177,6 +177,60 @@ class SpendCap:
         return self.daily_usd is not None or self.monthly_usd is not None
 
 
+#: Queue deadline when the policy names none: how long a request waits for a
+#: busy upstream key before 429 ``openvault_all_hops_busy`` (OpenVault#201).
+DEFAULT_PACE_QUEUE_DEADLINE_MS = 2000
+
+
+@dataclass(frozen=True)
+class PaceLimit:
+    """Egress limit for one upstream key (OpenVault#201).
+
+    ``max_in_flight`` caps concurrent sends on the key. ``requests`` per
+    ``window_ms`` paces sends over a trailing window. ``None`` means no limit
+    from this layer. Every entry that sets a number names its ``source``: the
+    provider console or docs page it came from, or the decision that set a
+    gateway default. Same rule as ``ProviderSpec.context_window``.
+    """
+
+    max_in_flight: int | None = None
+    requests: int | None = None
+    window_ms: int | None = None
+    source: str = ""
+
+    def over(self, base: PaceLimit) -> PaceLimit:
+        """This layer on top of ``base``: each field this layer sets wins."""
+        paced = self.requests is not None
+        return PaceLimit(
+            max_in_flight=(
+                self.max_in_flight if self.max_in_flight is not None else base.max_in_flight
+            ),
+            requests=self.requests if paced else base.requests,
+            window_ms=self.window_ms if paced else base.window_ms,
+            source=self.source or base.source,
+        )
+
+
+@dataclass(frozen=True)
+class PacePolicy:
+    """``pace`` block: default, then provider, then key id. Off unless the flag is set."""
+
+    queue_deadline_ms: int = DEFAULT_PACE_QUEUE_DEADLINE_MS
+    default: PaceLimit = field(default_factory=PaceLimit)
+    providers: dict[str, PaceLimit] = field(default_factory=dict)
+    keys: dict[str, PaceLimit] = field(default_factory=dict)
+
+    def limit_for(self, provider: str, key_id: str) -> PaceLimit:
+        limit = self.default
+        by_provider = self.providers.get(provider)
+        if by_provider is not None:
+            limit = by_provider.over(limit)
+        by_key = self.keys.get(key_id)
+        if by_key is not None:
+            limit = by_key.over(limit)
+        return limit
+
+
 @dataclass(frozen=True)
 class RoutePolicy:
     roles: dict[str, tuple[RoleHop, ...]]
@@ -192,6 +246,9 @@ class RoutePolicy:
     #: A provider listed here is closed to every other caller, loopback
     #: services included. A provider not listed is open, as before.
     provider_access: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: ``pace``: per upstream key egress limits (OpenVault#201). Read only
+    #: when ``OPENVAULT_EGRESS_PACE=1``.
+    pace: PacePolicy = field(default_factory=PacePolicy)
 
     def provider_allowed(self, provider: str, api_key_id: str) -> bool:
         """True unless ``provider`` is restricted and this key is not on its list.
@@ -333,6 +390,59 @@ def _parse_provider_access(raw: Any, where: str) -> dict[str, frozenset[str]]:
     return out
 
 
+def _parse_pace_limit(raw: Any, where: str) -> PaceLimit:
+    """One pace entry. A number with no ``source`` is refused, not guessed at."""
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    max_in_flight = _positive_int(raw.get("max_in_flight"), f"{where}.max_in_flight")
+    requests = _positive_int(raw.get("requests"), f"{where}.requests")
+    window_ms = _positive_int(raw.get("window_ms"), f"{where}.window_ms")
+    if (requests is None) != (window_ms is None):
+        raise RoutePolicyError(f"{where}: requests and window_ms are set together")
+    source = raw.get("source")
+    if source is not None and not isinstance(source, str):
+        raise RoutePolicyError(f"{where}.source must be a string")
+    source = (source or "").strip()
+    if (max_in_flight is not None or requests is not None) and not source:
+        raise RoutePolicyError(f"{where}.source must name where the limit comes from")
+    return PaceLimit(
+        max_in_flight=max_in_flight, requests=requests, window_ms=window_ms, source=source
+    )
+
+
+def _parse_pace_map(raw: Any, where: str) -> dict[str, PaceLimit]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    return {
+        str(ident).strip(): _parse_pace_limit(entry, f"{where}.{ident}")
+        for ident, entry in raw.items()
+    }
+
+
+def _merge_pace(base: PacePolicy, raw: Any, where: str) -> PacePolicy:
+    """Layer one file's ``pace`` block. ``providers`` and ``keys`` merge by id."""
+    if raw is None:
+        return base
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    deadline = base.queue_deadline_ms
+    if "queue_deadline_ms" in raw:
+        value = raw.get("queue_deadline_ms")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise RoutePolicyError(f"{where}.queue_deadline_ms must be an integer >= 0")
+        deadline = value
+    default = base.default
+    if raw.get("default") is not None:
+        default = _parse_pace_limit(raw.get("default"), f"{where}.default")
+    providers = {**base.providers, **_parse_pace_map(raw.get("providers"), f"{where}.providers")}
+    keys = {**base.keys, **_parse_pace_map(raw.get("keys"), f"{where}.keys")}
+    return PacePolicy(
+        queue_deadline_ms=deadline, default=default, providers=providers, keys=keys
+    )
+
+
 def _read_layer(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -359,10 +469,12 @@ def load_route_policy() -> RoutePolicy:
     max_tokens: int | None = None
     ask_usd: float | None = None
     provider_access: dict[str, frozenset[str]] = {}
+    pace = PacePolicy()
     for path in paths:
         layer = _read_layer(path)
         where = path.name
         roles.update(_parse_roles(layer.get("roles"), where))
+        pace = _merge_pace(pace, layer.get("pace"), f"{where}.pace")
         provider_access.update(
             _parse_provider_access(layer.get("provider_access"), f"{where}.provider_access")
         )
@@ -389,6 +501,7 @@ def load_route_policy() -> RoutePolicy:
         sources=tuple(str(p) for p in paths),
         ask_usd=ask_usd,
         provider_access=provider_access,
+        pace=pace,
     )
     _refuse_free_paid_providers(policy)
     return policy

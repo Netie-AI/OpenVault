@@ -67,6 +67,16 @@
     "openrouter/*:free": {"free": true},
     "local_qwen/*": {"free": true}
   },
+  "pace": {
+    "_doc": "Per upstream key egress gate (OpenVault#201). Read only when OPENVAULT_EGRESS_PACE=1. Order: default, then providers.<name>, then keys.<vault key id>. Every number names its source; no provider rate is shipped until it is read off that provider's console or docs.",
+    "queue_deadline_ms": 2000,
+    "default": {
+      "max_in_flight": 2,
+      "source": "OpenVault gateway default (OpenVault#201), not a provider number; founder decision 3 may change it"
+    },
+    "providers": {},
+    "keys": {}
+  },
   "caps": {
     "max_tokens_per_request": null,
     "keys": {},
