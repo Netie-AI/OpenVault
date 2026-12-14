@@ -64,6 +64,7 @@ from openmw.openvault.vault.providers import (
 from openmw.openvault.vault.quota import iso_utc, key_quota_blocks, quota_retry_after_s
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
 from openmw.openvault.vault.route_policy import (
+    ASK_GATEWAY_FIELDS,
     BudgetBlock,
     SpendGuard,
     downgrade_of,
@@ -545,6 +546,11 @@ GATEWAY_FLAG_FIELDS: tuple[str, ...] = ("local_only", "strict")
 #:
 #: Any other undeclared field still goes upstream as sent (``ChatBody`` is
 #: ``extra="allow"`` on purpose). Add a field here only when the gateway owns it.
+#:
+#: ``ask_budget_usd`` (COST-ROUTER-01, #195) is gateway-owned only with
+#: ``OV_ASK_BUDGET=1``: ``drop_gateway_fields(..., ask_fields=True)`` strips
+#: ``ASK_GATEWAY_FIELDS`` too. Flag off it is not read, so it is not stripped,
+#: and the upstream body stays byte-identical to the one before the flag.
 GATEWAY_ONLY_FIELDS: tuple[str, ...] = (
     "role",
     "service_id",
@@ -554,15 +560,21 @@ GATEWAY_ONLY_FIELDS: tuple[str, ...] = (
 )
 
 
-def drop_gateway_fields(body: dict[str, Any], *, keep_flags: bool = False) -> None:
+def drop_gateway_fields(
+    body: dict[str, Any], *, keep_flags: bool = False, ask_fields: bool = False
+) -> None:
     """Remove gateway-only fields in place before any upstream call.
 
     ``keep_flags`` leaves ``local_only`` and ``strict`` for the walk to read.
+    ``ask_fields`` also drops ``ASK_GATEWAY_FIELDS`` (pass ``ask_budget_enabled()``).
     """
     for name in GATEWAY_ONLY_FIELDS:
         if keep_flags and name in GATEWAY_FLAG_FIELDS:
             continue
         body.pop(name, None)
+    if ask_fields:
+        for name in ASK_GATEWAY_FIELDS:
+            body.pop(name, None)
 
 
 def _gateway_written_fields(caller: dict[str, Any], hop_body: dict[str, Any]) -> tuple[str, ...]:

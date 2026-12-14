@@ -62,6 +62,11 @@ LIGHT_TIERS: dict[str, str] = {"sql_light": "sql", "reason_light": "reason"}
 ASK_BUDGET_ENV = "OV_ASK_BUDGET"
 ASK_ID_HEADER = "X-OV-Ask-Id"
 ASK_BUDGET_HEADER = "X-OV-Ask-Budget-Usd"
+#: Body twin of ``ASK_BUDGET_HEADER``. Read and stripped only with the flag on;
+#: flag off it passes upstream as any other undeclared field always has.
+ASK_BUDGET_FIELD = "ask_budget_usd"
+#: Body fields the gateway owns only while ``OV_ASK_BUDGET=1``.
+ASK_GATEWAY_FIELDS: tuple[str, ...] = (ASK_BUDGET_FIELD,)
 ESCALATE_HEADER = "X-OV-Escalate"
 RETRY_HEAVIER = "retry_heavier"
 ASK_SCOPE = "ask"
@@ -573,6 +578,26 @@ def parse_ask_budget(value: str | None) -> float | None:
     return number
 
 
+def parse_ask_budget_field(value: object) -> float | None:
+    """The ``ask_budget_usd`` body field: a JSON number or a numeric string.
+
+    Same bounds as the header. ``true`` is not 1 USD, and a list is not a number.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise ValueError("ask budget")
+    if isinstance(value, str):
+        return parse_ask_budget(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("ask budget") from exc
+    if not math.isfinite(number) or number <= 0 or number > MAX_ASK_BUDGET_USD:
+        raise ValueError("ask budget")
+    return number
+
+
 @dataclass(frozen=True)
 class AskScope:
     """One analyst question. Every hop that names it shares ``limit_usd``."""
@@ -598,10 +623,13 @@ def ask_invalid_body(what: str) -> dict[str, Any]:
     messages = {
         "ask_id": f"{ASK_ID_HEADER} must be 1-64 characters from A-Z a-z 0-9 _ . : -",
         "ask_budget": (
-            f"{ASK_BUDGET_HEADER} must be a USD amount above 0 and at most {MAX_ASK_BUDGET_USD:g}"
+            f"{ASK_BUDGET_HEADER} and the {ASK_BUDGET_FIELD} body field must be a USD "
+            f"amount above 0 and at most {MAX_ASK_BUDGET_USD:g}"
         ),
         "escalate_value": f"{ESCALATE_HEADER} must be {RETRY_HEAVIER}",
-        "ask_budget_needs_id": f"{ASK_BUDGET_HEADER} needs an {ASK_ID_HEADER}",
+        "ask_budget_needs_id": (
+            f"{ASK_BUDGET_HEADER} or {ASK_BUDGET_FIELD} needs an {ASK_ID_HEADER}"
+        ),
         "escalate_role": (
             f"{RETRY_HEAVIER} needs a light role ({', '.join(LIGHT_TIERS)}) and an {ASK_ID_HEADER}"
         ),
@@ -617,15 +645,35 @@ class EscalationLedger(Protocol):
 
 
 _ESCALATING_LOCK = threading.Lock()
-#: ``(caller, ask_id, heavy_role)`` escalations admitted in this process. The
-#: ledger is the record; this only stops two concurrent requests both passing
-#: the ledger check before either row is written. Bounded, oldest dropped.
-_ESCALATING: dict[tuple[str, str, str], None] = {}
+#: ``(caller, ask_id, heavy_role)`` -> admit time, for escalations admitted in
+#: this process and not yet written to the ledger. The ledger is the record;
+#: this only stops two concurrent requests both passing the ledger check
+#: before either row is written. The entry goes when the request's ledger row
+#: is written (or it did not serve). ``ESCALATION_TTL_S`` and
+#: ``_ESCALATING_MAX`` bound what is left, so no caller can grow it without
+#: limit by minting ask ids.
+_ESCALATING: dict[tuple[str, str, str], float] = {}
 _ESCALATING_MAX = 10_000
+#: Longer than any request may run (the stream idle and total timeouts are
+#: minutes), so an entry is not dropped while its request is still in flight.
+ESCALATION_TTL_S = 3600.0
+_escalation_clock: Callable[[], float] = time.monotonic
+
+
+def _prune_escalations(now: float) -> None:
+    """Drop expired entries, then the oldest past the size cap. Lock held."""
+    for key in [k for k, at in _ESCALATING.items() if now - at > ESCALATION_TTL_S]:
+        del _ESCALATING[key]
+    while len(_ESCALATING) > _ESCALATING_MAX:
+        _ESCALATING.pop(next(iter(_ESCALATING)))
 
 
 def release_escalation(caller_id: str, ask_id: str, role: str) -> None:
-    """Give the escalation back: the escalated request did not serve."""
+    """Forget the in-flight escalation.
+
+    Call when the request did not serve (the escalation stays unused) or when
+    its ledger row is written (the ledger now counts it).
+    """
     with _ESCALATING_LOCK:
         _ESCALATING.pop((caller_id, ask_id, role), None)
 
@@ -636,21 +684,34 @@ def reset_escalations() -> None:
 
 
 def bind_ask(
-    headers: Mapping[str, str], spend: SpendGuard, ledger: EscalationLedger
+    headers: Mapping[str, str],
+    spend: SpendGuard,
+    ledger: EscalationLedger,
+    body_budget: object = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Read the COST-ROUTER-01 headers onto ``spend``. Call only with the flag on.
 
-    Returns a refusal ``(status, body)``, or None when the request may go on.
-    ``retry_heavier`` swaps a light role for its heavy role once per ask.
+    ``body_budget`` is the request's ``ask_budget_usd`` field. With both it and
+    the header, the smaller applies. Returns a refusal ``(status, body)``, or
+    None when the request may go on. ``retry_heavier`` swaps a light role for
+    its heavy role once per ask.
     """
     try:
         ask_id = parse_ask_id(headers.get(ASK_ID_HEADER))
     except ValueError:
         return 422, ask_invalid_body("ask_id")
     try:
-        budget = parse_ask_budget(headers.get(ASK_BUDGET_HEADER))
+        named = [
+            b
+            for b in (
+                parse_ask_budget(headers.get(ASK_BUDGET_HEADER)),
+                parse_ask_budget_field(body_budget),
+            )
+            if b is not None
+        ]
     except ValueError:
         return 422, ask_invalid_body("ask_budget")
+    budget = min(named) if named else None
     if budget is not None and ask_id is None:
         return 422, ask_invalid_body("ask_budget_needs_id")
     escalate = (headers.get(ESCALATE_HEADER) or "").strip()
@@ -663,14 +724,15 @@ def bind_ask(
         heavy = LIGHT_TIERS[role]
         key = (spend.caller_id, ask_id, heavy)
         with _ESCALATING_LOCK:
+            now = _escalation_clock()
+            _prune_escalations(now)
             used = key in _ESCALATING or (
                 ledger.ask_escalations(service_id=spend.caller_id, ask_id=ask_id, role=heavy) > 0
             )
             if used:
                 return 409, escalation_used_body(ask_id, heavy)
-            _ESCALATING[key] = None
-            while len(_ESCALATING) > _ESCALATING_MAX:
-                _ESCALATING.pop(next(iter(_ESCALATING)))
+            _ESCALATING[key] = now
+            _prune_escalations(now)
         spend.route_role = heavy
         spend.route_tier = TIER_ESCALATED
     elif role in LIGHT_TIERS:
@@ -810,6 +872,16 @@ class BudgetBlock:
         return ASK_BUDGET_ERROR_TYPE if self.scope == ASK_SCOPE else BUDGET_ERROR_TYPE
 
     def to_body(self) -> dict[str, Any]:
+        body = self._body()
+        if self.scope == ASK_SCOPE:
+            # Flat copies of cap_detail so a caller can write an honest partial
+            # ("stopped at 0.049 of 0.05 USD") without reading the generic shape.
+            body["error"]["ask_id"] = self.cap_id
+            body["error"]["ask_budget_usd"] = self.limit
+            body["error"]["ask_spent_usd"] = self.spent
+        return body
+
+    def _body(self) -> dict[str, Any]:
         return {
             "error": {
                 "message": self.message(),
@@ -1311,7 +1383,9 @@ __all__ = [
     "ALL_ROLES",
     "ASK_BUDGET_ENV",
     "ASK_BUDGET_ERROR_TYPE",
+    "ASK_BUDGET_FIELD",
     "ASK_BUDGET_HEADER",
+    "ASK_GATEWAY_FIELDS",
     "ASK_ID_HEADER",
     "ASK_INVALID_TYPE",
     "BUDGET_ERROR_TYPE",
@@ -1319,6 +1393,7 @@ __all__ = [
     "COST_UNKNOWN",
     "DEFAULT_POLICY_PATH",
     "ESCALATE_HEADER",
+    "ESCALATION_TTL_S",
     "ESCALATION_USED_TYPE",
     "LIGHT_TIERS",
     "MAX_ASK_BUDGET_USD",
@@ -1356,6 +1431,7 @@ __all__ = [
     "hop_label",
     "load_route_policy",
     "parse_ask_budget",
+    "parse_ask_budget_field",
     "parse_ask_id",
     "parse_route_role",
     "policy_invalid_body",

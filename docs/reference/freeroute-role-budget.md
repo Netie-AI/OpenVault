@@ -264,21 +264,24 @@ If anthropic was the only hop, the response is 400
 
 ## Per-ask budget and light-first tiers (COST-ROUTER-01, Refs #195)
 
-Off unless the gateway runs with `OV_ASK_BUDGET=1`. With the flag off these headers are ignored.
+Off unless the gateway runs with `OV_ASK_BUDGET=1` (exactly `1`). With the flag off these headers are ignored, and the `ask_budget_usd` body field is neither read nor stripped, so it goes upstream as it always has. Responses and upstream bodies are byte-identical to a build without the feature (`test_flag_off_is_byte_identical`).
 
-| Header | Meaning |
+| Request part | Meaning |
 |---|---|
-| `X-OV-Ask-Id` | One analyst question, 1-64 of `A-Z a-z 0-9 _ . : -`. Every request that names it shares one budget and one ledger key. Scoped by caller, so two callers cannot collide. |
-| `X-OV-Ask-Budget-Usd` | Optional. Above 0, at most 100. Needs `X-OV-Ask-Id`. |
-| `X-OV-Escalate: retry_heavier` | Only on `sql_light` or `reason_light`, with an ask id. Walks the heavy role's list instead, once per ask. |
+| `X-OV-Ask-Id` header | One analyst question, 1-64 of `A-Z a-z 0-9 _ . : -`. Every request that names it shares one budget and one ledger key. Scoped by caller, so two callers cannot collide. |
+| `X-OV-Ask-Budget-Usd` header | Optional. Above 0, at most 100. Needs `X-OV-Ask-Id`. |
+| `ask_budget_usd` body field | Optional. The same as the header, as a JSON number or numeric string (`true` and lists are 422). With both, the smaller applies. Flag on, it is a gateway-only field and never goes upstream. |
+| `X-OV-Escalate: retry_heavier` header | The one escalation signal. Only on `sql_light` or `reason_light`, with an ask id. Walks the heavy role's list instead, once per ask. Any other value is 422 `openvault_ask_invalid` (`field: escalate_value`). |
 
-The budget that applies is the smallest of the header, `caps.callers.<caller>.ask_usd` and `caps.ask_usd`. The check uses the same worst-case hold as the daily caps (prompt estimate plus the output bound), so an ask never spends past its budget, and concurrent requests of one ask count each other's holds. A hop that would cross it is skipped like any other budget refusal: a later free hop may serve (stamped `served_downgraded`), otherwise the answer is 402 with `type: openvault_ask_budget_exceeded`, `cap: ask.ask_usd` and `cap_detail.id` set to the ask id. Free hops are never refused by an ask budget.
+The budget that applies is the smallest of the header, the body field, `caps.callers.<caller>.ask_usd` and `caps.ask_usd`. A hop's spend is its measured usage priced by the policy. With no usage frame it is the same worst-case hold the daily caps reserve (prompt estimate plus the output bound). The check uses that hold, so an ask never spends past its budget, and concurrent requests of one ask count each other's holds. Daily, monthly and per-request caps are checked first and unchanged. An ask budget can only refuse more. A hop that would cross it is skipped like any other budget refusal: a later free hop may serve (stamped `served_downgraded`), otherwise the answer is 402 with `type: openvault_ask_budget_exceeded`, `reason: budget_exceeded`, `cap: ask.ask_usd`, `cap_detail.id` set to the ask id, and, for the caller's honest partial, `ask_id`, `ask_budget_usd` and `ask_spent_usd`. The rest of the body has the same keys as every other cap 402, including `details`. Free hops are never refused by an ask budget.
+
+Per-ask memory is bounded. Spend is summed from the ledger. In-flight holds leave `_PENDING` when the request's row is written. An admitted escalation stays in process memory only until its ledger row is written or it fails, with a 1 h TTL and 10,000 entries as a backstop. Minting ask ids cannot grow process memory without limit.
 
 An ask budget does not count as the USD cap a paid hop needs. Ask ids are minted by the caller, so a per-ask number alone would let a caller spend without limit across ids.
 
 Light tiers: `sql_light -> sql`, `reason_light -> reason`. The caller asks for the light role first. When its own checker rejects the answer, it repeats the request once with `X-OV-Escalate: retry_heavier`. A second escalation in the same ask is 409 `openvault_escalation_used`. The policy file names every model; the caller never does.
 
-Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`.
+Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. Each `route_spend` row also carries `provider`, `model_served`, `prompt_tokens` and `completion_tokens` (added through the store's `_add_column` migration; older rows read as `""` / `0`). One row per hop then holds ask_id, role, tier, model, tokens and est USD, and never a key value. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`. `GET /api/usage/asks/<ask_id>` returns that ask's hops, oldest first: `role`, `tier`, `provider`, `model`, `prompt_tokens`, `completion_tokens`, `est_usd`, `usage_estimated` (no usage frame: the reserved estimate was billed) and `status` (refused hops included at 0 USD). An issued key sees only its own hops. A loopback operator may add `?service_id=`. Anyone else gets the same refusal as `/api/usage/asks`.
 
 ## Cap rules
 
