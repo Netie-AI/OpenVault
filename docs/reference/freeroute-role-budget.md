@@ -41,6 +41,14 @@ When a role walk serves nothing:
 With `OPENVAULT_EGRESS_PACE=1`, `openvault_role_no_hops` is one of the outcomes the
 gate waits on when a key was busy.
 
+**Sealed vault.** The seal is checked before the parked and no-keys refusals, so a
+sealed vault answers **403** `openvault_vault_sealed` (no `Retry-After`) instead of
+"all hops parked" or "no keys". The local hop (`OPENVAULT_LOCAL_BASE_URL`) needs no
+decrypt and still serves: `local_only: true`, and local-first on a pool walk when its
+probe is up. If the local hop is not on the walk (a role ladder) or does not serve,
+the answer is the 403. A `local_only` request with no local hop configured keeps its
+own `openvault_local_only_unavailable` refusal.
+
 ## Response stamps
 
 Every JSON response from the gateway carries these top-level fields. That

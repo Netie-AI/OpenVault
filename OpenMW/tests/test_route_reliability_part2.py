@@ -569,3 +569,101 @@ def test_a_ladder_whose_steps_were_all_skipped_says_no_hop_was_tried(vault: KeyV
     assert err["type"] == "openvault_role_no_hops"
     assert any("circuit open" in d for d in err["details"])
     assert rec.urls == []
+
+
+# --- defect 4: route-sealed-check-after-candidates -----------------------------
+
+_LOCAL_BASE = "http://127.0.0.1:8080/v1"
+
+
+def _local_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openmw.openvault.vault import proxy
+    from openmw.openvault.vault.local_hop import LocalProbe
+
+    monkeypatch.setenv("OPENVAULT_LOCAL_BASE_URL", _LOCAL_BASE)
+    monkeypatch.setattr(proxy, "probe_local", lambda: LocalProbe(None, "qwen", _LOCAL_BASE, 1.0))
+
+
+def _assert_sealed(resp: Any) -> None:
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["type"] == "openvault_vault_sealed"
+    assert "Retry-After" not in resp.headers
+
+
+def test_sealed_vault_with_parked_keys_says_sealed_not_parked(vault: KeyVault) -> None:
+    """Before the fix: 503 all_hops_parked with Retry-After, then 403 at that time."""
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    keys = [_key(vault, "groq"), _key(vault, "google", priority=1)]
+    fallback = FallbackManager(vault)
+    for record in keys:
+        fallback.record_park(record.id, 60_000, "rate_limited", honor_cooldown=True)
+    vault.seal.lock()
+    rec = _Recorder()
+    _assert_sealed(_post(_client(vault), rec, {}))
+    assert rec.urls == []
+
+
+def test_sealed_vault_with_no_usable_key_says_sealed_not_no_keys(vault: KeyVault) -> None:
+    record = _key(vault, "groq")
+    vault.set_precheck(record.id, status="auth_fail", latency_ms=None, error="HTTP 401")
+    vault.seal.lock()
+    rec = _Recorder()
+    _assert_sealed(_post(_client(vault), rec, {}))
+
+
+def test_sealed_vault_stream_with_parked_keys_says_sealed(vault: KeyVault) -> None:
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    record = _key(vault, "groq")
+    FallbackManager(vault).record_park(record.id, 60_000, "rate_limited", honor_cooldown=True)
+    vault.seal.lock()
+    sent: list[dict[str, Any]] = []
+    status, data, headers = _stream_post(_client(vault), _stream_client(sent, []), {})
+    assert status == 403, data
+    assert json.loads(data)["error"]["type"] == "openvault_vault_sealed"
+    assert "retry-after" not in headers
+
+
+def test_sealed_vault_still_serves_local_only(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The local hop uses a placeholder secret and never decrypts anything."""
+    _local_up(monkeypatch)
+    _key(vault, "groq")
+    vault.seal.lock()
+    rec = _Recorder(_ok("qwen"))
+    resp = _post(_client(vault), rec, {"local_only": True})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["served_local"] is True
+    assert rec.urls == [f"{_LOCAL_BASE}/chat/completions"]
+
+
+def test_sealed_vault_serves_local_first_and_never_tries_a_cloud_key(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _local_up(monkeypatch)
+    _key(vault, "groq")
+    vault.seal.lock()
+    rec = _Recorder(_resp(503, text="local busy"))
+    resp = _post(_client(vault), rec, {})
+    # The local hop failed and every cloud hop needs a decrypt: the answer is sealed.
+    _assert_sealed(resp)
+    assert rec.urls == [f"{_LOCAL_BASE}/chat/completions"]
+
+    rec_ok = _Recorder(_ok("qwen"))
+    served = _post(_client(vault), rec_ok, {})
+    assert served.status_code == 200, served.text
+    assert served.json()["served_local"] is True
+
+
+def test_sealed_vault_role_walk_is_still_sealed(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role ladder has no local hop, so a sealed vault cannot serve it."""
+    _local_up(monkeypatch)
+    _key(vault, "groq")
+    vault.seal.lock()
+    rec = _Recorder()
+    _assert_sealed(_post(_client(vault), rec, {"role": "sql"}))
+    assert rec.urls == []

@@ -1262,12 +1262,27 @@ class _Walk:
     local_only: bool
     strict_pin: str | None
     pin_fail: _PinFail | None
+    #: The vault is sealed, so only the local hop (no decrypt) is on this walk.
+    sealed: bool = False
 
 
 def _note_early(trace: HopTrace, early: tuple[int, dict[str, Any]]) -> None:
     err = early[1].get("error")
     if isinstance(err, dict) and err.get("type"):
         trace.error_type = str(err["type"])
+
+
+def _sealed_walk(trace: HopTrace, path: str, *, local_only: bool) -> _Walk:
+    log.warning("freeroute_refused", reason="vault_sealed", path=path)
+    trace.error_type = "openvault_vault_sealed"
+    trace.retry_after_s = None
+    return _Walk(
+        candidates=[],
+        early=_sealed_refusal(),
+        local_only=local_only,
+        strict_pin=None,
+        pin_fail=None,
+    )
 
 
 def _open_walk(
@@ -1289,9 +1304,22 @@ def _open_walk(
     strict = pop_strict(work)
     # Gateway fields. The role arrives on the SpendGuard; none goes upstream.
     drop_gateway_fields(work)
+    # The seal first: a sealed vault must not answer "all hops parked" (a wait
+    # that ends in 403) or "no keys" (a hunt for keys instead of an unseal).
+    sealed = vault.seal.is_sealed
     candidates, early = _collect_candidates(
         vault, fallback, work, tenant=tenant, local_only=local_only
     )
+    if sealed:
+        # The local hop uses a placeholder secret and decrypts nothing, so it
+        # still serves. Every vault hop needs a decrypt and is dropped.
+        candidates = [cand for cand in candidates if cand.served_local]
+        if candidates:
+            early = None
+        elif not (local_only and early is not None):
+            # A local_only refusal (local hop not configured) stays as it is:
+            # the seal is not why that request cannot be served.
+            return _sealed_walk(trace, path, local_only=local_only)
     if early is not None:
         status, body, retry = early
         if retry is not None:
@@ -1305,13 +1333,6 @@ def _open_walk(
             strict_pin=None,
             pin_fail=None,
         )
-    if vault.seal.is_sealed:
-        log.warning("freeroute_refused", reason="vault_sealed", path=path)
-        trace.error_type = "openvault_vault_sealed"
-        sealed = _sealed_refusal()
-        return _Walk(
-            candidates=[], early=sealed, local_only=local_only, strict_pin=None, pin_fail=None
-        )
     if not strict:
         return _Walk(
             candidates=candidates,
@@ -1319,6 +1340,7 @@ def _open_walk(
             local_only=local_only,
             strict_pin=None,
             pin_fail=None,
+            sealed=sealed,
         )
     raw_model = work.get("model")
     pin = raw_model.strip() if isinstance(raw_model, str) else ""
@@ -1327,6 +1349,8 @@ def _open_walk(
         vault, fallback, candidates, pin, multimodal=multimodal
     )
     if refusal is not None:
+        if sealed:
+            return _sealed_walk(trace, path, local_only=local_only)
         trace.error_type = PIN_UNAVAILABLE
         trace.retry_after_s = retry
         return _Walk(
@@ -1342,6 +1366,7 @@ def _open_walk(
         local_only=local_only,
         strict_pin=pin,
         pin_fail=_PinFail(),
+        sealed=sealed,
     )
 
 
@@ -2037,6 +2062,11 @@ async def _chat_completions_pass(
     if local_only:
         trace.error_type = "openvault_local_only_unavailable"
         return local_only_refusal(local_fail_reason)
+    if walk.sealed:
+        # Only the local hop could run, and it did not serve. Every other hop
+        # needs a decrypt, so the honest answer is the seal.
+        trace.error_type = "openvault_vault_sealed"
+        return _sealed_refusal()
 
     if context_blocked and context_blocked == considered:
         # Every candidate was refused for size and nothing was spent. Saying
@@ -2543,6 +2573,11 @@ async def _prepare_chat_stream_pass(
     if local_only:
         trace.error_type = "openvault_local_only_unavailable"
         return local_only_refusal(local_fail_reason)
+    if walk.sealed:
+        # Only the local hop could run, and it did not serve. Every other hop
+        # needs a decrypt, so the honest answer is the seal.
+        trace.error_type = "openvault_vault_sealed"
+        return _sealed_refusal()
     if context_blocked and context_blocked == considered:
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
