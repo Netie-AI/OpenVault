@@ -513,6 +513,41 @@ class TestSecretsAtShip:
         assert not result.ok
         assert "newline" in result.detail
         assert not runner.ran("docker run")
+        assert result.env_delivered == []
+
+    def test_container_deploy_reports_the_env_names_it_delivered(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """ov#191: the route reports secrets_injected from this list, not from what it resolved."""
+        from openmw.openvault.ship.hosts import vps_ssh as mod
+
+        monkeypatch.setattr(mod.httpx, "get", ok_probe())
+        adapter = VpsSshAdapter(host="203.0.113.10", runner=FakeRunner(), stack=node_stack())
+        result = adapter.deploy(
+            project,
+            project="app",
+            hostname="app.example.com",
+            env={"STRIPE_KEY": "sk-not-real", "APP_MODE": "prod"},
+        )
+        assert result.ok
+        assert result.env_delivered == ["APP_MODE", "STRIPE_KEY"]
+
+    def test_static_deploy_delivers_no_env(
+        self, project: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A static site is files behind Caddy; there is no process to give env to."""
+        from openmw.openvault.ship.hosts import vps_ssh as mod
+
+        monkeypatch.setattr(mod.httpx, "get", ok_probe())
+        stack = node_stack(category="static", start_command="", output_directory="dist")
+        runner = FakeRunner(rules={"test -d /srv/openvault/app/src/dist": RunResult(0, "yes\n")})
+        adapter = VpsSshAdapter(host="203.0.113.10", runner=runner, stack=stack)
+        result = adapter.deploy(
+            project, project="app", hostname="app.example.com", env={"STRIPE_KEY": "sk-not-real"}
+        )
+        assert result.ok
+        assert result.env_delivered == []
+        assert not [p for p, _, _ in runner.puts if p.endswith("/env")]
 
 
 # ─── Domain ──────────────────────────────────────────────────────────────────

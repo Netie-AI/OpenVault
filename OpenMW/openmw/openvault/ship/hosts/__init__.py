@@ -50,6 +50,20 @@ def needs_local_build(target: str) -> bool:
     return bool(getattr(adapter, "needs_local_build", False))
 
 
+def delivers_app_env(target: str) -> bool:
+    """Can a deploy to this target carry vault-bound app env at all?
+
+    Only adapters whose ``deploy`` takes ``env`` and places it on the host say
+    so. Cloudflare Pages, Netlify and Coolify have no env path in this engine,
+    and local_demo / aws_guide publish nothing, so a secret bound for them was
+    decrypted, audited and reported as injected while never leaving (ov#191).
+    Whether a given deploy delivered is still the adapter's
+    ``DeployResult.env_delivered`` (a static VPS site delivers none).
+    """
+    adapter = ADAPTERS.get(target)
+    return bool(getattr(adapter, "delivers_app_env", False))
+
+
 __all__ = [
     "ADAPTERS",
     "CloudflarePagesAdapter",
@@ -62,5 +76,6 @@ __all__ = [
     "SpaceshipFtpAdapter",
     "VpsSshAdapter",
     "adapter_ids",
+    "delivers_app_env",
     "needs_local_build",
 ]

@@ -42,6 +42,11 @@ class DeployResult:
     detail: str = ""
     #: Raw provider log, for the terminal pane. Never rendered as the summary.
     log: str = ""
+    #: App env names this deploy actually placed on the host (names, never
+    #: values). Set even when a later step fails: the values have left the
+    #: machine either way. ``secrets_injected`` and the ``ship_inject`` audit
+    #: line are built from this, not from what the vault resolved (ov#191).
+    env_delivered: list[str] = field(default_factory=list)
 
 
 @dataclass

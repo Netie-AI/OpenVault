@@ -6,7 +6,7 @@ import asyncio
 import ipaddress
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from typing import Any, Literal
@@ -83,6 +83,7 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.engine import (
     DeployInProgressError,
+    host_adapter,
     load_deployment,
     run_ship_engine,
 )
@@ -96,6 +97,8 @@ from openmw.openvault.ship.github_auth import (
     start_gh_login,
 )
 from openmw.openvault.ship.inject import (
+    HOST_ENV_LABELS,
+    TARGET_HOST_LABELS,
     InjectError,
     ShipEnvRef,
     resolve_ship_env,
@@ -586,8 +589,14 @@ def _resolve_ship_inject(
     vault: KeyVault,
     secrets: SecretStore,
     request: Request,
+    audit: bool = True,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve selected vault secrets for FreeBuild execute. Never logs values."""
+    """Resolve selected vault secrets for FreeBuild execute. Never logs values.
+
+    ``audit=False`` skips the success ``ship_inject`` line so a caller that can
+    see what was actually delivered writes it afterwards (/api/ship/engine).
+    A refusal is always audited here.
+    """
     if not raw_secrets:
         return {}, {"count": 0, "names": [], "sources": []}
     try:
@@ -614,15 +623,48 @@ def _resolve_ship_inject(
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
     summary = result.summary()
-    _audit_custody(
-        "ship_inject",
-        request,
-        count=summary["count"],
-        names=summary["names"],
-        sources=summary["sources"],
-    )
-    log.info("ship_inject", count=summary["count"], names=summary["names"])
+    if audit:
+        _audit_custody(
+            "ship_inject",
+            request,
+            count=summary["count"],
+            names=summary["names"],
+            sources=summary["sources"],
+        )
+        log.info("ship_inject", count=summary["count"], names=summary["names"])
     return result.env, summary
+
+
+def _undeliverable_ship_bindings(target: str, raw_secrets: list[dict[str, str]]) -> list[str]:
+    """Env names bound for ``target`` that its host step would never deliver.
+
+    An app env name needs an adapter that carries env (``delivers_app_env``). A
+    host-credential label must be one this target's adapter reads.
+    """
+    from openmw.openvault.ship.hosts import delivers_app_env
+
+    own_labels = TARGET_HOST_LABELS.get(target, frozenset())
+    carries_env = delivers_app_env(target)
+    out: list[str] = []
+    for item in raw_secrets:
+        name = str(item.get("env_name", "")).strip()
+        if name in HOST_ENV_LABELS:
+            if name not in own_labels:
+                out.append(name)
+        elif not carries_env:
+            out.append(name)
+    return out
+
+
+def _delivered_env_names(payload: Mapping[str, Any]) -> list[str]:
+    """App env names the host step reports as placed on the host."""
+    deployment = payload.get("deployment")
+    steps = deployment.get("steps") if isinstance(deployment, Mapping) else None
+    names: list[str] = []
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, Mapping) and step.get("id") == "host":
+            names.extend(str(n) for n in step.get("env_delivered") or [])
+    return names
 
 
 def _merge_ship_host_env(
@@ -631,8 +673,14 @@ def _merge_ship_host_env(
     *,
     vault: KeyVault,
     request: Request,
+    source: str | None = None,
 ) -> dict[str, str]:
     """Ship env for the engine: request bindings, then vault host credentials on top.
+
+    The one host-credential resolver: /api/ship/engine, /api/deploy/one-press
+    and /api/ship/preflight all call it, so preflight's "ready" is about the
+    same rows the host step reads. Only ``TARGET_HOST_LABELS[target]`` rows are
+    decrypted. ``source`` tags the audit line when the caller is not a deploy.
 
     Vault host rows are decrypted only for a target that leaves the machine
     (``_mutates_remote_host``). ``local_demo`` and ``aws_guide`` never use a host
@@ -650,15 +698,23 @@ def _merge_ship_host_env(
         return merged
 
     def _audit_host_credential(label: str, key_ref: str) -> None:
+        extra = {"source": source} if source else {}
         _audit_custody(
             "ship_host_credential",
             request,
             target=target,
             label=label,
             key_ref=key_ref,
+            **extra,
         )
 
-    merged.update(vault_host_env(vault, on_decrypt=_audit_host_credential))
+    merged.update(
+        vault_host_env(
+            vault,
+            on_decrypt=_audit_host_credential,
+            labels=TARGET_HOST_LABELS.get(target, frozenset()),
+        )
+    )
     return merged
 
 
@@ -2803,6 +2859,9 @@ def create_app(
                 request=request,
             )
         st = await cortex.status()
+        # Same host-credential resolver as /api/ship/engine and preflight; empty
+        # (and nothing decrypted) for targets that never leave the machine.
+        host_env = _merge_ship_host_env(body.target, {}, vault=state_vault, request=request)
         try:
             # run_ship_engine builds, SSHes and waits on docker for up to 30
             # minutes. Calling it directly from an async def pins the event loop
@@ -2822,6 +2881,7 @@ def create_app(
                 # the adapter whether this machine has to build.
                 run_build=False,
                 prefer_remote_openship=False,
+                ship_env=host_env or None,
             )
         except DeployInProgressError as exc:
             raise HTTPException(
@@ -2833,6 +2893,8 @@ def create_app(
                     "since": exc.since,
                 },
             ) from exc
+        if host_env:
+            engine = scrub_mapping(engine, list(host_env.values()))
         if not engine.get("ok") and engine.get("error"):
             return {**engine, "open_console": body.open_console, "cortex_online": st.online}
 
@@ -2918,186 +2980,32 @@ def create_app(
         return scan_upload_session(session_id)
 
     @app.post("/api/ship/preflight")
-    def ship_preflight(body: ShipPreflightBody) -> dict[str, Any]:
-        """Refuse before build when token/CLI missing — costs a second, not five minutes."""
-        if body.target == "cloudflare_pages":
-            from openmw.openvault.ship.hosts.cloudflare_pages import (
-                CloudflarePagesAdapter,
-                from_vault,
+    def ship_preflight(body: ShipPreflightBody, request: Request) -> dict[str, Any]:
+        """Refuse before build when token/CLI missing — costs a second, not five minutes.
+
+        Credentials come from the engine's own resolver: vault rows by exact
+        host label (audited as ``ship_host_credential`` with source=preflight),
+        then process env. A row the host step would not read cannot make
+        preflight say ready (ov#191).
+        """
+        host = (body.vps_host or "").strip()
+        if body.target == "vps_ssh" and not host:
+            host = os.environ.get("OPENVAULT_VPS_HOST", "").strip()
+        if _mutates_remote_host(body.target):
+            host_env = _merge_ship_host_env(
+                body.target, {}, vault=state_vault, request=request, source="preflight"
             )
-
-            def _secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "cloudflare" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_secret)
-            except Exception:
-                adapter = CloudflarePagesAdapter(
-                    api_token=os.environ.get("CLOUDFLARE_API_TOKEN"),
-                    account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "coolify":
-            from openmw.openvault.ship.hosts.coolify import CoolifyAdapter, from_vault
-
-            def _coolify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "coolify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_coolify_secret)
-            except Exception:
-                adapter = CoolifyAdapter(
-                    base_url=os.environ.get("COOLIFY_URL"),
-                    api_token=os.environ.get("COOLIFY_TOKEN"),
-                    app_uuid=os.environ.get("COOLIFY_APP_UUID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "netlify":
-            from openmw.openvault.ship.hosts.netlify import NetlifyAdapter, from_vault
-
-            def _netlify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "netlify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_netlify_secret)
-            except Exception:
-                adapter = NetlifyAdapter(
-                    api_token=os.environ.get("NETLIFY_AUTH_TOKEN"),
-                    site_id=os.environ.get("NETLIFY_SITE_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "spaceship_ftp":
-            from openmw.openvault.ship.hosts.spaceship_ftp import (
-                SpaceshipFtpAdapter,
-                from_vault,
-            )
-
-            def _ss_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "spaceship" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_ss_secret)
-            except Exception:
-                adapter = SpaceshipFtpAdapter(
-                    host=os.environ.get("SPACESHIP_FTP_HOST"),
-                    user=os.environ.get("SPACESHIP_FTP_USER"),
-                    password=os.environ.get("SPACESHIP_FTP_PASS"),
-                    remote_dir=os.environ.get("SPACESHIP_FTP_DIR"),
-                    public_url=os.environ.get("SPACESHIP_PUBLIC_URL"),
-                    env_dir=os.environ.get("SPACESHIP_FTP_ENV_DIR"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "vps_ssh":
-            from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter, from_vault
-
-            def _vps_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "vps" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            host = (body.vps_host or "").strip() or os.environ.get("OPENVAULT_VPS_HOST", "")
-            try:
-                adapter = from_vault(_vps_secret, host=host)
-            except Exception:
-                adapter = VpsSshAdapter(
-                    host=host,
-                    user=os.environ.get("OPENVAULT_VPS_USER", "root"),
-                    key_path=os.environ.get("OPENVAULT_VPS_KEY", ""),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
+            adapter = host_adapter(body.target, host_env=host_env, vps_host=host)
+            if adapter is not None:
+                pre = adapter.preflight()
+                return {
+                    "ok": pre.ready,
+                    "ready": pre.ready,
+                    "target": body.target,
+                    "blocker": pre.blocker,
+                    "facts": pre.facts,
+                    "real_publish": True,
+                }
         if body.target == "local_demo":
             return {
                 "ok": True,
@@ -3179,7 +3087,29 @@ def create_app(
 
     @app.post("/api/ship/engine")
     def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
-        """Run the ship engine. Gated whenever the target really leaves the machine."""
+        """Run the ship engine. Gated whenever the target really leaves the machine.
+
+        Selected secrets are reported (``secrets_injected``) and audited
+        (``ship_inject``) from what the host step says it delivered, never from
+        what was resolved. A binding the target can never deliver is refused
+        before anything is decrypted (ov#191).
+        """
+        undeliverable = _undeliverable_ship_bindings(body.target, body.secrets)
+        if undeliverable:
+            reason = (
+                f"{body.target} cannot deliver {', '.join(undeliverable)}: this target "
+                "does not carry app env (or does not read that host credential). "
+                "Remove these bindings; nothing was decrypted."
+            )
+            log.info("ship_inject_refused", reason=reason, status_code=400)
+            _audit_custody(
+                "ship_inject_refused",
+                request,
+                reason=reason,
+                count=len(body.secrets),
+                names=undeliverable,
+            )
+            raise HTTPException(status_code=400, detail=reason)
         if _mutates_remote_host(body.target):
             _require_leave_gate(
                 state_vault,
@@ -3194,6 +3124,7 @@ def create_app(
             vault=state_vault,
             secrets=state_secrets,
             request=request,
+            audit=False,
         )
         request_env = ship_env
         ship_env = _merge_ship_host_env(
@@ -3202,6 +3133,45 @@ def create_app(
             vault=state_vault,
             request=request,
         )
+        app_names = [n for n in inject_summary["names"] if n not in HOST_ENV_LABELS]
+        delivered: list[str] = []
+        try:
+            payload = _ship_engine_payload(body, ship_env, request_env)
+            delivered = [n for n in _delivered_env_names(payload) if n in app_names]
+        finally:
+            if inject_summary.get("count"):
+                # Written even when the engine raised: the values were decrypted.
+                _audit_custody(
+                    "ship_inject",
+                    request,
+                    target=body.target,
+                    count=len(delivered),
+                    names=delivered,
+                    sources=[s for s in inject_summary["sources"] if s["env_name"] in delivered],
+                    not_delivered=[n for n in app_names if n not in delivered],
+                    host_credentials=[n for n in inject_summary["names"] if n in HOST_ENV_LABELS],
+                )
+                log.info("ship_inject", count=len(delivered), names=delivered)
+        if delivered:
+            payload["secrets_injected"] = {
+                "count": len(delivered),
+                "names": delivered,
+                "sources": [s for s in inject_summary["sources"] if s["env_name"] in delivered],
+            }
+        missing = [n for n in app_names if n not in delivered]
+        if missing:
+            payload["secrets_not_delivered"] = {
+                "names": missing,
+                "reason": "the host step did not place these on the host; see its detail",
+            }
+        return payload
+
+    def _ship_engine_payload(
+        body: ShipEngineBody,
+        ship_env: dict[str, str],
+        request_env: dict[str, str],
+    ) -> dict[str, Any]:
+        """Run the engine and scrub every selected or vault-held value from its output."""
         try:
             payload = run_ship_engine(
                 target=body.target,
@@ -3232,8 +3202,6 @@ def create_app(
             # Scrub the request bindings too: a binding the vault overrode is
             # not sent to the host but is still a secret the caller selected.
             payload = scrub_mapping(payload, [*ship_env.values(), *request_env.values()])
-        if inject_summary.get("count"):
-            payload["secrets_injected"] = inject_summary
         return payload
 
     @app.get("/api/ship/engine/{deployment_id}")
