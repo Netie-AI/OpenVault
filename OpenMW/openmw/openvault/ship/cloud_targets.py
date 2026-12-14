@@ -202,12 +202,20 @@ TARGET_CARDS: tuple[TargetCard, ...] = (
 
 
 def list_targets() -> dict[str, Any]:
+    # Lazy: hosts imports adapters that import the engine, which imports this.
+    from openmw.openvault.ship.hosts import delivers_app_env
+
+    def card(t: TargetCard) -> dict[str, Any]:
+        # Adapter-declared, the same rule /api/ship/engine refuses bindings by,
+        # so the console offers vault env only where it can arrive (ov#191).
+        return {**t.to_dict(), "carries_app_env": delivers_app_env(t.id)}
+
     budget = load_bill_budget()
     adapter = adapter_status()
-    organic = [t.to_dict() for t in TARGET_CARDS if not t.sponsored]
-    sponsored = [t.to_dict() for t in TARGET_CARDS if t.sponsored]
+    organic = [card(t) for t in TARGET_CARDS if not t.sponsored]
+    sponsored = [card(t) for t in TARGET_CARDS if t.sponsored]
     return {
-        "targets": [t.to_dict() for t in TARGET_CARDS],
+        "targets": [card(t) for t in TARGET_CARDS],
         "organic": organic,
         "sponsored": sponsored,
         "budget": budget.to_dict(),

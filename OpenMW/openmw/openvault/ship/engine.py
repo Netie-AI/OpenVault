@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+import re
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -30,8 +31,9 @@ from openmw.openvault.ship.cloud_targets import (
 )
 from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
-from openmw.openvault.ship.inject import HOST_ENV_LABELS
+from openmw.openvault.ship.inject import HOST_ENV_LABELS, redact_plaintext, scrub_mapping
 from openmw.openvault.ship.library import ensure_local_clone, inspect_folder, inspect_github_url
+from openmw.openvault.ship.proc import run_tree
 
 if TYPE_CHECKING:
     from openmw.openvault.ship.hosts.base import HostAdapter
@@ -54,6 +56,9 @@ class EngineStep:
     detail: str = ""
     #: Host step only: app env names the adapter placed on the host. Names only.
     env_delivered: list[str] = field(default_factory=list)
+    #: Tail of the raw build or provider output, scrubbed, at most
+    #: ``_LOG_TAIL_CHARS``. ``detail`` stays the one-line summary.
+    log: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -77,6 +82,12 @@ class ShipDeployment:
     public_url: str = ""
     created_at: float = field(default_factory=time.time)
     mode: str = "local_engine"
+    #: The deploy log, append-only, in the order things happened: one
+    #: ``{"kind": "step", ...}`` entry each time a step starts or ends, and
+    #: ``{"kind": "line", ...}`` entries for build and provider output. The SSE
+    #: stream numbers its frames from this list, so appending never renumbers
+    #: what a client has already seen. Records saved before it existed have [].
+    events: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +105,7 @@ class ShipDeployment:
             "public_url": self.public_url,
             "created_at": self.created_at,
             "mode": self.mode,
+            "events": self.events,
         }
 
 
@@ -103,18 +115,59 @@ def _deployments_dir() -> Path:
     return path
 
 
-def save_deployment(dep: ShipDeployment) -> Path:
+#: Deployment ids this process is running right now. A record that says
+#: "running" but is not in here was left behind by a process that died.
+_RUNNING_IDS: set[str] = set()
+_RUNNING_IDS_LOCK = threading.Lock()
+
+#: Ids are uuid hex; anything else (a path, "..") never reaches the filesystem.
+_DEPLOYMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def save_deployment(dep: ShipDeployment, *, redact: Sequence[str] = ()) -> Path:
+    """Write the record atomically, with every ``redact`` value scrubbed out.
+
+    A running deploy is read by the stream while the engine writes it, so the
+    file is replaced, never rewritten in place: a reader sees the old record or
+    the new one, not half of one.
+    """
     path = _deployments_dir() / f"{dep.deployment_id}.json"
-    path.write_text(json.dumps(dep.to_dict(), indent=2), encoding="utf-8")
+    data = dep.to_dict()
+    if redact:
+        data = scrub_mapping(data, list(redact))
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    # On Windows a reader holding the target open makes replace fail briefly.
+    for attempt in range(40):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 39:
+                with suppress(OSError):
+                    tmp.unlink()
+                raise
+            time.sleep(0.05)
     return path
 
 
+def deployment_is_running(deployment_id: str) -> bool:
+    with _RUNNING_IDS_LOCK:
+        return deployment_id in _RUNNING_IDS
+
+
 def load_deployment(deployment_id: str) -> ShipDeployment | None:
+    if not _DEPLOYMENT_ID_RE.match(deployment_id or ""):
+        return None
     path = _deployments_dir() / f"{deployment_id}.json"
     if not path.is_file():
         return None
     raw = json.loads(path.read_text(encoding="utf-8"))
     steps = [EngineStep(**s) for s in raw.get("steps", [])]
+    status = raw.get("status") or ("live" if raw.get("public_url") else "planned")
+    if status == "running" and not deployment_is_running(str(raw["deployment_id"])):
+        # The process that ran it is gone (restart, crash). It will never finish.
+        status = "interrupted"
     return ShipDeployment(
         deployment_id=raw["deployment_id"],
         target=raw.get("target", "local_demo"),  # type: ignore[arg-type]
@@ -128,11 +181,218 @@ def load_deployment(deployment_id: str) -> ShipDeployment | None:
         ready=bool(raw.get("ready")),
         # Deployments saved before `status` existed: derive it rather than
         # defaulting to "planned", which would relabel a live deploy.
-        status=raw.get("status") or ("live" if raw.get("public_url") else "planned"),
+        status=status,
         public_url=raw.get("public_url", ""),
         created_at=float(raw.get("created_at", time.time())),
         mode=raw.get("mode", "local_engine"),
+        events=[e for e in raw.get("events", []) if isinstance(e, dict)],
     )
+
+
+def list_deployments(limit: int = 20) -> list[dict[str, Any]]:
+    """Newest first: id, target, status and where, without steps or log."""
+    files = sorted(_deployments_dir().glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out: list[dict[str, Any]] = []
+    for path in files:
+        if len(out) >= limit:
+            break
+        try:
+            dep = load_deployment(path.stem)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+        if dep is None:
+            continue
+        out.append(
+            {
+                "deployment_id": dep.deployment_id,
+                "target": dep.target,
+                "status": dep.status,
+                "project_path": dep.project_path,
+                "hostname": dep.hostname,
+                "public_url": dep.public_url,
+                "created_at": dep.created_at,
+            }
+        )
+    return out
+
+
+class DeployRecorder:
+    """Writes one deployment record as the deploy happens.
+
+    The record is saved before the first step, after every step change, and
+    (throttled) as output lines arrive. Every save scrubs ``redact`` values, so
+    a host token or app secret that a build or provider prints never lands on
+    disk. Thread-safe: build output arrives on a reader thread.
+    """
+
+    #: Minimum seconds between saves caused by output lines alone.
+    SAVE_EVERY_S = 0.5
+
+    def __init__(self, dep: ShipDeployment, *, redact: Sequence[str] = ()) -> None:
+        self.dep = dep
+        self.redact = [v for v in redact if v]
+        self._lock = threading.RLock()
+        self._last_save = 0.0
+        self._dirty = False
+        self._flush_timer: threading.Timer | None = None
+
+    def save(self) -> None:
+        with self._lock:
+            save_deployment(self.dep, redact=self.redact)
+            self._last_save = time.monotonic()
+            self._dirty = False
+
+    def scrub(self, text: str) -> str:
+        """Redact this deploy's secret values. Call before any cut: a tail or
+        line cut through a value would leave a piece the save-time scrub
+        cannot recognise."""
+        return redact_plaintext(text, self.redact) if self.redact else text
+
+    def _step_event(self, step: EngineStep) -> None:
+        self.dep.events.append(
+            {
+                "kind": "step",
+                "id": step.id,
+                "title": step.title,
+                "status": step.status,
+                "detail": _event_detail(self.scrub(step.detail)),
+                "at": time.time(),
+            }
+        )
+
+    def line(self, step_id: str, text: str, *, level: str = "info") -> None:
+        """Append one output line; saved at most every ``SAVE_EVERY_S``."""
+        clean = self.scrub(text)[:_LINE_MAX_CHARS]
+        with self._lock:
+            self.dep.events.append({"kind": "line", "step": step_id, "text": clean, "level": level})
+            self._dirty = True
+            wait = self.SAVE_EVERY_S - (time.monotonic() - self._last_save)
+            if wait <= 0:
+                self.save()
+            elif self._flush_timer is None:
+                # A build that prints one line and then works quietly for a
+                # minute must still show that line within SAVE_EVERY_S.
+                self._flush_timer = threading.Timer(wait, self._flush)
+                self._flush_timer.daemon = True
+                self._flush_timer.start()
+
+    def _flush(self) -> None:
+        with self._lock:
+            self._flush_timer = None
+            if self._dirty:
+                try:
+                    self.save()
+                except OSError as exc:
+                    log.warning("ship_record_flush_failed", error=type(exc).__name__)
+
+    def lines(self, step_id: str, *, level: str = "info") -> LineSink:
+        return LineSink(self, step_id, level=level)
+
+    def output(self, step_id: str, text: str, *, level: str = "info") -> None:
+        """Put a finished block of output (a provider log) into the deploy log."""
+        if not text.strip():
+            return
+        sink = self.lines(step_id, level=level)
+        for raw in text.splitlines():
+            sink(raw)
+        sink.close()
+
+    def step(self, step: EngineStep) -> EngineStep:
+        """Append a step (running or already finished) and save."""
+        with self._lock:
+            self.dep.steps.append(step)
+            self._step_event(step)
+            self.save()
+        return step
+
+    def update(self, step: EngineStep) -> EngineStep:
+        """Record that ``step`` (already appended) changed, and save."""
+        with self._lock:
+            self._step_event(step)
+            self.save()
+        return step
+
+    def replace(self, step: EngineStep, final: EngineStep) -> EngineStep:
+        """Overwrite a running step with its outcome, in place."""
+        with self._lock:
+            step.id = final.id
+            step.title = final.title
+            step.status = final.status
+            step.detail = final.detail
+            step.env_delivered = list(final.env_delivered)
+            step.log = final.log
+            return self.update(step)
+
+    def finish(self, *, status: str, ready: bool, public_url: str = "", mode: str = "") -> None:
+        with self._lock:
+            self.dep.status = status
+            self.dep.ready = ready
+            self.dep.public_url = public_url
+            if mode:
+                self.dep.mode = mode
+            self.save()
+
+    def result(self) -> dict[str, Any]:
+        """The record as the API returns it: scrubbed like the file on disk."""
+        with self._lock:
+            data = self.dep.to_dict()
+        return scrub_mapping(data, self.redact) if self.redact else data
+
+
+class LineSink:
+    """Feeds output lines into the deploy log, bounded.
+
+    The first ``_LIVE_LINES_MAX`` lines go out as they arrive. After that only
+    the last ``_LIVE_TAIL_LINES`` are kept, and ``close()`` writes a marker and
+    then those, so the log always ends with the lines that hold the error.
+    """
+
+    def __init__(self, recorder: DeployRecorder, step_id: str, *, level: str = "info") -> None:
+        self._recorder = recorder
+        self._step_id = step_id
+        self._level = level
+        self._sent = 0
+        self._held: deque[str] = deque(maxlen=_LIVE_TAIL_LINES)
+        self._over = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, raw: str) -> None:
+        text = raw.rstrip("\r\n")
+        if "\r" in text:
+            # A progress bar redraws itself with \r; keep what it ended on.
+            text = next((part for part in reversed(text.split("\r")) if part), "")
+        with self._lock:
+            if self._sent < _LIVE_LINES_MAX:
+                self._sent += 1
+                self._recorder.line(self._step_id, text, level=self._level)
+            else:
+                self._over += 1
+                self._held.append(text)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._over:
+                hidden = self._over - len(self._held)
+                if hidden:
+                    self._recorder.line(
+                        self._step_id,
+                        f"... {hidden} lines not shown (the step log keeps the tail) ...",
+                    )
+                for text in self._held:
+                    self._recorder.line(self._step_id, text, level=self._level)
+                self._held.clear()
+                self._over = 0
+        self._recorder.save()
+
+
+def _tail(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[-limit:]
+
+
+def _event_detail(detail: str) -> str:
+    """One short line for the log: the step's detail can be a whole build tail."""
+    first = (detail or "").strip().splitlines()[0] if (detail or "").strip() else ""
+    return first[:300]
 
 
 def classify_deployment(steps: list[EngineStep], *, mode: str, public_url: str) -> tuple[str, bool]:
@@ -242,26 +502,40 @@ def deploy_key(
     return "|".join((target, vps_host.strip().lower(), remote))
 
 
-@contextmanager
-def project_deploy_lock(project_key: str) -> Iterator[None]:
-    """Hold the slot for one project. Releases on success *and* on failure."""
+def _acquire_deploy_slot(project_key: str) -> None:
     with _ACTIVE_DEPLOYS_LOCK:
         started = _ACTIVE_DEPLOYS.get(project_key)
         if started is not None:
             raise DeployInProgressError(project_key, since=started)
         _ACTIVE_DEPLOYS[project_key] = time.time()
+
+
+def _release_deploy_slot(project_key: str) -> None:
+    with _ACTIVE_DEPLOYS_LOCK:
+        _ACTIVE_DEPLOYS.pop(project_key, None)
+
+
+@contextmanager
+def project_deploy_lock(project_key: str) -> Iterator[None]:
+    """Hold the slot for one project. Releases on success *and* on failure."""
+    _acquire_deploy_slot(project_key)
     try:
         yield
     finally:
-        with _ACTIVE_DEPLOYS_LOCK:
-            _ACTIVE_DEPLOYS.pop(project_key, None)
+        _release_deploy_slot(project_key)
 
 
 _BUILD_TIMEOUT_S = 600.0
-#: After a tree kill, how long to wait for the pipes to close before giving up
-#: on the output. Bounded so a process that escaped the kill cannot hold the
-#: request, and with it the project deploy lock, forever.
-_KILL_GRACE_S = 10.0
+#: Raw output kept in memory from a build (whole lines, tail end).
+_OUTPUT_TAIL_CHARS = 32_000
+#: ``EngineStep.log``: the scrubbed tail of build or provider output.
+_LOG_TAIL_CHARS = 8000
+#: Output tail appended to a build step's one-line summary in ``detail``.
+_DETAIL_TAIL_CHARS = 4000
+#: Deploy-log lines sent live per step, then the last ``_LIVE_TAIL_LINES``.
+_LIVE_LINES_MAX = 300
+_LIVE_TAIL_LINES = 100
+_LINE_MAX_CHARS = 1000
 
 
 def build_commands(stack: Any) -> list[str]:
@@ -277,76 +551,33 @@ def build_commands(stack: Any) -> list[str]:
     return [c for c in (install, build) if c]
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    """Kill ``proc`` and everything it started. Never raises."""
-    if os.name == "nt":
-        # cmd.exe dies on proc.kill(), but its children keep the pipes open.
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                check=False,
-                capture_output=True,
-                timeout=30.0,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.warning("ship_build_taskkill_failed", error=str(exc))
-    else:
-        import signal
-
-        # start_new_session made the shell a group leader: pgid == pid.
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(OSError):
-        proc.kill()
-
-
-def _run_command_tree(command: str, *, cwd: Path, timeout_s: float) -> tuple[int | None, str]:
-    """Run a shell command in its own process group. Returns (exit code, output).
-
-    The exit code is ``None`` when the command timed out; the whole tree is
-    killed before the output is read, so the call always returns.
-    """
-    group: dict[str, Any] = (
-        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-        if os.name == "nt"
-        else {"start_new_session": True}
-    )
-    proc = subprocess.Popen(
-        command,
-        shell=True,
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-        **group,
-    )
-    try:
-        out, _ = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        try:
-            out, _ = proc.communicate(timeout=_KILL_GRACE_S)
-        except subprocess.TimeoutExpired:
-            out = ""
-        return None, out or ""
-    return proc.returncode, out or ""
-
-
-def _run_build(commands: list[str], cwd: Path) -> tuple[bool, str]:
+def _run_build(
+    commands: list[str], cwd: Path, *, on_line: Callable[[str], None] | None = None
+) -> tuple[bool, str, str]:
+    """Run the build. Returns (ok, one-line summary, raw output tail)."""
     if not commands:
-        return False, "no build commands"
+        return False, "no build commands", ""
     joined = " && ".join(commands)
     try:
-        code, output = _run_command_tree(joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S)
+        result = run_tree(
+            joined,
+            cwd=cwd,
+            timeout_s=_BUILD_TIMEOUT_S,
+            on_line=on_line,
+            tail_chars=_OUTPUT_TAIL_CHARS,
+        )
     except OSError as exc:
-        return False, str(exc)
-    detail = output.strip()
+        return False, str(exc), ""
+    code, output = result.code, result.output
     if code is None:
-        reason = f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds"
-        return False, f"{reason}\n{detail[:4000]}".strip()
-    return code == 0, detail[:4000] or f"exit={code}"
+        return False, f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds", output
+    return code == 0, ("build passed" if code == 0 else f"build failed: exit={code}"), output
+
+
+def _output_detail(summary: str, scrubbed_output: str) -> str:
+    """Summary line plus the tail of the (already scrubbed) output, bounded."""
+    body = _tail(scrubbed_output.strip(), _DETAIL_TAIL_CHARS)
+    return f"{summary}\n{body}".strip() if body else summary
 
 
 def _from_env(
@@ -489,7 +720,7 @@ def _host_cloudflare_pages(
 
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
-        return EngineStep("host", "Cloudflare Pages", "fail", result.detail), ""
+        return EngineStep("host", "Cloudflare Pages", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -505,7 +736,7 @@ def _host_cloudflare_pages(
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
     return (
-        EngineStep("host", "Cloudflare Pages", "pass", detail),
+        EngineStep("host", "Cloudflare Pages", "pass", detail, log=result.log),
         result.url,
     )
 
@@ -531,9 +762,12 @@ def _host_spaceship_ftp(
     result = adapter.deploy(artifact, project=project, env=dict(ship_env or {}))
     delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered), ""
+        return (
+            EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered, result.log),
+            "",
+        )
     return (
-        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered),
+        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered, result.log),
         result.url or "",
     )
 
@@ -553,7 +787,7 @@ def _host_coolify(
     # Artifact path unused by Coolify; pass work_path for protocol symmetry.
     result = adapter.deploy(work_path, project=project)
     if not result.ok:
-        return EngineStep("host", "Coolify", "fail", result.detail), ""
+        return EngineStep("host", "Coolify", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -566,7 +800,7 @@ def _host_coolify(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", "Coolify", "pass", detail), result.url
+    return EngineStep("host", "Coolify", "pass", detail, log=result.log), result.url
 
 
 def _host_netlify(
@@ -614,7 +848,7 @@ def _host_netlify(
     adapter = netlify_adapter(host_env)
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
-        return EngineStep("host", "Netlify", "fail", result.detail), ""
+        return EngineStep("host", "Netlify", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -627,7 +861,7 @@ def _host_netlify(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", "Netlify", "pass", detail), result.url
+    return EngineStep("host", "Netlify", "pass", detail, log=result.log), result.url
 
 
 def _host_vps_ssh(
@@ -669,7 +903,7 @@ def _host_vps_ssh(
     )
     delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", label, "fail", result.detail, delivered), ""
+        return EngineStep("host", label, "fail", result.detail, delivered, result.log), ""
 
     detail = result.detail
     if hostname:
@@ -680,8 +914,13 @@ def _host_vps_ssh(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", label, "pass", detail, delivered), result.url
+    return EngineStep("host", label, "pass", detail, delivered, result.log), result.url
 
+
+#: Targets whose host step calls an adapter (and can take a while).
+_PUBLISHING_TARGETS = frozenset(
+    {"spaceship_ftp", "cloudflare_pages", "coolify", "netlify", "vps_ssh"}
+)
 
 _HOST_TITLES: dict[str, str] = {
     "spaceship_ftp": "Spaceship FTP",
@@ -715,33 +954,70 @@ def run_ship_engine(
     Raises :class:`DeployInProgressError` when the same project is already being
     deployed. ``/api/ship/engine`` is a sync endpoint, so FastAPI runs it in a
     threadpool and two clients really can be inside this function at once.
+
+    The deployment record exists, with status ``running``, before the first
+    step; see :func:`start_ship_engine` to get its id before the run.
     """
-    with project_deploy_lock(
-        deploy_key(
-            target=target,
-            project_path=project_path,
-            hostname=hostname,
-            vps_host=vps_host,
-            github_url=github_url,
-        )
-    ):
-        return _run_ship_engine_locked(
-            target=target,
-            project_path=project_path,
-            github_url=github_url,
-            hostname=hostname,
-            vps_host=vps_host,
-            cloud_tier=cloud_tier,
-            monthly_cap_usd=monthly_cap_usd,
-            # Pass the caller's value through; the target-derived decision
-            # happens inside, where the detected stack is known.
-            run_build=run_build,
-            prefer_remote_openship=prefer_remote_openship,
-            ship_env=ship_env,
-        )
+    return start_ship_engine(
+        target=target,
+        project_path=project_path,
+        github_url=github_url,
+        hostname=hostname,
+        vps_host=vps_host,
+        cloud_tier=cloud_tier,
+        monthly_cap_usd=monthly_cap_usd,
+        run_build=run_build,
+        prefer_remote_openship=prefer_remote_openship,
+        ship_env=ship_env,
+    ).run()
 
 
-def _run_ship_engine_locked(
+class ShipRun:
+    """A deploy that holds its project slot and has a record, not yet run.
+
+    ``deployment_id`` is empty when nothing was started (the monthly bill cap);
+    then ``run()`` returns that refusal. Otherwise ``run()`` must be called
+    exactly once (on any thread): it runs the engine and always releases the
+    project slot. ``abandon()`` releases it without running.
+    """
+
+    def __init__(
+        self,
+        *,
+        deployment_id: str,
+        project_key: str,
+        work: Callable[[], dict[str, Any]],
+        refused: dict[str, Any] | None = None,
+    ) -> None:
+        self.deployment_id = deployment_id
+        self._project_key = project_key
+        self._work = work
+        self._refused = refused
+        self._done = False
+
+    def run(self) -> dict[str, Any]:
+        if self._refused is not None:
+            return self._refused
+        if self._done:
+            raise RuntimeError("a ShipRun runs once")
+        self._done = True
+        try:
+            return self._work()
+        finally:
+            with _RUNNING_IDS_LOCK:
+                _RUNNING_IDS.discard(self.deployment_id)
+            _release_deploy_slot(self._project_key)
+
+    def abandon(self) -> None:
+        if self._refused is not None or self._done:
+            return
+        self._done = True
+        with _RUNNING_IDS_LOCK:
+            _RUNNING_IDS.discard(self.deployment_id)
+        _release_deploy_slot(self._project_key)
+
+
+def start_ship_engine(
     *,
     target: ShipTarget,
     project_path: str = "",
@@ -753,56 +1029,155 @@ def _run_ship_engine_locked(
     run_build: bool = False,
     prefer_remote_openship: bool = False,
     ship_env: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """The engine proper. Only ``run_ship_engine`` may call this — it holds the lock."""
-    # Host credentials (Cloudflare token, FTP password, VPS key) authenticate
-    # the deploy. They never ride along as the deployed app's environment.
-    host_env = {k: v for k, v in (ship_env or {}).items() if k in HOST_ENV_LABELS}
-    ship_env = {k: v for k, v in (ship_env or {}).items() if k not in HOST_ENV_LABELS}
-    budget = load_bill_budget()
-    if monthly_cap_usd is not None:
-        from openmw.openvault.ship.cloud_targets import BillBudget, save_bill_budget
+) -> ShipRun:
+    """Take the project slot and save a ``running`` record; run nothing yet.
 
-        budget = save_bill_budget(
-            BillBudget(
-                monthly_cap_usd=float(monthly_cap_usd),
-                spent_usd_estimate=budget.spent_usd_estimate,
-                soft_warn_pct=budget.soft_warn_pct,
-                hard_stop=budget.hard_stop,
+    Raises :class:`DeployInProgressError` at once, so a caller that runs the
+    engine in the background can still answer 409 synchronously.
+    """
+    key = deploy_key(
+        target=target,
+        project_path=project_path,
+        hostname=hostname,
+        vps_host=vps_host,
+        github_url=github_url,
+    )
+    _acquire_deploy_slot(key)
+    dep_id = uuid.uuid4().hex[:12]
+    try:
+        # Host credentials (Cloudflare token, FTP password, VPS key) authenticate
+        # the deploy. They never ride along as the deployed app's environment.
+        host_env = {k: v for k, v in (ship_env or {}).items() if k in HOST_ENV_LABELS}
+        app_env = {k: v for k, v in (ship_env or {}).items() if k not in HOST_ENV_LABELS}
+        budget = load_bill_budget()
+        if monthly_cap_usd is not None:
+            from openmw.openvault.ship.cloud_targets import BillBudget, save_bill_budget
+
+            budget = save_bill_budget(
+                BillBudget(
+                    monthly_cap_usd=float(monthly_cap_usd),
+                    spent_usd_estimate=budget.spent_usd_estimate,
+                    soft_warn_pct=budget.soft_warn_pct,
+                    hard_stop=budget.hard_stop,
+                )
             )
-        )
-    if budget.to_dict().get("blocked") and target != "local_demo":
-        return {
-            "ok": False,
-            "error": "monthly bill cap exceeded",
-            "budget": budget.to_dict(),
-        }
+        if budget.to_dict().get("blocked") and target != "local_demo":
+            _release_deploy_slot(key)
+            return ShipRun(
+                deployment_id="",
+                project_key=key,
+                work=dict,
+                refused={
+                    "ok": False,
+                    "error": "monthly bill cap exceeded",
+                    "budget": budget.to_dict(),
+                },
+            )
 
-    steps: list[EngineStep] = []
+        dep = ShipDeployment(
+            deployment_id=dep_id,
+            target=target,
+            project_path=project_path,
+            hostname=hostname,
+            github_url=github_url.strip(),
+            status="running",
+        )
+        recorder = DeployRecorder(dep, redact=[*host_env.values(), *app_env.values()])
+        with _RUNNING_IDS_LOCK:
+            _RUNNING_IDS.add(dep.deployment_id)
+        recorder.save()
+    except BaseException:
+        with _RUNNING_IDS_LOCK:
+            _RUNNING_IDS.discard(dep_id)
+        _release_deploy_slot(key)
+        raise
+
+    def work() -> dict[str, Any]:
+        try:
+            return _run_ship_engine_locked(
+                recorder,
+                target=target,
+                project_path=project_path,
+                github_url=github_url,
+                hostname=hostname,
+                vps_host=vps_host,
+                cloud_tier=cloud_tier,
+                monthly_cap_usd=monthly_cap_usd,
+                # Pass the caller's value through; the target-derived decision
+                # happens inside, where the detected stack is known.
+                run_build=run_build,
+                prefer_remote_openship=prefer_remote_openship,
+                host_env=host_env,
+                ship_env=app_env,
+            )
+        except BaseException as exc:
+            # Never leave a record that says "running" about a run that ended.
+            log.exception("ship_engine_crashed", deployment_id=dep.deployment_id)
+            with suppress(Exception):
+                recorder.step(
+                    EngineStep(
+                        "engine", "Deploy engine", "fail", f"engine error: {type(exc).__name__}"
+                    )
+                )
+                recorder.finish(status="failed", ready=False)
+            raise
+
+    return ShipRun(deployment_id=dep.deployment_id, project_key=key, work=work)
+
+
+def _run_ship_engine_locked(
+    recorder: DeployRecorder,
+    *,
+    target: ShipTarget,
+    project_path: str = "",
+    github_url: str = "",
+    hostname: str = "",
+    vps_host: str = "",
+    cloud_tier: str = "low",
+    monthly_cap_usd: float | None = None,
+    run_build: bool = False,
+    prefer_remote_openship: bool = False,
+    host_env: Mapping[str, str],
+    ship_env: Mapping[str, str],
+) -> dict[str, Any]:
+    """The engine proper. Only a :class:`ShipRun` calls this — it holds the slot.
+
+    Every step goes through ``recorder``, so the record on disk and the stream
+    follow the deploy as it happens.
+    """
+    dep = recorder.dep
     work_path = project_path
     gh_url = github_url.strip()
 
+    def stop(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        recorder.finish(status="failed", ready=False)
+        out: dict[str, Any] = {"ok": False, "deployment": recorder.result()}
+        out.update(extra or {})
+        return out
+
     # 1) Resolve source
     if gh_url and not work_path:
-        steps.append(EngineStep("source", "Resolve GitHub source", "running", gh_url))
+        source = recorder.step(EngineStep("source", "Resolve GitHub source", "running", gh_url))
         inspected = inspect_github_url(gh_url)
         if not inspected.get("ok"):
-            steps[-1].status = "fail"
-            steps[-1].detail = str(inspected.get("error"))
-            dep = _finish(steps, target, "", hostname, gh_url)
-            return {"ok": False, "deployment": dep.to_dict()}
+            source.status = "fail"
+            source.detail = str(inspected.get("error"))
+            recorder.update(source)
+            return stop()
         clone = ensure_local_clone(gh_url)
         if not clone.get("ok"):
-            steps[-1].status = "fail"
-            steps[-1].detail = str(clone.get("error") or clone.get("detail"))
-            dep = _finish(steps, target, "", hostname, gh_url)
-            return {"ok": False, "deployment": dep.to_dict(), "clone": clone}
+            source.status = "fail"
+            source.detail = str(clone.get("error") or clone.get("detail"))
+            recorder.update(source)
+            return stop({"clone": clone})
         work_path = str(clone["path"])
-        steps[-1].status = "pass"
-        steps[-1].detail = f"{clone.get('action')} → {work_path}"
+        dep.project_path = work_path
+        source.status = "pass"
+        source.detail = f"{clone.get('action')} → {work_path}"
+        recorder.update(source)
     elif work_path:
         inspected = inspect_folder(work_path)
-        steps.append(
+        recorder.step(
             EngineStep(
                 "source",
                 "Resolve folder source",
@@ -811,16 +1186,16 @@ def _run_ship_engine_locked(
             )
         )
         if not inspected.get("ok"):
-            dep = _finish(steps, target, work_path, hostname, gh_url)
-            return {"ok": False, "deployment": dep.to_dict()}
+            return stop()
     else:
-        steps.append(EngineStep("source", "Resolve source", "fail", "need folder or github_url"))
-        dep = _finish(steps, target, "", hostname, gh_url)
-        return {"ok": False, "deployment": dep.to_dict()}
+        recorder.step(EngineStep("source", "Resolve source", "fail", "need folder or github_url"))
+        return stop()
 
     stack = detect_project(work_path)
     cicd = detect_cicd(work_path)
-    steps.append(
+    dep.stack = stack.to_dict()
+    dep.cicd = cicd.to_dict()
+    recorder.step(
         EngineStep(
             "detect",
             "Stack detection",
@@ -828,7 +1203,7 @@ def _run_ship_engine_locked(
             f"{stack.primary} conf={stack.confidence:.2f}",
         )
     )
-    steps.append(
+    recorder.step(
         EngineStep(
             "cicd",
             "CI/CD scan",
@@ -846,8 +1221,9 @@ def _run_ship_engine_locked(
         cloud_tier=cloud_tier,
         monthly_cap_usd=monthly_cap_usd,
     )
+    dep.blueprint = blueprint
     domain = build_domain_guide(hostname) if hostname else build_domain_guide("")
-    steps.append(
+    recorder.step(
         EngineStep(
             "domain",
             "Domain / DNS teach",
@@ -872,14 +1248,23 @@ def _run_ship_engine_locked(
     # Local build (off unless this target needs an artifact from this machine)
     local_build = build_commands(stack)
     if build_here and local_build:
-        steps.append(EngineStep("build", "Local build", "running", " -> ".join(local_build)))
+        build_step = recorder.step(
+            EngineStep("build", "Local build", "running", " -> ".join(local_build))
+        )
         # Detected commands belong to stack.root_directory — in a monorepo that
         # is the sub-app, not the repo root.
-        ok_b, detail = _run_build(local_build, Path(work_path, stack.root_directory))
-        steps[-1].status = "pass" if ok_b else "fail"
-        steps[-1].detail = detail
+        sink = recorder.lines("build")
+        ok_b, summary, output = _run_build(
+            local_build, Path(work_path, stack.root_directory), on_line=sink
+        )
+        sink.close()
+        scrubbed = recorder.scrub(output)
+        build_step.status = "pass" if ok_b else "fail"
+        build_step.detail = _output_detail(summary, scrubbed)
+        build_step.log = _tail(scrubbed, _LOG_TAIL_CHARS)
+        recorder.update(build_step)
     elif build_here:
-        steps.append(
+        recorder.step(
             EngineStep(
                 "build",
                 "Build plan",
@@ -888,7 +1273,7 @@ def _run_ship_engine_locked(
             )
         )
     else:
-        steps.append(
+        recorder.step(
             EngineStep(
                 "build",
                 "Build plan",
@@ -903,6 +1288,7 @@ def _run_ship_engine_locked(
     # response that already carries an observed URL) may set public_url.
     public = ""
     dep_mode = "local_engine"
+    host_title = _HOST_TITLES.get(target, "Host")
     # A failed detect or local build stops here. The host step would otherwise
     # upload whatever stale output directory is on disk (or, for Spaceship FTP,
     # the project folder) and the record would say "failed" about a site that
@@ -910,7 +1296,7 @@ def _run_ship_engine_locked(
     blocker = next(
         (
             s
-            for s in steps
+            for s in dep.steps
             if s.status == "fail"
             and (s.id == "detect" or (s.id == "build" and s.title == "Local build"))
         ),
@@ -918,116 +1304,82 @@ def _run_ship_engine_locked(
     )
     if blocker is not None:
         what = "build" if blocker.id == "build" else "stack detection"
-        steps.append(
-            EngineStep(
-                "host",
-                _HOST_TITLES.get(target, "Host"),
-                "skipped",
-                f"{what} failed: nothing was published",
+        recorder.step(
+            EngineStep("host", host_title, "skipped", f"{what} failed: nothing was published")
+        )
+    elif target in _PUBLISHING_TARGETS:
+        label = f"Your VPS {vps_host}" if target == "vps_ssh" and vps_host else host_title
+        running = recorder.step(EngineStep("host", label, "running", f"publishing to {label}"))
+        if target == "spaceship_ftp":
+            step, public = _host_spaceship_ftp(
+                work_path=Path(work_path),
+                stack=stack,
+                hostname=hostname,
+                ship_env=ship_env,
+                host_env=host_env,
             )
-        )
-    elif target == "spaceship_ftp":
-        step, public = _host_spaceship_ftp(
-            work_path=Path(work_path),
-            stack=stack,
-            hostname=hostname,
-            ship_env=ship_env,
-            host_env=host_env,
-        )
-        steps.append(step)
-        if step.status == "pass" and public:
-            dep_mode = "live"
-        elif step.status == "pass" and not public:
-            steps[-1] = EngineStep(
-                "host",
-                "Spaceship FTP",
-                "fail",
-                "deploy reported success but no observed public URL - refusing to invent one",
-                step.env_delivered,
+            no_url = "deploy reported success but no observed public URL - refusing to invent one"
+        elif target == "cloudflare_pages":
+            # Requires a real build — nothing to upload otherwise.
+            step, public = _host_cloudflare_pages(
+                work_path=Path(work_path),
+                stack=stack,
+                hostname=hostname,
+                run_build=build_here,
+                host_env=host_env,
             )
-            public = ""
-    elif target == "cloudflare_pages":
-        # Requires a real build — nothing to upload otherwise.
-        step, public = _host_cloudflare_pages(
-            work_path=Path(work_path),
-            stack=stack,
-            hostname=hostname,
-            run_build=build_here,
-            host_env=host_env,
-        )
-        steps.append(step)
+            no_url = (
+                "deploy reported success but no observed pages.dev URL — refusing to invent one"
+            )
+        elif target == "coolify":
+            step, public = _host_coolify(
+                work_path=Path(work_path),
+                hostname=hostname,
+                host_env=host_env,
+            )
+            no_url = "deploy reported success but no observed Coolify URL — refusing to invent one"
+        elif target == "netlify":
+            step, public = _host_netlify(
+                work_path=Path(work_path),
+                stack=stack,
+                hostname=hostname,
+                run_build=build_here,
+                host_env=host_env,
+            )
+            no_url = "deploy reported success but no observed Netlify URL — refusing to invent one"
+        else:
+            step, public = _host_vps_ssh(
+                work_path=Path(work_path),
+                stack=stack,
+                hostname=hostname,
+                vps_host=vps_host,
+                ship_env=ship_env,
+                host_env=host_env,
+            )
+            no_url = "deploy reported success but no observed URL — refusing to invent one"
         if step.status == "pass" and public:
             dep_mode = "live"
         elif step.status == "pass" and not public:
             # Adapter contract: success without an observed URL is a failure.
-            steps[-1] = EngineStep(
+            step = EngineStep(
                 "host",
-                "Cloudflare Pages",
+                "Your VPS" if target == "vps_ssh" else host_title,
                 "fail",
-                "deploy reported success but no observed pages.dev URL — refusing to invent one",
-            )
-            public = ""
-    elif target == "coolify":
-        step, public = _host_coolify(
-            work_path=Path(work_path),
-            hostname=hostname,
-            host_env=host_env,
-        )
-        steps.append(step)
-        if step.status == "pass" and public:
-            dep_mode = "live"
-        elif step.status == "pass" and not public:
-            steps[-1] = EngineStep(
-                "host",
-                "Coolify",
-                "fail",
-                "deploy reported success but no observed Coolify URL — refusing to invent one",
-            )
-            public = ""
-    elif target == "netlify":
-        step, public = _host_netlify(
-            work_path=Path(work_path),
-            stack=stack,
-            hostname=hostname,
-            run_build=build_here,
-            host_env=host_env,
-        )
-        steps.append(step)
-        if step.status == "pass" and public:
-            dep_mode = "live"
-        elif step.status == "pass" and not public:
-            steps[-1] = EngineStep(
-                "host",
-                "Netlify",
-                "fail",
-                "deploy reported success but no observed Netlify URL — refusing to invent one",
-            )
-            public = ""
-    elif target == "vps_ssh":
-        step, public = _host_vps_ssh(
-            work_path=Path(work_path),
-            stack=stack,
-            hostname=hostname,
-            vps_host=vps_host,
-            ship_env=ship_env,
-            host_env=host_env,
-        )
-        steps.append(step)
-        if step.status == "pass" and public:
-            dep_mode = "live"
-        elif step.status == "pass" and not public:
-            steps[-1] = EngineStep(
-                "host",
-                "Your VPS",
-                "fail",
-                "deploy reported success but no observed URL — refusing to invent one",
+                no_url,
                 step.env_delivered,
+                step.log,
             )
             public = ""
-        else:
+        elif target == "vps_ssh":
             dep_mode = "guide" if step.status == "pending" else "local_engine"
+        # The provider's own words (wrangler, Coolify, docker build), scrubbed
+        # before the cut, into the step and the live log.
+        provider_log = recorder.scrub(step.log)
+        step.log = _tail(provider_log, _LOG_TAIL_CHARS)
+        recorder.output("host", provider_log, level="error" if step.status == "fail" else "info")
+        recorder.replace(running, step)
     elif target == "aws_guide":
-        steps.append(
+        recorder.step(
             EngineStep(
                 "host",
                 "AWS teach plan",
@@ -1038,7 +1390,7 @@ def _run_ship_engine_locked(
         )
         dep_mode = "guide"
     else:
-        steps.append(
+        recorder.step(
             EngineStep(
                 "host",
                 "Local demo",
@@ -1048,23 +1400,8 @@ def _run_ship_engine_locked(
         )
         dep_mode = "simulated"
 
-    status_name, ready = classify_deployment(steps, mode=dep_mode, public_url=public)
-    dep = ShipDeployment(
-        deployment_id=uuid.uuid4().hex[:12],
-        target=target,
-        project_path=work_path,
-        hostname=hostname,
-        github_url=gh_url,
-        steps=steps,
-        stack=stack.to_dict(),
-        cicd=cicd.to_dict(),
-        blueprint=blueprint,
-        ready=ready,
-        status=status_name,
-        public_url=public,
-        mode=dep_mode,
-    )
-    save_deployment(dep)
+    status_name, ready = classify_deployment(dep.steps, mode=dep_mode, public_url=public)
+    recorder.finish(status=status_name, ready=ready, public_url=public, mode=dep_mode)
     log.info(
         "ship_engine_run",
         deployment_id=dep.deployment_id,
@@ -1072,7 +1409,7 @@ def _run_ship_engine_locked(
         ready=ready,
         status=status_name,
     )
-    out: dict[str, Any] = {"ok": ready, "deployment": dep.to_dict()}
+    out: dict[str, Any] = {"ok": ready, "deployment": recorder.result()}
     # AWS skill pointer
     out["aws_skill"] = {
         "vendor": "vendor/awslabs-agent-plugins/plugins/deploy-on-aws/skills",
@@ -1080,23 +1417,3 @@ def _run_ship_engine_locked(
         "mcp_hint": "Configure awsiac / awsknowledge / awspricing MCP in Cursor for IaC+pricing",
     }
     return out
-
-
-def _finish(
-    steps: list[EngineStep],
-    target: ShipTarget,
-    project_path: str,
-    hostname: str,
-    github_url: str,
-) -> ShipDeployment:
-    dep = ShipDeployment(
-        deployment_id=uuid.uuid4().hex[:12],
-        target=target,
-        project_path=project_path,
-        hostname=hostname,
-        github_url=github_url,
-        steps=steps,
-        ready=False,
-    )
-    save_deployment(dep)
-    return dep
