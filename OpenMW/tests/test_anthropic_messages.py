@@ -172,8 +172,53 @@ def test_json_schema_embeds_the_schema() -> None:
     [
         {"stream": True},
         {"n": 2},
-        {"tools": [{"type": "function", "function": {"name": "f"}}]},
+        # Plain tools translate since OpenVault#230; these shapes still do not.
+        {"tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "required"},
+        {
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": {"type": "function", "function": {"name": "f"}},
+        },
+        {"tools": [{"type": "web_search"}]},
+        {"functions": [{"name": "f", "parameters": {}}]},
+        {"tool_choice": "auto"},
         {"messages": [{"role": "tool", "content": "x"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a", "function_call": {"name": "f"}},
+            ]
+        },
+        {
+            # Tool history with no tools defined.
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{}"}}],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "r"},
+            ]
+        },
+        {
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "[1]"}}],
+                },
+            ],
+        },
+        {
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": "{bad"}}],
+                },
+            ],
+        },
         {"messages": [{"role": "assistant", "content": "x"}]},
         {
             "messages": [
@@ -185,6 +230,159 @@ def test_json_schema_embeds_the_schema() -> None:
 def test_unsupported_requests_raise(over: dict[str, Any]) -> None:
     with pytest.raises(am.UnsupportedRequestError):
         am.to_anthropic_body(_body(**over))
+
+
+# -- tools (OpenVault#230) ---------------------------------------------------------
+
+_SCHEMA = {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}
+_FN = {
+    "type": "function",
+    "function": {"name": "lookup", "description": "Look up", "parameters": _SCHEMA},
+}
+
+
+def test_tools_map_to_input_schema() -> None:
+    bare = {"type": "function", "function": {"name": "ping"}}
+    out = am.to_anthropic_body(_body(tools=[_FN, bare]))
+    assert out["tools"] == [
+        {"name": "lookup", "description": "Look up", "input_schema": _SCHEMA},
+        {"name": "ping", "input_schema": {"type": "object", "properties": {}}},
+    ]
+    assert "tool_choice" not in out
+
+
+@pytest.mark.parametrize(
+    ("over", "expected"),
+    [
+        ({"tool_choice": "auto"}, {"type": "auto"}),
+        ({"tool_choice": "none"}, {"type": "none"}),
+        ({"parallel_tool_calls": False}, {"type": "auto", "disable_parallel_tool_use": True}),
+        (
+            {"tool_choice": "auto", "parallel_tool_calls": False},
+            {"type": "auto", "disable_parallel_tool_use": True},
+        ),
+        ({"parallel_tool_calls": True}, None),
+    ],
+)
+def test_tool_choice_maps(over: dict[str, Any], expected: dict[str, Any] | None) -> None:
+    out = am.to_anthropic_body(_body(tools=[_FN], **over))
+    assert out.get("tool_choice") == expected
+
+
+def test_tool_history_maps_to_tool_use_and_tool_result() -> None:
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "find a and b"},
+        {
+            "role": "assistant",
+            "content": "Looking both up.",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"q":"a"}'},
+                },
+                {"id": "c2", "type": "function", "function": {"name": "lookup", "arguments": ""}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "A"},
+        {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "B"}]},
+        {"role": "user", "content": "now summarise"},
+    ]
+    out = am.to_anthropic_body(_body(tools=[_FN], messages=messages))
+    assert out["system"] == "be brief"
+    assert out["messages"] == [
+        {"role": "user", "content": "find a and b"},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "Looking both up."},
+                {"type": "tool_use", "id": "c1", "name": "lookup", "input": {"q": "a"}},
+                {"type": "tool_use", "id": "c2", "name": "lookup", "input": {}},
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "tool_result", "tool_use_id": "c1", "content": "A"},
+                {"type": "tool_result", "tool_use_id": "c2", "content": "B"},
+                {"type": "text", "text": "now summarise"},
+            ],
+        },
+    ]
+
+
+def test_null_content_tool_call_sends_no_empty_text_block() -> None:
+    messages = [
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "c1", "function": {"name": "lookup", "arguments": '{"q":"x"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "r"},
+    ]
+    out = am.to_anthropic_body(_body(tools=[_FN], messages=messages))
+    assert out["messages"][1]["content"] == [
+        {"type": "tool_use", "id": "c1", "name": "lookup", "input": {"q": "x"}}
+    ]
+
+
+def test_plain_body_is_unchanged_by_the_tool_path() -> None:
+    out = am.to_anthropic_body(_body())
+    assert out == {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": am.DEFAULT_MAX_TOKENS,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+
+def test_tool_use_response_maps_to_tool_calls() -> None:
+    out = am.from_anthropic_response(
+        _ok_payload(
+            content=[
+                {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {"q": "a"}},
+                {"type": "tool_use", "id": "toolu_2", "name": "lookup", "input": {"q": "b"}},
+            ],
+            stop_reason="tool_use",
+        )
+    )
+    choice = out["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] is None
+    assert [c["id"] for c in choice["message"]["tool_calls"]] == ["toolu_1", "toolu_2"]
+    first = choice["message"]["tool_calls"][0]
+    assert first["type"] == "function"
+    assert first["function"]["name"] == "lookup"
+    assert json.loads(first["function"]["arguments"]) == {"q": "a"}
+
+
+def test_text_response_has_no_tool_calls_key() -> None:
+    out = am.from_anthropic_response(_ok_payload())
+    assert out["choices"][0]["message"] == {"role": "assistant", "content": "hello there"}
+
+
+def test_call_sends_tools_and_returns_tool_calls() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json=_ok_payload(
+                content=[
+                    {"type": "tool_use", "id": "toolu_9", "name": "lookup", "input": {"q": "z"}}
+                ],
+                stop_reason="tool_use",
+            ),
+        )
+
+    status, out = _run(handler, _body(tools=[_FN], tool_choice="auto"))
+    assert status == 200
+    assert seen[0]["tools"][0]["name"] == "lookup"
+    assert seen[0]["tool_choice"] == {"type": "auto"}
+    assert out["choices"][0]["message"]["tool_calls"][0]["id"] == "toolu_9"
+    assert am.refusal_for(_body(tools=[_FN])) is None
 
 
 # -- response mapping --------------------------------------------------------------
