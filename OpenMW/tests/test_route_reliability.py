@@ -11,13 +11,15 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, ClassVar
 
+import httpx
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from openmw.openvault.app import create_app
-from openmw.openvault.route.breaker import reset_all_circuit_breakers
+from openmw.openvault.route.breaker import get_circuit_breaker, reset_all_circuit_breakers
 from openmw.openvault.vault.crypto import Seal
+from openmw.openvault.vault.hop_attempts import load_hop_attempts
 from openmw.openvault.vault.quota import quota_view
 from openmw.openvault.vault.route_policy import POLICY_ENV, reset_pending
 from openmw.openvault.vault.store import KeyRecord, KeyVault
@@ -206,3 +208,93 @@ def test_free_stream_with_no_usage_anywhere_still_keeps_the_reservation(
     event = _ledger().events()[-1]
     assert event["estimated"]
     assert event["total_tokens"] >= 8192
+
+
+# --- defect 2: rprobe-midstream-break-success --------------------------------
+
+
+def _sse_events(data: bytes) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for line in data.split(b"\n"):
+        line = line.strip()
+        if line.startswith(b"data:") and line[5:].strip() != b"[DONE]":
+            out.append(json.loads(line[5:]))
+    return out
+
+
+def test_stream_broken_mid_body_sends_error_frame_and_records_a_failure(
+    vault: KeyVault,
+) -> None:
+    """Upstream closes the socket after two chunks.
+
+    Before the fix httpx.RemoteProtocolError escaped into Starlette, the client
+    got a truncated body with no error, and the row, hop_attempts and the key's
+    breaker all said success.
+    """
+    record = _key(vault, "groq")
+    sent: list[dict[str, Any]] = []
+    broken = httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body"
+    )
+    status, data = _stream_post(
+        _client(vault),
+        _stream_client(sent, [_DELTA, _DELTA], break_with=broken),
+        {"role": "tool"},
+    )
+    assert status == 200  # headers were already on the wire
+    assert b"[DONE]" not in data
+    events = _sse_events(data)
+    assert [e["choices"][0]["delta"]["content"] for e in events[:2]] == ["hi", "hi"]
+    err = events[-1]["error"]
+    assert err["type"] == "openvault_upstream_stream_broken"
+    assert err["provider"] == "groq"
+    # No upstream text or key material in the frame.
+    assert "placeholder" not in json.dumps(err)
+    assert "peer closed" not in json.dumps(err)
+
+    event = _ledger().events()[-1]
+    assert event["status"] == 502
+    assert event["error_type"] == "openvault_upstream_stream_broken"
+    assert event["provider"] == "groq"
+    # Billing stays at the reserved worst case: nothing measured it.
+    assert event["estimated"]
+
+    attempts = [a for a in load_hop_attempts(vault.db_path) if a.key_id == record.id]
+    assert [a.status for a in attempts] == ["200", "stream_broken"]
+    assert attempts[-1].reason == "upstream_stream_broken"
+    assert get_circuit_breaker(record.id).failure_count == 1
+
+
+def test_stream_read_timeout_mid_body_is_also_a_broken_stream(vault: KeyVault) -> None:
+    record = _key(vault, "groq")
+    sent: list[dict[str, Any]] = []
+    status, data = _stream_post(
+        _client(vault),
+        _stream_client(sent, [_DELTA], break_with=httpx.ReadTimeout("stalled")),
+        {"role": "tool"},
+    )
+    assert status == 200
+    assert _sse_events(data)[-1]["error"]["type"] == "openvault_upstream_stream_broken"
+    assert _ledger().events()[-1]["status"] == 502
+    assert get_circuit_breaker(record.id).failure_count == 1
+
+
+def test_repeated_broken_streams_route_around_the_key(vault: KeyVault) -> None:
+    """Before the fix every broken stream counted as a success and groq stayed first."""
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    client = _client(vault)
+    broken = httpx.RemoteProtocolError("incomplete chunked read")
+    served: list[str] = []
+    for _ in range(4):
+        sent: list[dict[str, Any]] = []
+        _stream_post(client, _stream_client(sent, [_DELTA], break_with=broken), {"role": "tool"})
+        served.append(sent[0]["model"])
+    # Three breaks on groq open its hop circuit; the walk then starts at google.
+    assert served == ["openai/gpt-oss-20b"] * 3 + ["gemini-3.1-flash-lite"]
+    assert get_circuit_breaker(groq.id).failure_count == 3
+    sent = []
+    status, data = _stream_post(client, _stream_client(sent, [_DELTA, _DONE]), {"role": "tool"})
+    assert status == 200
+    assert b"[DONE]" in data
+    assert [b["model"] for b in sent] == ["gemini-3.1-flash-lite"]

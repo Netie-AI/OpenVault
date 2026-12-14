@@ -179,6 +179,7 @@ from openmw.openvault.vault.providers import (
 )
 from openmw.openvault.vault.proxy import (
     STRICT_PIN_HEADER,
+    UPSTREAM_STREAM_BROKEN,
     chat_completions,
     drop_gateway_fields,
     prepare_chat_stream,
@@ -4290,9 +4291,11 @@ def create_app(
                         reservation_id=decision.reservation_id,
                     )
                     # No usage frame at all: the row is the reservation, flagged,
-                    # never a number we made up.
+                    # never a number we made up. A body that broke mid-way is a
+                    # failed row (502), still billed at the reserved worst case.
+                    broken = trace.error_type == UPSTREAM_STREAM_BROKEN
                     _record_usage(
-                        status=status,
+                        status=502 if broken else status,
                         total_tokens=decision.reserved_tokens if measured is None else measured,
                         estimated=measured is None,
                         stream=True,

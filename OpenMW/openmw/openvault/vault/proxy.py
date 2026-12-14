@@ -1304,6 +1304,53 @@ def _ledger_attempt(
         log.warning("openvault_hop_attempt_ledger_failed", key_ref=key_id[:8])
 
 
+#: Error type of a stream whose upstream body broke after the 200 headers went out.
+UPSTREAM_STREAM_BROKEN = "openvault_upstream_stream_broken"
+
+
+def _stream_broken_frame(provider: str, model: str) -> bytes:
+    """Terminal SSE event for a body that broke mid-way. No upstream text, no key."""
+    body = {
+        "error": {
+            "message": "upstream stream ended before the response was complete",
+            "type": UPSTREAM_STREAM_BROKEN,
+            "provider": provider,
+            "model": model,
+        }
+    }
+    return f"data: {json.dumps(body)}\n\n".encode()
+
+
+def _note_stream_broken(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    cand: ProxyCandidate,
+    model: str,
+    *,
+    request_id: str,
+    started: float,
+    trace: HopTrace,
+) -> None:
+    """Count a mid-body break against the key, like a transport error before headers."""
+    outcome = classify_attempt(None, "stream_broken")
+    _ledger_attempt(
+        vault,
+        request_id=request_id,
+        key_id=cand.key_id,
+        model=model,
+        status="stream_broken",
+        started=started,
+        reason="upstream_stream_broken",
+    )
+    _apply_candidate_outcome(vault, fallback, cand, outcome, "stream_broken")
+    trace.error_type = UPSTREAM_STREAM_BROKEN
+    log.warning(
+        "openvault_proxy_stream_broken",
+        key_ref=cand.key_id[:8],
+        provider=cand.provider,
+    )
+
+
 def _provider_denied(spend: SpendGuard | None, cand: ProxyCandidate, errors: list[str]) -> bool:
     """True when the route policy closes this hop's provider to this caller.
 
@@ -2087,7 +2134,9 @@ async def _prepare_chat_stream_pass(
                     started=started,
                     reason=outcome.reason or "",
                 )
-                _on_model_outcome(vault, fallback, cand, outcome, "", model)
+                # The hop's health verdict waits for the end of the body. A
+                # success at header time reset the breaker's count, so a key
+                # whose streams always broke mid-body was never routed around.
                 log.info(
                     "openvault_proxy_stream_ok",
                     key_ref=cand.key_id[:8],
@@ -2119,17 +2168,34 @@ async def _prepare_chat_stream_pass(
                     inj_model: str = served_model,
                     inj_local: bool = served_local,
                     inj_stamp: Callable[[dict[str, Any]], dict[str, Any]] | None = stamp,
+                    hop: ProxyCandidate = cand,
+                    ok: AttemptOutcome = outcome,
+                    hop_started: float = started,
                 ) -> AsyncIterator[bytes]:
                     try:
-                        async for chunk in response.aiter_bytes():
-                            if chunk:
-                                yield inject_served_into_sse_chunk(
-                                    chunk,
-                                    provider=inj_provider,
-                                    model=inj_model,
-                                    served_local=inj_local,
-                                    stamp=inj_stamp,
-                                )
+                        try:
+                            async for chunk in response.aiter_bytes():
+                                if chunk:
+                                    yield inject_served_into_sse_chunk(
+                                        chunk,
+                                        provider=inj_provider,
+                                        model=inj_model,
+                                        served_local=inj_local,
+                                        stamp=inj_stamp,
+                                    )
+                        except (httpx.HTTPError, OSError):
+                            _note_stream_broken(
+                                vault,
+                                fallback,
+                                hop,
+                                inj_model,
+                                request_id=request_id,
+                                started=hop_started,
+                                trace=trace,
+                            )
+                            yield _stream_broken_frame(inj_provider, inj_model)
+                            return
+                        _apply_candidate_outcome(vault, fallback, hop, ok, "")
                     finally:
                         await response.aclose()
                         await _close_client()
