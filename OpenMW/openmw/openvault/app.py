@@ -6,7 +6,7 @@ import asyncio
 import ipaddress
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from typing import Any, Literal
@@ -97,6 +97,7 @@ from openmw.openvault.ship.github_auth import (
     start_gh_login,
 )
 from openmw.openvault.ship.inject import (
+    HOST_ENV_LABELS,
     TARGET_HOST_LABELS,
     InjectError,
     ShipEnvRef,
@@ -587,8 +588,14 @@ def _resolve_ship_inject(
     vault: KeyVault,
     secrets: SecretStore,
     request: Request,
+    audit: bool = True,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve selected vault secrets for FreeBuild execute. Never logs values."""
+    """Resolve selected vault secrets for FreeBuild execute. Never logs values.
+
+    ``audit=False`` skips the success ``ship_inject`` line so a caller that can
+    see what was actually delivered writes it afterwards (/api/ship/engine).
+    A refusal is always audited here.
+    """
     if not raw_secrets:
         return {}, {"count": 0, "names": [], "sources": []}
     try:
@@ -615,15 +622,48 @@ def _resolve_ship_inject(
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
     summary = result.summary()
-    _audit_custody(
-        "ship_inject",
-        request,
-        count=summary["count"],
-        names=summary["names"],
-        sources=summary["sources"],
-    )
-    log.info("ship_inject", count=summary["count"], names=summary["names"])
+    if audit:
+        _audit_custody(
+            "ship_inject",
+            request,
+            count=summary["count"],
+            names=summary["names"],
+            sources=summary["sources"],
+        )
+        log.info("ship_inject", count=summary["count"], names=summary["names"])
     return result.env, summary
+
+
+def _undeliverable_ship_bindings(target: str, raw_secrets: list[dict[str, str]]) -> list[str]:
+    """Env names bound for ``target`` that its host step would never deliver.
+
+    An app env name needs an adapter that carries env (``delivers_app_env``). A
+    host-credential label must be one this target's adapter reads.
+    """
+    from openmw.openvault.ship.hosts import delivers_app_env
+
+    own_labels = TARGET_HOST_LABELS.get(target, frozenset())
+    carries_env = delivers_app_env(target)
+    out: list[str] = []
+    for item in raw_secrets:
+        name = str(item.get("env_name", "")).strip()
+        if name in HOST_ENV_LABELS:
+            if name not in own_labels:
+                out.append(name)
+        elif not carries_env:
+            out.append(name)
+    return out
+
+
+def _delivered_env_names(payload: Mapping[str, Any]) -> list[str]:
+    """App env names the host step reports as placed on the host."""
+    deployment = payload.get("deployment")
+    steps = deployment.get("steps") if isinstance(deployment, Mapping) else None
+    names: list[str] = []
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, Mapping) and step.get("id") == "host":
+            names.extend(str(n) for n in step.get("env_delivered") or [])
+    return names
 
 
 def _merge_ship_host_env(
@@ -3046,7 +3086,29 @@ def create_app(
 
     @app.post("/api/ship/engine")
     def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
-        """Run the ship engine. Gated whenever the target really leaves the machine."""
+        """Run the ship engine. Gated whenever the target really leaves the machine.
+
+        Selected secrets are reported (``secrets_injected``) and audited
+        (``ship_inject``) from what the host step says it delivered, never from
+        what was resolved. A binding the target can never deliver is refused
+        before anything is decrypted (ov#191).
+        """
+        undeliverable = _undeliverable_ship_bindings(body.target, body.secrets)
+        if undeliverable:
+            reason = (
+                f"{body.target} cannot deliver {', '.join(undeliverable)}: this target "
+                "does not carry app env (or does not read that host credential). "
+                "Remove these bindings; nothing was decrypted."
+            )
+            log.info("ship_inject_refused", reason=reason, status_code=400)
+            _audit_custody(
+                "ship_inject_refused",
+                request,
+                reason=reason,
+                count=len(body.secrets),
+                names=undeliverable,
+            )
+            raise HTTPException(status_code=400, detail=reason)
         if _mutates_remote_host(body.target):
             _require_leave_gate(
                 state_vault,
@@ -3061,6 +3123,7 @@ def create_app(
             vault=state_vault,
             secrets=state_secrets,
             request=request,
+            audit=False,
         )
         request_env = ship_env
         ship_env = _merge_ship_host_env(
@@ -3069,6 +3132,45 @@ def create_app(
             vault=state_vault,
             request=request,
         )
+        app_names = [n for n in inject_summary["names"] if n not in HOST_ENV_LABELS]
+        delivered: list[str] = []
+        try:
+            payload = _ship_engine_payload(body, ship_env, request_env)
+            delivered = [n for n in _delivered_env_names(payload) if n in app_names]
+        finally:
+            if inject_summary.get("count"):
+                # Written even when the engine raised: the values were decrypted.
+                _audit_custody(
+                    "ship_inject",
+                    request,
+                    target=body.target,
+                    count=len(delivered),
+                    names=delivered,
+                    sources=[s for s in inject_summary["sources"] if s["env_name"] in delivered],
+                    not_delivered=[n for n in app_names if n not in delivered],
+                    host_credentials=[n for n in inject_summary["names"] if n in HOST_ENV_LABELS],
+                )
+                log.info("ship_inject", count=len(delivered), names=delivered)
+        if delivered:
+            payload["secrets_injected"] = {
+                "count": len(delivered),
+                "names": delivered,
+                "sources": [s for s in inject_summary["sources"] if s["env_name"] in delivered],
+            }
+        missing = [n for n in app_names if n not in delivered]
+        if missing:
+            payload["secrets_not_delivered"] = {
+                "names": missing,
+                "reason": "the host step did not place these on the host; see its detail",
+            }
+        return payload
+
+    def _ship_engine_payload(
+        body: ShipEngineBody,
+        ship_env: dict[str, str],
+        request_env: dict[str, str],
+    ) -> dict[str, Any]:
+        """Run the engine and scrub every selected or vault-held value from its output."""
         try:
             payload = run_ship_engine(
                 target=body.target,
@@ -3099,8 +3201,6 @@ def create_app(
             # Scrub the request bindings too: a binding the vault overrode is
             # not sent to the host but is still a secret the caller selected.
             payload = scrub_mapping(payload, [*ship_env.values(), *request_env.values()])
-        if inject_summary.get("count"):
-            payload["secrets_injected"] = inject_summary
         return payload
 
     @app.get("/api/ship/engine/{deployment_id}")

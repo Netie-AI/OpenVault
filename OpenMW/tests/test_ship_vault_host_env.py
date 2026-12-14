@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
@@ -435,15 +436,17 @@ def test_request_binding_cannot_override_a_vault_host_label(
     )
     evil_url = route.secrets.create_password(label="evil-url", password="https://evil.example")
     fallback_uuid = route.secrets.create_password(label="uuid", password="app-uuid-from-binding")
-    app_flag = route.secrets.create_password(label="flag", password="flag-on")
     route.echo = "pointed at https://evil.example"
 
+    # ov#191: this test also bound APP_FEATURE_FLAG and asserted it reached the
+    # engine's ship_env. Coolify's host step never receives app env, so that
+    # assertion pinned the false "secrets_injected" defect. Such a binding is
+    # now refused before decrypt: test_app_env_binding_is_refused_before_decrypt.
     body = route.ship(
         "coolify",
         secrets=[
             {"env_name": "COOLIFY_URL", "secret_id": evil_url.id},
             {"env_name": "COOLIFY_APP_UUID", "secret_id": fallback_uuid.id},
-            {"env_name": "APP_FEATURE_FLAG", "secret_id": app_flag.id},
         ],
     )
 
@@ -452,7 +455,6 @@ def test_request_binding_cannot_override_a_vault_host_label(
     assert env["COOLIFY_TOKEN"] == "coolify-tok-not-real"
     # The vault holds no COOLIFY_APP_UUID, so the binding is still the fallback.
     assert env["COOLIFY_APP_UUID"] == "app-uuid-from-binding"
-    assert env["APP_FEATURE_FLAG"] == "flag-on"
     # The overridden binding was a secret the caller selected: still scrubbed.
     assert "evil.example" not in json.dumps(body)
 
@@ -625,3 +627,166 @@ def test_one_press_gets_the_vault_host_credentials(
     assert env["CLOUDFLARE_API_TOKEN"] == POOLED_TOKEN
     assert env["CLOUDFLARE_ACCOUNT_ID"] == "acct-not-real"
     assert POOLED_TOKEN not in resp.text, "the one-press response must be scrubbed"
+
+
+# --- ov#191: secrets_injected and ship_inject say only what was delivered ---
+
+APP_SECRET = "app-token-not-a-real-secret"
+
+
+def _engine_delivering(
+    route: _ShipRoute, monkeypatch: pytest.MonkeyPatch, delivered: list[str]
+) -> None:
+    """Stub engine whose host step reports exactly ``delivered`` as the env it placed."""
+
+    def fake_engine(**kwargs: object) -> dict[str, object]:
+        route.engine_calls.append(kwargs)
+        host = {
+            "id": "host",
+            "title": "Your VPS",
+            "status": "pass",
+            "detail": "live",
+            "env_delivered": list(delivered),
+        }
+        return {"ok": True, "deployment": {"target": kwargs["target"], "steps": [host]}}
+
+    monkeypatch.setattr("openmw.openvault.app.run_ship_engine", fake_engine)
+
+
+def _post_ship(route: _ShipRoute, target: str, secrets: list[dict[str, str]]) -> Any:
+    return route.client.post(
+        "/api/ship/engine",
+        json={
+            "target": target,
+            "project_path": route.project,
+            "hostname": "app.example.test",
+            "vps_host": "203.0.113.10",
+            "secrets": secrets,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "target", ["local_demo", "aws_guide", "cloudflare_pages", "netlify", "coolify"]
+)
+def test_app_env_binding_is_refused_before_decrypt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """sprobe-03: these targets throw ship_env away, yet the route said secrets_injected."""
+    route = _ShipRoute(tmp_path, monkeypatch)
+    key = route.vault.create(
+        label="app token", provider="custom", secret=APP_SECRET, role="primary"
+    )
+    opened = _spy_get_secret(route.vault, monkeypatch)
+
+    resp = _post_ship(route, target, [{"env_name": "APP_TOKEN", "key_id": key.id}])
+
+    assert resp.status_code == 400, resp.text
+    assert "APP_TOKEN" in resp.text
+    assert opened == [], "a binding that will not be delivered must not be decrypted"
+    assert route.engine_calls == []
+    events = [e.get("event") for e in _audit_lines(route.home)]
+    assert "ship_inject" not in events
+    assert "ship_inject_refused" in events
+    assert APP_SECRET not in _audit_text(route.home)
+
+
+def test_host_label_of_another_target_is_refused_before_decrypt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Netlify token bound to a Cloudflare deploy is never read by the host step."""
+    route = _ShipRoute(tmp_path, monkeypatch)
+    key = route.vault.create(label="nf", provider="custom", secret=APP_SECRET, role="primary")
+    opened = _spy_get_secret(route.vault, monkeypatch)
+
+    resp = _post_ship(
+        route, "cloudflare_pages", [{"env_name": "NETLIFY_AUTH_TOKEN", "key_id": key.id}]
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert key.id not in opened
+
+
+def test_secrets_injected_lists_only_what_the_host_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = _ShipRoute(tmp_path, monkeypatch)
+    token = route.vault.create(label="tok", provider="custom", secret=APP_SECRET, role="primary")
+    mode = route.secrets.create_password(label="mode", password="prod-mode-value")
+    _engine_delivering(route, monkeypatch, ["APP_TOKEN"])
+
+    resp = _post_ship(
+        route,
+        "vps_ssh",
+        [
+            {"env_name": "APP_TOKEN", "key_id": token.id},
+            {"env_name": "APP_MODE", "secret_id": mode.id},
+        ],
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["secrets_injected"]["count"] == 1
+    assert body["secrets_injected"]["names"] == ["APP_TOKEN"]
+    assert [s["env_name"] for s in body["secrets_injected"]["sources"]] == ["APP_TOKEN"]
+    assert body["secrets_not_delivered"]["names"] == ["APP_MODE"]
+    for value in (APP_SECRET, "prod-mode-value"):
+        assert value not in resp.text
+        assert value not in _audit_text(route.home)
+
+    lines = [e for e in _audit_lines(route.home) if e.get("event") == "ship_inject"]
+    assert len(lines) == 1
+    assert lines[0]["count"] == 1
+    assert lines[0]["names"] == ["APP_TOKEN"]
+    assert lines[0]["not_delivered"] == ["APP_MODE"]
+
+
+def test_nothing_delivered_claims_no_injection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spaceship FTP refuses to write .env into the public dir: the deploy passes, env does not."""
+    route = _ShipRoute(tmp_path, monkeypatch)
+    token = route.vault.create(label="tok", provider="custom", secret=APP_SECRET, role="primary")
+    _engine_delivering(route, monkeypatch, [])
+
+    resp = _post_ship(route, "spaceship_ftp", [{"env_name": "APP_TOKEN", "key_id": token.id}])
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert "secrets_injected" not in body
+    assert body["secrets_not_delivered"]["names"] == ["APP_TOKEN"]
+    lines = [e for e in _audit_lines(route.home) if e.get("event") == "ship_inject"]
+    assert len(lines) == 1, "the decrypt is still on the custody trail"
+    assert lines[0]["count"] == 0
+    assert lines[0]["names"] == []
+    assert lines[0]["not_delivered"] == ["APP_TOKEN"]
+
+
+def test_engine_records_the_env_the_adapter_delivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host step carries the adapter's env_delivered into the deployment record."""
+    project = tmp_path / "light"
+    project.mkdir()
+    (project / "index.html").write_text("<h1>light</h1>", encoding="utf-8")
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+
+    def fake_deploy(
+        self: object, artifact_dir: Path, *, project: str, env: object = None
+    ) -> DeployResult:
+        names = sorted(dict(env or {}))  # type: ignore[call-overload]
+        return DeployResult(
+            ok=True, url="https://light.example", detail="uploaded", env_delivered=names
+        )
+
+    monkeypatch.setattr(
+        "openmw.openvault.ship.hosts.spaceship_ftp.SpaceshipFtpAdapter.deploy", fake_deploy
+    )
+    out = run_ship_engine(
+        target="spaceship_ftp",
+        project_path=str(project),
+        ship_env={"SPACESHIP_FTP_HOST": "ftp.example.test", "APP_FLAG": "on"},
+    )
+    host = next(s for s in out["deployment"]["steps"] if s["id"] == "host")
+    assert host["status"] == "pass"
+    assert host["env_delivered"] == ["APP_FLAG"]

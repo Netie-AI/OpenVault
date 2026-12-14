@@ -52,6 +52,8 @@ class EngineStep:
     title: str
     status: StepStatus
     detail: str = ""
+    #: Host step only: app env names the adapter placed on the host. Names only.
+    env_delivered: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -527,9 +529,13 @@ def _host_spaceship_ftp(
     project = hostname.split(".")[0] if hostname else work_path.name
     adapter = spaceship_ftp_adapter(host_env)
     result = adapter.deploy(artifact, project=project, env=dict(ship_env or {}))
+    delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", "Spaceship FTP", "fail", result.detail), ""
-    return EngineStep("host", "Spaceship FTP", "pass", result.detail), result.url or ""
+        return EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered), ""
+    return (
+        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered),
+        result.url or "",
+    )
 
 
 def _host_coolify(
@@ -661,8 +667,9 @@ def _host_vps_ssh(
         hostname=hostname,
         env=dict(ship_env or {}),
     )
+    delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", label, "fail", result.detail), ""
+        return EngineStep("host", label, "fail", result.detail, delivered), ""
 
     detail = result.detail
     if hostname:
@@ -673,7 +680,7 @@ def _host_vps_ssh(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", label, "pass", detail), result.url
+    return EngineStep("host", label, "pass", detail, delivered), result.url
 
 
 _HOST_TITLES: dict[str, str] = {
@@ -936,6 +943,7 @@ def _run_ship_engine_locked(
                 "Spaceship FTP",
                 "fail",
                 "deploy reported success but no observed public URL - refusing to invent one",
+                step.env_delivered,
             )
             public = ""
     elif target == "cloudflare_pages":
@@ -1013,6 +1021,7 @@ def _run_ship_engine_locked(
                 "Your VPS",
                 "fail",
                 "deploy reported success but no observed URL — refusing to invent one",
+                step.env_delivered,
             )
             public = ""
         else:

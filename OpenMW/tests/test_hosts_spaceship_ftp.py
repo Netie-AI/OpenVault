@@ -163,6 +163,8 @@ class TestEnvInject:
         assert written == []
         assert "sk-secret" not in result.detail
         assert "not written" in result.detail
+        # ov#191: the route reports secrets_injected from this, so it must be empty.
+        assert result.env_delivered == []
 
     def test_distinct_env_dir_writes_names_not_values(self, tmp_path: Path) -> None:
         artifact = tmp_path / "out"
@@ -194,6 +196,7 @@ class TestEnvInject:
         assert captured["env"] == {"GROQ_API_KEY": "sk-secret-never-echo"}
         assert "sk-secret" not in result.detail
         assert "1 vault env" in result.detail
+        assert result.env_delivered == ["GROQ_API_KEY"]
 
 
 def test_recommend_prefers_existing_spaceship_for_static() -> None:
