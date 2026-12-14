@@ -2,6 +2,19 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-14 - COST-ROUTER-01 follow-up: body budget, bounded ask state, per-hop ledger (Refs #195)
+
+All behind `OV_ASK_BUDGET=1`. With the flag off, responses and upstream bodies are byte-identical (pinned by a test).
+
+- `ask_budget_usd` body field next to `X-OV-Ask-Budget-Usd`; the smaller applies.
+  Flag on, it is gateway-only and never goes upstream.
+- 402 `openvault_ask_budget_exceeded` adds `ask_id`, `ask_budget_usd` and
+  `ask_spent_usd`. The other keys match every cap 402.
+- The in-process escalation guard holds only in-flight escalations (1 h TTL,
+  10,000 entries). The ledger keeps `retry_heavier` once per ask.
+- `route_spend` rows carry `provider`, `model_served`, `prompt_tokens` and
+  `completion_tokens`. `GET /api/usage/asks/<ask_id>` lists one ask's hops.
+
 ## 2026-12-14 - FreeRoute walk: gateway fields, output 400s, exhaustion status, seal, image holds, per-account quota (Refs #190, part 2)
 
 - Gateway-owned fields are listed once (`GATEWAY_ONLY_FIELDS`: `role`, `service_id`,
