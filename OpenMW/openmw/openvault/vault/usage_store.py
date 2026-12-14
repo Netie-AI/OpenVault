@@ -586,6 +586,8 @@ class UsageStore:
             "downgraded_from": str(row["downgraded_from"] or ""),
             "downgraded_to": str(row["downgraded_to"] or ""),
             "cost_status": str(row["cost_status"] or ""),
+            # cost_unknown, None for a legacy row with no spend row, else a float.
+            "est_cost_usd": _shown_cost(row["spend_usd"], str(row["cost_status"] or "")),
             "billable_tokens": 0 if row["cache_hit"] else int(row["total_tokens"]),
             "input_tokens_uncached": int(row["input_tokens_uncached"] or 0),
             "cache_read_tokens": int(row["cache_read_tokens"] or 0),
@@ -600,21 +602,26 @@ class UsageStore:
         since: float | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM usage_events"
+        # The row's own estimated USD lives in route_spend (same event_id).
+        # Joined so a key holder can read its spend from its own scoped rows.
+        sql = (
+            "SELECT u.*, r.est_cost_usd AS spend_usd FROM usage_events u "
+            "LEFT JOIN route_spend r ON r.event_id = u.event_id"
+        )
         where: list[str] = []
         params: list[Any] = []
         if api_key_id:
-            where.append("api_key_id=?")
+            where.append("u.api_key_id=?")
             params.append(api_key_id)
         if identity:
-            where.append("identity=?")
+            where.append("u.identity=?")
             params.append(identity)
         if since is not None:
-            where.append("created_at >= ?")
+            where.append("u.created_at >= ?")
             params.append(float(since))
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY created_at ASC LIMIT ?"
+        sql += " ORDER BY u.created_at ASC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
         with contextlib.closing(self._connect()) as conn, conn:
             return [self._row(r) for r in conn.execute(sql, params).fetchall()]

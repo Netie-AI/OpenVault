@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import os
 import re
 import secrets
 import sqlite3
@@ -33,7 +34,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+import structlog
+
 from openmw.openvault.paths import keys_db_path
+
+log = structlog.get_logger()
 
 #: Every issued token starts with this, so a leaked one is greppable in logs and
 #: a support ticket can say "that is an OpenVault key" without seeing the value.
@@ -140,6 +145,28 @@ _ABSENT_DIGEST = "0" * 64
 
 def looks_like_issued_token(value: str) -> bool:
     return value.startswith(TOKEN_PREFIX) and len(value) > len(TOKEN_PREFIX) + 8
+
+
+#: Sidecar next to keys.db. Replaced on every set_tier and revoke so a token
+#: cache in any process (``vault/lookup_cache.py``) sees the change.
+GENERATION_SUFFIX = ".apikeys-gen"
+
+
+def generation_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + GENERATION_SUFFIX)
+
+
+def bump_generation(db_path: Path) -> None:
+    """Replace the generation file. Best-effort: the cache TTL bounds a failure."""
+    path = generation_path(db_path)
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(f"{time.time_ns()} {uuid.uuid4().hex}\n", encoding="ascii")
+        os.replace(tmp, path)
+    except OSError as exc:
+        log.warning("api_key_generation_bump_failed", error=type(exc).__name__)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 class ApiKeyStore:
@@ -308,6 +335,8 @@ class ApiKeyStore:
             )
             conn.commit()
             changed = cur.rowcount > 0
+        if changed:
+            bump_generation(self._db_path)
         if not changed:
             raise ApiKeyError("no key with that id")
         record = self.get(clean_id)
@@ -323,15 +352,21 @@ class ApiKeyStore:
                 (reason.strip()[:200], key_id),
             )
             conn.commit()
-            return cur.rowcount > 0
+            revoked = cur.rowcount > 0
+        if revoked:
+            bump_generation(self._db_path)
+        return revoked
 
 
 __all__ = [
+    "GENERATION_SUFFIX",
     "NON_ISSUABLE_TIERS",
     "TOKEN_PREFIX",
     "ApiKeyError",
     "ApiKeyRecord",
     "ApiKeyStore",
+    "bump_generation",
+    "generation_path",
     "issuable_tiers",
     "looks_like_issued_token",
     "token_digest",
