@@ -75,9 +75,7 @@ DEFAULT_TIERS: dict[str, TierLimits] = {
     "local": TierLimits("local", requests_per_min=6000, tokens_per_min=6_000_000),
     "free": TierLimits("free", requests_per_min=20, tokens_per_min=40_000, max_in_flight=2),
     "pro": TierLimits("pro", requests_per_min=120, tokens_per_min=400_000, max_in_flight=4),
-    "service": TierLimits(
-        "service", requests_per_min=120, tokens_per_min=400_000, max_in_flight=4
-    ),
+    "service": TierLimits("service", requests_per_min=120, tokens_per_min=400_000, max_in_flight=4),
 }
 
 

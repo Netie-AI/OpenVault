@@ -234,9 +234,7 @@ def is_chat_unusable(db_path: Path, key_id: str) -> bool:
         ).fetchone()
         if found is None:
             return False
-        row = conn.execute(
-            "SELECT unusable FROM chat_probe WHERE key_id=?", (key_id,)
-        ).fetchone()
+        row = conn.execute("SELECT unusable FROM chat_probe WHERE key_id=?", (key_id,)).fetchone()
     return row is not None and bool(int(row["unusable"]))
 
 

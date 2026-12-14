@@ -438,9 +438,7 @@ def _merge_pace(base: PacePolicy, raw: Any, where: str) -> PacePolicy:
         default = _parse_pace_limit(raw.get("default"), f"{where}.default")
     providers = {**base.providers, **_parse_pace_map(raw.get("providers"), f"{where}.providers")}
     keys = {**base.keys, **_parse_pace_map(raw.get("keys"), f"{where}.keys")}
-    return PacePolicy(
-        queue_deadline_ms=deadline, default=default, providers=providers, keys=keys
-    )
+    return PacePolicy(queue_deadline_ms=deadline, default=default, providers=providers, keys=keys)
 
 
 def _read_layer(path: Path) -> dict[str, Any]:
