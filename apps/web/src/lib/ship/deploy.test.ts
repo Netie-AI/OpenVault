@@ -8,6 +8,10 @@ import { test } from "node:test";
 import {
   SHIP_START_PATH,
   START_TIMEOUT_MS,
+  bindingChoices,
+  bindingError,
+  deliveredEnvNames,
+  deployBody,
   deploymentIdOf,
   startDeploy,
   type Poster,
@@ -76,4 +80,97 @@ test("the deploy page keeps a running deploy up to date", () => {
   assert.match(page, /isRunning\(/);
   assert.match(page, /case "running"/);
   assert.match(page, /case "interrupted"/);
+});
+
+// --- item 5: vault env bindings from /ship, through #240's rules ---
+
+const KEY_BINDING = { envName: "DATABASE_URL", source: "key" as const, id: "k1" };
+const PW_BINDING = { envName: "ADMIN_PASSWORD", source: "secret" as const, id: "s1" };
+
+test("bindings go out as secrets [{env_name, key_id|secret_id}] for a host that carries env", async () => {
+  const { calls, post } = recorder({ deployment_id: "d1" });
+  await startDeploy(post, {
+    ...REQ,
+    target: "vps_ssh",
+    bindings: [KEY_BINDING, PW_BINDING],
+    carriesAppEnv: true,
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual((calls[0].body as { secrets: unknown }).secrets, [
+    { env_name: "DATABASE_URL", key_id: "k1" },
+    { env_name: "ADMIN_PASSWORD", secret_id: "s1" },
+  ]);
+});
+
+test("bindings for a host that cannot carry env are refused before anything is sent", async () => {
+  const { calls, post } = recorder({ deployment_id: "d1" });
+  const out = await startDeploy(post, {
+    ...REQ,
+    target: "cloudflare_pages",
+    bindings: [KEY_BINDING],
+    carriesAppEnv: false,
+  });
+  assert.equal(out.kind, "refused");
+  assert.equal(calls.length, 0, "nothing may reach the backend, so nothing is decrypted");
+  assert.equal(
+    deployBody({ ...REQ, bindings: [KEY_BINDING], carriesAppEnv: false }).secrets,
+    undefined,
+  );
+});
+
+test("no bindings, no secrets field", () => {
+  assert.equal(deployBody({ ...REQ, carriesAppEnv: true }).secrets, undefined);
+});
+
+test("binding names follow the backend rule and are unique", () => {
+  assert.equal(bindingError([KEY_BINDING, PW_BINDING]), "");
+  assert.match(bindingError([{ ...KEY_BINDING, envName: "9LIVES" }]), /not a valid setting name/);
+  assert.match(bindingError([{ ...KEY_BINDING, envName: "MY-VAR" }]), /not a valid setting name/);
+  assert.match(bindingError([KEY_BINDING, { ...PW_BINDING, envName: "DATABASE_URL" }]), /twice/);
+  assert.match(bindingError([{ ...KEY_BINDING, id: "" }]), /Choose a vault value/);
+});
+
+test("the picker offers keys and active passwords, never cards", () => {
+  const choices = bindingChoices(
+    [{ id: "k1", label: "Neon DB", provider: "custom" }],
+    [
+      { id: "s1", label: "admin", kind: "password", lifecycle: "active" },
+      { id: "s2", label: "old", kind: "password", lifecycle: "revoked" },
+      { id: "c1", label: "visa", kind: "payment_card", lifecycle: "active" },
+    ],
+  );
+  assert.deepEqual(
+    choices.map((c) => c.value),
+    ["key:k1", "secret:s1"],
+  );
+});
+
+test("delivered names come from the host step's env_delivered", () => {
+  assert.deepEqual(
+    deliveredEnvNames({
+      steps: [
+        { id: "build", env_delivered: ["NOPE"] },
+        { id: "host", env_delivered: ["DATABASE_URL"] },
+      ],
+    }),
+    ["DATABASE_URL"],
+  );
+});
+
+test("the Ship page offers env bindings only where the target carries env", () => {
+  const page = readFileSync(new URL("../../app/ship/page.tsx", import.meta.url), "utf8");
+  assert.match(page, /carries_app_env/);
+  assert.match(page, /bindingChoices\(/);
+  assert.match(page, /bindings,/);
+  // The engine returns public_url under `deployment`; a top-level read never renders.
+  assert.doesNotMatch(page, /deployOut[^\n]*\.public_url/);
+});
+
+test("the deploy page shows the env the host received and reads deployment.public_url", () => {
+  const page = readFileSync(
+    new URL("../../app/ship/deploy/[id]/page.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(page, /deliveredEnvNames\(/);
+  assert.match(page, /dep\.public_url/);
 });

@@ -199,3 +199,71 @@ def test_background_deploy_writes_the_delivered_custody_line(
     assert lines[0]["names"] == ["APP_TOKEN"]
     assert lines[0]["deployment_id"] == dep_id
     assert APP_SECRET not in json.dumps(route.audit())
+
+
+# --- item 5: the console learns which targets carry app env from the adapters ---
+
+
+def test_targets_say_which_hosts_carry_app_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The /ship env picker is offered only where #240's rules let a binding through."""
+    from openmw.openvault.ship.hosts import delivers_app_env
+
+    route = _Route(tmp_path, monkeypatch)
+    cards = route.client.get("/api/ship/targets").json()["targets"]
+    by_id = {c["id"]: c for c in cards}
+    for target in (
+        "spaceship_ftp",
+        "cloudflare_pages",
+        "coolify",
+        "netlify",
+        "vps_ssh",
+        "aws_guide",
+        "local_demo",
+    ):
+        if target in by_id:
+            assert by_id[target]["carries_app_env"] is delivers_app_env(target), target
+    assert by_id["vps_ssh"]["carries_app_env"] is True
+    assert by_id["cloudflare_pages"]["carries_app_env"] is False
+
+
+def test_console_binding_shape_reaches_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The exact body the /ship picker sends: a key and a password, by id."""
+    route = _Route(tmp_path, monkeypatch)
+    key = route.vault.create(label="db", provider="custom", secret=APP_SECRET, role="primary")
+    pw = route.secrets.create_password(label="admin pw", password="pw-not-real-8812")
+    go = tmp_path / "go"
+    go.write_text("x", encoding="utf-8")
+    app_dir = _slow_build_project(tmp_path, monkeypatch, go)
+    seen: dict[str, str] = {}
+
+    def fake_deploy(self: object, artifact_dir: Path, **kwargs: Any) -> DeployResult:
+        env = dict(kwargs.get("env") or {})
+        seen.update(env)
+        return DeployResult(
+            ok=True, url="https://app.example.test", detail="live", env_delivered=sorted(env)
+        )
+
+    monkeypatch.setattr("openmw.openvault.ship.hosts.vps_ssh.VpsSshAdapter.deploy", fake_deploy)
+    resp = route.client.post(
+        "/api/ship/engine/start",
+        json={
+            "target": "vps_ssh",
+            "project_path": str(app_dir),
+            "hostname": "",
+            "vps_host": "203.0.113.10",
+            "run_build": False,
+            "secrets": [
+                {"env_name": "DATABASE_URL", "key_id": key.id},
+                {"env_name": "ADMIN_PASSWORD", "secret_id": pw.id},
+            ],
+        },
+    )
+    assert resp.status_code == 202, resp.text
+    done = route.wait_done(resp.json()["deployment_id"])
+    assert seen == {"DATABASE_URL": APP_SECRET, "ADMIN_PASSWORD": "pw-not-real-8812"}
+    host = next(s for s in done["steps"] if s["id"] == "host")
+    assert host["env_delivered"] == ["ADMIN_PASSWORD", "DATABASE_URL"]

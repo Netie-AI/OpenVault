@@ -13,10 +13,16 @@ import { WarningCallout } from "@/components/ui/WarningCallout";
 import { Button } from "@/components/ui/button";
 import { apiGet, isApiError, isNotFound } from "@/lib/api/client";
 import { frameworks } from "@/lib/frameworks";
-import { isRunning } from "@/lib/ship/deploy";
+import { deliveredEnvNames, isRunning } from "@/lib/ship/deploy";
 import { buildStreamUrl } from "@/lib/sse/client";
 
-type EngineStep = { id?: string; title?: string; status?: string; detail?: string };
+type EngineStep = {
+  id?: string;
+  title?: string;
+  status?: string;
+  detail?: string;
+  env_delivered?: string[];
+};
 
 type Deployment = {
   deployment_id?: string;
@@ -311,6 +317,8 @@ export default function ShipDeployPage() {
         : `Deploy to ${where}`;
   const description = `${what}${when ? `, started ${when}` : ""}.`;
   const steps = dep.steps ?? [];
+  // Only what the host step reports it delivered, never what was selected.
+  const delivered = deliveredEnvNames(dep);
 
   return (
     <PageContainer>
@@ -341,6 +349,12 @@ export default function ShipDeployPage() {
               {dep.public_url}
               <ExternalLink className="size-3 shrink-0" aria-hidden />
             </a>
+          ) : null}
+
+          {delivered.length ? (
+            <p className="mt-2 text-sm text-muted-foreground">
+              App settings placed on the host: <span className="font-mono">{delivered.join(", ")}</span>
+            </p>
           ) : null}
 
           {steps.length > 0 ? (

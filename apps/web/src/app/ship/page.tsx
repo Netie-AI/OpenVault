@@ -3,14 +3,23 @@
 import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ExternalLink, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
+import { ExternalLink, FolderOpen, Loader2, Plus, Rocket, Upload, X } from "lucide-react";
 import { apiGet, apiPost, isApiError, ovUrl } from "@/lib/api/client";
-import { startDeploy } from "@/lib/ship/deploy";
+import {
+  bindingChoices,
+  bindingError,
+  startDeploy,
+  type BindingChoice,
+  type EnvBinding,
+  type VaultKeyRow,
+  type VaultSecretRow,
+} from "@/lib/ship/deploy";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select } from "@/components/ui/select";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { PageHeader } from "@/components/ui/PageHeader";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -53,6 +62,8 @@ type TargetCard = {
   estimated_min_usd?: number;
   sponsored?: boolean;
   needs?: string[];
+  /** Adapter-declared: a deploy here can put vault values in the app's env. */
+  carries_app_env?: boolean;
 };
 
 type Notice = { tone: "info" | "success" | "danger"; text: string } | null;
@@ -249,6 +260,10 @@ export default function ShipPage() {
   const [hostErr, setHostErr] = useState("");
   const [deployErr, setDeployErr] = useState("");
   const [deployNeedsAdmin, setDeployNeedsAdmin] = useState(false);
+  /** App env from the vault, by id. Values never reach this page. */
+  const [bindings, setBindings] = useState<EnvBinding[]>([]);
+  const [choices, setChoices] = useState<BindingChoice[] | null>(null);
+  const [choicesErr, setChoicesErr] = useState("");
   const [phase, setPhase] = useState<{ step: 1 | 2 | 3; task: Task; text: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const busy = phase !== null;
@@ -275,6 +290,32 @@ export default function ShipPage() {
   useEffect(() => {
     void loadTargets();
   }, [loadTargets]);
+
+  const carriesEnv = targets.find((t) => t.id === target)?.carries_app_env === true;
+
+  // The picker lists labels only (GET /api/keys and /api/secrets are masked).
+  useEffect(() => {
+    if (!carriesEnv || choices !== null) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [keys, secrets] = await Promise.all([
+          apiGet<{ keys?: VaultKeyRow[] }>("/api/keys"),
+          apiGet<{ secrets?: VaultSecretRow[] }>("/api/secrets"),
+        ]);
+        if (!cancelled) setChoices(bindingChoices(keys.keys || [], secrets.secrets || []));
+      } catch (e) {
+        if (!cancelled) setChoicesErr(`Couldn't list your vault. ${describeError(e)}`);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [carriesEnv, choices]);
+
+  function updateBinding(i: number, patch: Partial<EnvBinding>) {
+    setBindings((rows) => rows.map((row, j) => (j === i ? { ...row, ...patch } : row)));
+  }
 
   async function runPreflight(nextTarget: string): Promise<void> {
     setHostErr("");
@@ -484,15 +525,27 @@ export default function ShipPage() {
       // working; the detail page follows its log live.
       const started = await startDeploy(
         (p, body, options) => apiPost<Record<string, unknown>>(p, body, options),
-        { target, project_path: path, hostname, vps_host: vpsHost },
+        {
+          target,
+          project_path: path,
+          hostname,
+          vps_host: vpsHost,
+          bindings,
+          carriesAppEnv: carriesEnv,
+        },
       );
       if (started.kind === "started") {
         router.push(`/ship/deploy/${encodeURIComponent(started.deploymentId)}`);
         return;
       }
       const out = started.out;
-      setDeployOut(out);
       const reason = started.reason;
+      if (Object.keys(out).length === 0) {
+        // Refused on this page (app settings); nothing was sent.
+        setDeployErr(reason);
+        return;
+      }
+      setDeployOut(out);
       setDeployErr(
         reason === "monthly bill cap exceeded"
           ? "Your monthly hosting spend limit is reached, so the deploy didn't start."
@@ -788,6 +841,77 @@ export default function ShipPage() {
                 {task === "deploy" ? "Deploying..." : "Deploy"}
               </Button>
             </div>
+            {carriesEnv ? (
+              <fieldset className="mt-4 space-y-2" aria-describedby="ship-env-hint">
+                <legend className="text-sm font-medium text-foreground">App settings from your vault (optional)</legend>
+                <p id="ship-env-hint" className="text-xs text-muted-foreground">
+                  Each one becomes an environment variable for your app on the host. The value stays in the vault until the deploy sends it.
+                </p>
+                {choicesErr ? (
+                  <p className="text-sm text-danger" role="alert">
+                    {choicesErr}
+                  </p>
+                ) : null}
+                {bindings.map((b, i) => (
+                  <div key={i} className="flex flex-wrap gap-2 sm:flex-nowrap">
+                    <Input
+                      aria-label={`Setting ${i + 1} name`}
+                      value={b.envName}
+                      onChange={(e) => updateBinding(i, { envName: e.target.value })}
+                      placeholder="DATABASE_URL"
+                      disabled={busy}
+                      className="min-w-0 font-mono sm:w-56"
+                    />
+                    <Select
+                      aria-label={`Setting ${i + 1} value`}
+                      value={b.id ? `${b.source}:${b.id}` : ""}
+                      onChange={(e) => {
+                        const pick = (choices || []).find((c) => c.value === e.target.value);
+                        updateBinding(i, pick ? { source: pick.source, id: pick.id } : { id: "" });
+                      }}
+                      disabled={busy || choices === null}
+                      className="min-w-0"
+                    >
+                      <option value="">{choices === null ? "Loading..." : "Choose a vault value"}</option>
+                      {(choices || []).map((c) => (
+                        <option key={c.value} value={c.value}>
+                          {c.label}
+                        </option>
+                      ))}
+                    </Select>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      aria-label={`Remove setting ${i + 1}`}
+                      disabled={busy}
+                      onClick={() => setBindings((rows) => rows.filter((_, j) => j !== i))}
+                    >
+                      <X />
+                    </Button>
+                  </div>
+                ))}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => setBindings((rows) => [...rows, { envName: "", source: "key", id: "" }])}
+                >
+                  <Plus />
+                  Add setting
+                </Button>
+                {bindings.length && bindingError(bindings) ? (
+                  <p className="text-xs text-danger">{bindingError(bindings)}</p>
+                ) : null}
+              </fieldset>
+            ) : bindings.length ? (
+              <p className="mt-3 text-sm text-warning" role="status">
+                {targetLabel} can&apos;t receive app settings from your vault.{" "}
+                <button type="button" className="underline" onClick={() => setBindings([])} disabled={busy}>
+                  Remove them
+                </button>{" "}
+                or pick a host that can.
+              </p>
+            ) : null}
             {phase?.step === 3 ? <Working text={phase.text} /> : null}
             {deployErr ? (
               <p className="mt-3 text-sm text-danger" role="alert">
