@@ -210,6 +210,7 @@ from openmw.openvault.vault.route_packs import (
 )
 from openmw.openvault.vault.route_policy import (
     ALL_ROLES,
+    ASK_BUDGET_FIELD,
     BUDGET_ERROR_TYPE,
     COST_UNKNOWN,
     RoutePolicyError,
@@ -4146,6 +4147,7 @@ def create_app(
         ) -> None:
             """One ledger row per request. Never fails the request it describes."""
             keep_hold = False
+            written = False
             try:
                 state_usage.record(
                     UsageEvent(
@@ -4192,6 +4194,7 @@ def create_app(
                         cache_write_tokens=cache_write_tokens,
                     )
                 )
+                written = True
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
                 # A served paid hop whose row is lost has only its hold left to
                 # count against the caps. Keep it for this process lifetime
@@ -4212,8 +4215,14 @@ def create_app(
                 # The row now carries this spend; the in-flight hold must go.
                 if not keep_hold:
                     spend.release()
-                if status >= 400 and spend.route_tier == "escalated" and spend.ask is not None:
-                    # Nothing served: the one escalation for this ask stays unused.
+                if (
+                    (status >= 400 or written)
+                    and spend.route_tier == "escalated"
+                    and spend.ask is not None
+                ):
+                    # Nothing served: the one escalation for this ask stays
+                    # unused. Served and written: the ledger row counts it, so
+                    # process memory holds only escalations still in flight.
                     release_escalation(spend.caller_id, spend.ask.ask_id, spend.route_role)
 
         def _stamped(
@@ -4252,7 +4261,12 @@ def create_app(
             return JSONResponse(status_code=422, content=role_conflict_body(flag))
         if ask_budget_enabled():
             # COST-ROUTER-01: per-ask budget and one retry_heavier per ask.
-            ask_refusal = bind_ask(request.headers, spend, state_usage)
+            ask_refusal = bind_ask(
+                request.headers,
+                spend,
+                state_usage,
+                body_budget=(body.model_extra or {}).get(ASK_BUDGET_FIELD),
+            )
             if ask_refusal is not None:
                 ask_status, ask_body = ask_refusal
                 trace.error_type = str(ask_body["error"]["type"])
@@ -4265,7 +4279,7 @@ def create_app(
 
         payload = body.model_dump(exclude_none=True)
         # local_only and strict stay for the walk, which reads and then drops them.
-        drop_gateway_fields(payload, keep_flags=True)
+        drop_gateway_fields(payload, keep_flags=True, ask_fields=ask_budget_enabled())
         requested_out, _present, _invalid = resolve_requested_budget(payload)
         token_block = spend.check_request_tokens(requested_out)
         if token_block is not None:

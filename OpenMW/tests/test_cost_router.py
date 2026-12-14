@@ -30,6 +30,7 @@ from openmw.openvault.vault.route_policy import (
     POLICY_ENV,
     ROUTE_ROLES,
     AskScope,
+    BudgetBlock,
     ModelPrice,
     SpendCap,
     SpendGuard,
@@ -189,12 +190,14 @@ def _post(
     role: str,
     headers: dict[str, str] | None = None,
     service_id: str = _CALLER,
+    extra: dict[str, Any] | None = None,
 ) -> Any:
     payload = {
         "model": "auto",
         "messages": [{"role": "user", "content": "hello"}],
         "role": role,
         "service_id": service_id,
+        **(extra or {}),
     }
     with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=rec.mock):
         return client.post("/v1/chat/completions", json=payload, headers=headers or {})
@@ -653,3 +656,248 @@ def test_old_route_spend_table_gains_ask_columns(tmp_path: Path) -> None:
     assert {"ask_id", "route_tier"} <= cols
     assert store.ask_spend_usd(service_id="dms", ask_id="") == 0.0
     assert store.ask_summary(since=0.0)["count"] == 0
+
+
+# --- #195 follow-up: body budget, refusal shape, caps, bounded state ---------------
+
+_VOLATILE_HEADERS = {"date", "x-request-id", "x-openvault-request-id", "content-length"}
+
+
+def _exchange(vault: KeyVault, headers: dict[str, str], extra: dict[str, Any] | None) -> Any:
+    rec = _Recorder(_ok(_PAID))
+    resp = _post(_client(vault), rec, "sql_light", headers, extra=extra)
+    assert resp.status_code == 200, resp.text
+    kept = {k: v for k, v in resp.headers.items() if k.lower() not in _VOLATILE_HEADERS}
+    return rec.bodies, resp.json(), kept
+
+
+@pytest.mark.parametrize("flag", [None, "0", "true"])
+def test_flag_off_is_byte_identical(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
+) -> None:
+    if flag is not None:
+        monkeypatch.setenv(ASK_BUDGET_ENV, flag)
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    plain = _exchange(vault, {}, None)
+    asked = _exchange(
+        vault,
+        {
+            "X-OV-Ask-Id": "q-off",
+            "X-OV-Ask-Budget-Usd": "0.0000001",
+            "X-OV-Escalate": "retry_heavier",
+        },
+        None,
+    )
+    assert asked == plain
+    # The body field is not read and not stripped: the upstream body is what it
+    # was before the flag existed.
+    bodies, data, headers = _exchange(vault, {}, {"ask_budget_usd": 0.0000001})
+    assert bodies[0].pop("ask_budget_usd") == 0.0000001
+    assert (bodies, data, headers) == plain
+
+
+def test_body_ask_budget_is_read_and_never_sent_upstream(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    client = _client(vault)
+    rec = _Recorder(_ok(_PAID))
+    ok = _post(client, rec, "sql_light", {"X-OV-Ask-Id": "b-1"}, extra={"ask_budget_usd": 1})
+    assert ok.status_code == 200, ok.text
+    assert "ask_budget_usd" not in rec.bodies[0]
+
+    refused = _Recorder()
+    resp = _post(
+        client, refused, "sql_light", {"X-OV-Ask-Id": "b-2"}, extra={"ask_budget_usd": "1e-7"}
+    )
+    assert resp.status_code == 402, resp.text
+    assert refused.bodies == []
+    assert resp.json()["error"]["type"] == ASK_BUDGET_ERROR_TYPE
+
+
+@pytest.mark.parametrize(
+    ("header", "body", "expected"),
+    [("0.5", 0.0000001, 0.0000001), ("0.0000001", 0.5, 0.0000001)],
+)
+def test_header_and_body_budget_the_smaller_wins(
+    vault: KeyVault,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_on: None,
+    header: str,
+    body: float,
+    expected: float,
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    rec = _Recorder()
+    resp = _post(
+        _client(vault),
+        rec,
+        "sql",
+        {"X-OV-Ask-Id": "b-3", "X-OV-Ask-Budget-Usd": header},
+        extra={"ask_budget_usd": body},
+    )
+    assert resp.status_code == 402, resp.text
+    assert resp.json()["error"]["ask_budget_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("headers", "value", "field"),
+    [
+        ({"X-OV-Ask-Id": "q"}, True, "ask_budget"),
+        ({"X-OV-Ask-Id": "q"}, "nan", "ask_budget"),
+        ({"X-OV-Ask-Id": "q"}, -1, "ask_budget"),
+        ({"X-OV-Ask-Id": "q"}, 101, "ask_budget"),
+        ({"X-OV-Ask-Id": "q"}, [0.1], "ask_budget"),
+        ({}, 0.1, "ask_budget_needs_id"),
+    ],
+)
+def test_bad_body_budget_is_a_typed_422_before_any_upstream_call(
+    vault: KeyVault,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_on: None,
+    headers: dict[str, str],
+    value: Any,
+    field: str,
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    rec = _Recorder()
+    resp = _post(_client(vault), rec, "sql_light", headers, extra={"ask_budget_usd": value})
+    assert resp.status_code == 422, resp.text
+    assert rec.bodies == []
+    err = resp.json()["error"]
+    assert (err["type"], err["field"]) == (ASK_INVALID_TYPE, field)
+
+
+def test_ask_refusal_names_spent_and_budget_like_the_other_402s(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch, ask_usd=0.05)
+    UsageStore().record(
+        UsageEvent(
+            identity="127.0.0.1",
+            tier="local",
+            service_id=_CALLER,
+            est_cost_usd=0.049,
+            ask_id="r-1",
+        )
+    )
+    resp = _post(_client(vault), _Recorder(), "sql", {"X-OV-Ask-Id": "r-1"})
+    assert resp.status_code == 402, resp.text
+    body = resp.json()
+    err = body["error"]
+    assert err["type"] == ASK_BUDGET_ERROR_TYPE
+    assert err["reason"] == "budget_exceeded"
+    assert err["ask_id"] == "r-1"
+    assert err["ask_budget_usd"] == pytest.approx(0.05)
+    assert err["ask_spent_usd"] == pytest.approx(0.049)
+    assert isinstance(err["details"], list) and err["details"]
+    assert body["est_cost_usd"] == 0.0
+    # The same keys as every other cap 402, plus the three ask fields.
+    daily = BudgetBlock(
+        scope="caller", limit_name="daily_usd", limit=1.0, spent=1.0, requested=0.1, cap_id="x"
+    )
+    ask_only = {"ask_id", "ask_budget_usd", "ask_spent_usd"}
+    assert set(err) - {"details"} == set(daily.to_body()["error"]) | ask_only
+    assert set(body) == set(daily.to_body())
+
+
+def test_daily_cap_is_unchanged_by_a_large_ask_budget(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch, caller_cap={"daily_usd": 0.0000001, "ask_usd": 100.0})
+    rec = _Recorder()
+    resp = _post(
+        _client(vault),
+        rec,
+        "sql",
+        {"X-OV-Ask-Id": "d-1", "X-OV-Ask-Budget-Usd": "100"},
+        extra={"ask_budget_usd": 100},
+    )
+    assert resp.status_code == 402, resp.text
+    assert rec.bodies == []
+    err = resp.json()["error"]
+    assert err["type"] == BUDGET_ERROR_TYPE
+    assert err["cap"] == "caller.daily_usd"
+    assert err["cap_detail"]["limit"] == pytest.approx(0.0000001)
+
+
+def _ok_without_usage(model: str) -> MagicMock:
+    resp = _ok(model)
+    data = dict(resp.json.return_value)
+    data.pop("usage")
+    resp.json = MagicMock(return_value=data)
+    return resp
+
+
+def test_a_hop_with_no_usage_counts_its_reserved_estimate_against_the_ask(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    rec = _Recorder(_ok_without_usage(_HEAVY))
+    resp = _post(_client(vault), rec, "sql", {"X-OV-Ask-Id": "e-1"})
+    assert resp.status_code == 200, resp.text
+    spent = UsageStore().ask_spend_usd(service_id=_CALLER, ask_id="e-1")
+    assert spent > 0.0
+    assert _spend_rows()[-1]["est_cost_usd"] == pytest.approx(spent)
+
+
+def test_per_ask_memory_holds_only_in_flight_work(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    from openmw.openvault.vault import route_policy as rp
+
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch, ask_usd=1.0)
+    client = _client(vault)
+    for n in range(5):
+        headers = {"X-OV-Ask-Id": f"m-{n}", "X-OV-Escalate": "retry_heavier"}
+        assert _post(client, _Recorder(_ok(_HEAVY)), "sql_light", headers).status_code == 200
+    assert rp._ESCALATING == {}
+    assert not any(k.startswith("ask:") for k in rp._PENDING)
+    # The ledger, not process memory, keeps the one escalation used up.
+    again = {"X-OV-Ask-Id": "m-0", "X-OV-Escalate": "retry_heavier"}
+    assert _post(client, _Recorder(), "sql_light", again).status_code == 409
+
+
+class _NoEscalations:
+    def ask_escalations(self, *, service_id: str, ask_id: str, role: str) -> int:
+        return 0
+
+
+def test_in_process_escalation_state_has_a_ttl_and_a_size_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openmw.openvault.vault import route_policy as rp
+
+    now = [1000.0]
+    monkeypatch.setattr(rp, "_escalation_clock", lambda: now[0])
+    monkeypatch.setattr(rp, "_ESCALATING_MAX", 3)
+
+    def _bind(ask: str) -> Any:
+        guard = SpendGuard(
+            policy=load_route_policy(),
+            ledger=_AskLedger(),
+            caller_id=_CALLER,
+            route_role="sql_light",
+        )
+        headers = {"X-OV-Ask-Id": ask, "X-OV-Escalate": "retry_heavier"}
+        return rp.bind_ask(headers, guard, _NoEscalations())
+
+    for n in range(5):
+        assert _bind(f"t-{n}") is None
+    assert len(rp._ESCALATING) == 3
+    # Still in flight: a second escalation of the same ask is refused.
+    refused = _bind("t-4")
+    assert refused is not None and refused[0] == 409
+    now[0] += rp.ESCALATION_TTL_S + 1
+    assert _bind("t-new") is None
+    assert list(rp._ESCALATING) == [(_CALLER, "t-new", "sql")]
