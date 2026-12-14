@@ -6,6 +6,7 @@ Wraps ``check_fallback_error`` into the two-axis policy from
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -25,6 +26,7 @@ AttemptClass = Literal[
     "context_overflow",
     "model_unavailable",
     "gateway_body",
+    "output_failed",
     "non_retryable",
 ]
 
@@ -70,6 +72,32 @@ def _is_model_unavailable(status: int, error_text: str | None) -> bool:
     if status in (404, 410):
         return True
     return status in (400, 422) and _body_says_model_unavailable(error_text)
+
+
+#: Groq's ``error.code`` when the model, not the request, failed: it produced a
+#: tool call or a JSON body that did not validate. The body also carries the
+#: model's own text in ``failed_generation``.
+_OUTPUT_FAILED_CODES = frozenset({"tool_use_failed", "json_validate_failed"})
+
+
+def _body_says_output_failed(error_text: str | None) -> bool:
+    """True when a 400 body says the model's output failed, not the caller's request.
+
+    Read from the parsed JSON only. ``failed_generation`` is free model text, so
+    a phrase table run over it could read "rate limit" or "context length" that
+    the model happened to write.
+    """
+    text = str(error_text or "")
+    if "failed_generation" not in text and not any(c in text for c in _OUTPUT_FAILED_CODES):
+        return False
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    err = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(err, dict):
+        return False
+    return err.get("code") in _OUTPUT_FAILED_CODES or "failed_generation" in err
 
 
 def _body_names_field(error_text: str | None, fields: Collection[str]) -> bool:
@@ -140,6 +168,18 @@ def classify_attempt(
             reason="transport_error",
             counts_as_hard_fail=True,
             trip_provider_breaker=True,
+        )
+
+    # Before the phrase tables: the body quotes the model's own output.
+    if status in (400, 422) and _body_says_output_failed(error_text):
+        return AttemptOutcome(
+            attempt_class="output_failed",
+            candidate="eject_for_job",
+            job="continue_chain",
+            cooldown_ms=0,
+            reason="output_failed",
+            counts_as_hard_fail=False,
+            trip_provider_breaker=False,
         )
 
     decision = check_fallback_error(status, error_text, headers=headers)

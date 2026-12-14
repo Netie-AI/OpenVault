@@ -344,3 +344,106 @@ def test_classify_gateway_body_400() -> None:
     )
     assert other.job == "dead"
     assert classify_attempt(400, text).job == "dead"
+
+
+# --- defect 2: route-groq-output-400-kills-walk --------------------------------
+
+#: Groq's published 400 bodies for a model that produced a bad tool call or bad JSON.
+#: ``failed_generation`` is the model's own text, so it may say anything.
+_TOOL_USE_FAILED = {
+    "message": "Failed to call a function. Please adjust your prompt. "
+    "See 'failed_generation' for more details.",
+    "code": "tool_use_failed",
+    "failed_generation": "<function=lookup>{bad json, rate limit exceeded",
+}
+_JSON_VALIDATE_FAILED = {
+    "message": "Failed to generate JSON. Please adjust your prompt. "
+    "See 'failed_generation' for more details.",
+    "code": "json_validate_failed",
+    "failed_generation": '{"a": ',
+}
+
+
+def test_groq_tool_use_failed_moves_to_the_next_hop(vault: KeyVault) -> None:
+    """Before the fix: 400 openvault_non_retryable after groq; google never tried."""
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {}}}]
+    rec = _Recorder(
+        _err400(**_TOOL_USE_FAILED),
+        _ok("gemini-3.1-flash-lite"),
+    )
+    resp = _post(_client(vault), rec, {"role": "tool", "tools": tools})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["provider"] == "google"
+    assert rec.providers == ["groq", "google"]
+
+    from openmw.openvault.route.breaker import get_circuit_breaker
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    assert get_circuit_breaker(groq.id).failure_count == 0
+    fallback = FallbackManager(vault)
+    assert not fallback.key_is_parked(groq.id)
+    assert not fallback.model_is_parked(groq.id, "openai/gpt-oss-20b")
+
+
+def test_groq_json_validate_failed_moves_to_the_next_hop(vault: KeyVault) -> None:
+    _key(vault, "groq")
+    _key(vault, "openrouter")
+    rec = _Recorder(
+        _err400(**_JSON_VALIDATE_FAILED),
+        _ok("nvidia/nemotron-3-ultra-550b-a55b:free"),
+    )
+    resp = _post(
+        _client(vault), rec, {"role": "ontology", "response_format": {"type": "json_object"}}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["provider"] == "openrouter"
+    assert rec.providers == ["groq", "openrouter"]
+
+
+def test_groq_tool_use_failed_on_a_stream_moves_to_the_next_hop(vault: KeyVault) -> None:
+    """The model's own text ("rate limit exceeded") must not park the key either."""
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    sent: list[dict[str, Any]] = []
+    err = json.dumps({"error": {**_TOOL_USE_FAILED, "type": "invalid_request_error"}}).encode()
+    answers = [_StreamResp(400, [], err=err), _StreamResp(200, [_DELTA, _DONE])]
+    status, data, _ = _stream_post(_client(vault), _stream_client(sent, answers), {"role": "tool"})
+    assert status == 200, data
+    assert [b["model"] for b in sent] == ["openai/gpt-oss-20b", "gemini-3.1-flash-lite"]
+    assert not FallbackManager(vault).key_is_parked(groq.id)
+
+
+def test_every_hop_failing_its_output_is_a_502_not_a_400(vault: KeyVault) -> None:
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    groq = _key(vault, "groq")
+    _key(vault, "google")
+    _key(vault, "nvidia")
+    rec = _Recorder(*[_err400(**_TOOL_USE_FAILED) for _ in range(3)])
+    resp = _post(_client(vault), rec, {"role": "tool"})
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["error"]["type"] == "openvault_fallback_exhausted"
+    assert rec.providers == ["groq", "google", "nvidia"]
+    assert "failed_generation" not in resp.text
+    assert "bad json" not in resp.text
+    assert not FallbackManager(vault).key_is_parked(groq.id)
+
+
+def test_classify_output_failed_400() -> None:
+    for err in (_TOOL_USE_FAILED, _JSON_VALIDATE_FAILED):
+        text = json.dumps({"error": {**err, "type": "invalid_request_error"}})
+        outcome = classify_attempt(400, text)
+        assert outcome.attempt_class == "output_failed", err["code"]
+        assert outcome.job == "continue_chain"
+        assert outcome.candidate == "eject_for_job"
+        assert not outcome.counts_as_hard_fail
+        assert not outcome.trip_provider_breaker
+    # A body that carries only failed_generation (no code) is the same failure.
+    bare = json.dumps({"error": {"message": "bad output", "failed_generation": "x"}})
+    assert classify_attempt(400, bare).attempt_class == "output_failed"
+    # Any other 400 is still the caller's request.
+    assert classify_attempt(400, '{"error":{"message":"messages is required"}}').job == "dead"

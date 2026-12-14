@@ -491,7 +491,9 @@ def _on_model_outcome(
                 honor_cooldown=outcome.honor_cooldown,
             )
         return "next_model"
-    if outcome.attempt_class == "model_unavailable":
+    if outcome.attempt_class in ("model_unavailable", "output_failed"):
+        # A dead model, or a model whose tool call or JSON failed to validate:
+        # another model may answer, and the key's health is unchanged.
         return "next_model"
     _apply_candidate_outcome(vault, fallback, cand, outcome, error, error_text=error_text)
     return "next_hop"
