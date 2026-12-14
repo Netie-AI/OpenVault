@@ -2,6 +2,27 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-14 - FreeRoute walk: gateway fields, output 400s, exhaustion status, seal, image holds, per-account quota (Refs #190, part 2)
+
+- Gateway-owned fields are listed once (`GATEWAY_ONLY_FIELDS`: `role`, `service_id`,
+  `schema`, `reading`, `local_only`, `strict`) and never go upstream. A 400/422 that
+  names a field OpenVault wrote into the hop is `gateway_body`: the walk moves on.
+- A Groq 400 `tool_use_failed` / `json_validate_failed` (or a `failed_generation`
+  body) is `output_failed`: next model or hop, key health unchanged.
+- A role walk that serves nothing: 429 `openvault_all_hops_rate_limited` with
+  `Retry-After` when every step was rate limited; 503 `openvault_all_hops_parked` or
+  `openvault_role_no_hops` when no step could be tried. This replaces the 502 that
+  `role: "escalate"` returned under the shipped policy (2026-11 entry below). Other
+  exhausted walks stay 502.
+- A sealed vault answers 403 `openvault_vault_sealed` before any parked or no-keys
+  refusal, and the local hop (no decrypt) still serves.
+- A capped paid hop holds a per-image allowance: `models[*].image_tokens`, else
+  48,169 tokens (gpt-4o-mini high-detail worst case).
+- The daily token limit is per provider account (`account_id`). Keys with no
+  `account_id` keep the provider-wide sum, so nothing changes until accounts are
+  recorded.
+- Caps, keys, bind address and the shipped `route_policy*.json` are unchanged.
+
 ## 2026-12-14 - Anthropic hop translates tools; unmappable shapes and gone models walk on (Refs #230)
 
 - The Messages adapter translates OpenAI `tools`, `tool_choice` (`auto` / `none`),

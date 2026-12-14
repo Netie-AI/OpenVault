@@ -4264,7 +4264,8 @@ def create_app(
             trace.ask_id = spend.ask.ask_id if spend.ask is not None else ""
 
         payload = body.model_dump(exclude_none=True)
-        drop_gateway_fields(payload)
+        # local_only and strict stay for the walk, which reads and then drops them.
+        drop_gateway_fields(payload, keep_flags=True)
         requested_out, _present, _invalid = resolve_requested_budget(payload)
         token_block = spend.check_request_tokens(requested_out)
         if token_block is not None:

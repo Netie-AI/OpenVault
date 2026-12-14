@@ -14,7 +14,49 @@ Contract for Cortex #303/#304 on `POST /v1/chat/completions`. Code:
 | `role` with `strict` (or `X-OpenVault-Strict`) or `local_only` | - | **422** `openvault_role_conflict`, with `conflicts_with`. |
 | `service_id` | string, max 128 | Budget scope for a loopback caller, e.g. `cortex`. An issued `ov_` key is always its own scope (its key id), and this field is ignored for keyed callers. Default: the loopback host. |
 
-Neither `role` nor `service_id` is forwarded upstream.
+Gateway-owned fields never go upstream. The one list is `GATEWAY_ONLY_FIELDS` in
+`OpenMW/openmw/openvault/vault/proxy.py`: `role`, `service_id`, `schema` (a caller's
+schema name; the real schema travels in `response_format`, forwarded unchanged),
+`reading` (the DMS grain reading number), `local_only` and `strict`. Any other
+undeclared top-level field is forwarded as sent.
+
+## How a walk ends (Refs #190)
+
+| Upstream answer | Effect |
+|---|---|
+| 400/422 naming a top-level field OpenVault wrote into that hop (for example `stream_options` on a capped paid stream) | `gateway_body`: the walk moves on. Key health unchanged. |
+| 400 with Groq `error.code` `tool_use_failed` or `json_validate_failed`, or a `failed_generation` field | `output_failed`: the model's tool call or JSON failed, not the request. The next model or hop is tried. Key health unchanged; the model's text is never matched against the rate-limit or context phrase tables. |
+| Any other 400/422 | The caller's request: **400** `openvault_non_retryable`, the walk ends. |
+
+When a role walk serves nothing:
+
+| Case | Response |
+|---|---|
+| Every ladder step was rate limited (a 429, or the model already parked) | **429** `openvault_all_hops_rate_limited`, `Retry-After` and `error.retry_after_s` from the soonest park. |
+| No ladder provider has a usable key, and at least one ladder key is parked | **503** `openvault_all_hops_parked` with `Retry-After` from the soonest key park. |
+| No ladder provider has a usable key (none in the vault, or quota, auth or circuit) | **503** `openvault_role_no_hops`; the message names the ladder providers. |
+| Ladder steps existed but none could be sent (circuit open, no model, a cap below the reasoning floor, an empty opt-in list) | **503** `openvault_role_no_hops`, reasons in `details`. |
+| At least one hop was sent and failed for another reason | **502** `openvault_fallback_exhausted`, as before. |
+
+With `OPENVAULT_EGRESS_PACE=1`, `openvault_role_no_hops` is one of the outcomes the
+gate waits on when a key was busy.
+
+**Sealed vault.** The seal is checked before the parked and no-keys refusals, so a
+sealed vault answers **403** `openvault_vault_sealed` (no `Retry-After`) instead of
+"all hops parked" or "no keys". The local hop (`OPENVAULT_LOCAL_BASE_URL`) needs no
+decrypt and still serves: `local_only: true`, and local-first on a pool walk when its
+probe is up. If the local hop is not on the walk (a role ladder) or does not serve,
+the answer is the 403. A `local_only` request with no local hop configured keeps its
+own `openvault_local_only_unavailable` refusal.
+
+**Daily token limit per provider account.** A provider's catalog
+`daily_token_limit` (groq: 200,000) is an account allowance. Keys that share a
+non-empty `account_id` share one allowance, summed from their own `usage_events`
+rows; when it is spent, only that account's keys are hidden until the reset. A key
+with an empty `account_id` keeps the provider-wide sum (every row of that provider,
+keyless rows included), exactly as before. The same view drives the walk, strict-pin
+reasons, `GET /api/freeroute/status` health, and `GET /api/keys/{id}/health`. Until
+an operator records `account_id` on pooled keys, routing is unchanged.
 
 ## Response stamps
 
@@ -249,6 +291,14 @@ Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two colum
   in-flight holds in this process, plus this hop's worst case (prompt estimate
   plus the output budget actually sent, once per completion). Windows are UTC
   day and UTC month.
+- Images: each image part (`image_url`, `input_image`, `image`) adds the model's
+  per-image allowance to that worst case. The allowance is
+  `models[*].image_tokens` (a positive integer) when the policy names one, else
+  `DEFAULT_IMAGE_TOKENS` = 48,169: OpenAI's gpt-4o-mini at high detail, 2,833 base
+  tokens plus 8 tiles of 5,667, the largest published per-image count we know of.
+  A character count of an image part (about 26 tokens for a URL) let concurrent
+  vision requests overshoot a hard cap several times over (Refs #190). Free hops
+  hold nothing, images or not. The ledger still records the measured usage.
 - Completions: a capped paid hop reserves `n` times `best_of` completions
   (each defaults to 1). Each must be a whole number from 1 to 128. Anything
   else (a string, float, bool, zero, negative, over 128) cannot be bounded, so
@@ -286,8 +336,8 @@ the `models` price table, and a cap.
 
 **Shipped default.** No role list names Anthropic, no `anthropic/*` or `claude-*`
 entry is in `route_policy.json`, and `escalate` is an accepted role whose shipped
-list is empty. `role: "escalate"` with the shipped policy returns **502**
-`openvault_fallback_exhausted` with `details` containing `role escalate: the route
+list is empty. `role: "escalate"` with the shipped policy returns **503**
+`openvault_role_no_hops` with `details` containing `role escalate: the route
 policy lists no hops for it (opt-in tier is off)`. No upstream call is made.
 
 **Turning it on takes all four of these.** Remove any one and nothing is sent to

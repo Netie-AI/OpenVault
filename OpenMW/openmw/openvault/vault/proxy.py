@@ -21,7 +21,9 @@ from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
 from openmw.openvault.vault.budget import (
+    IMAGE_PART_TYPES,
     BudgetDecision,
+    count_image_parts,
     estimate_tokens_for_body,
     prepare_hop_body,
     resolve_requested_budget,
@@ -59,7 +61,7 @@ from openmw.openvault.vault.providers import (
     models_for,
     resolve_model,
 )
-from openmw.openvault.vault.quota import iso_utc, quota_blocks, quota_retry_after_s
+from openmw.openvault.vault.quota import iso_utc, key_quota_blocks, quota_retry_after_s
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
 from openmw.openvault.vault.route_policy import (
     BudgetBlock,
@@ -184,7 +186,7 @@ def _is_multimodal(body: dict[str, Any]) -> bool:
         if not isinstance(content, list):
             continue
         for part in content:
-            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+            if isinstance(part, dict) and part.get("type") in IMAGE_PART_TYPES:
                 return True
     return False
 
@@ -491,7 +493,9 @@ def _on_model_outcome(
                 honor_cooldown=outcome.honor_cooldown,
             )
         return "next_model"
-    if outcome.attempt_class == "model_unavailable":
+    if outcome.attempt_class in ("model_unavailable", "output_failed"):
+        # A dead model, or a model whose tool call or JSON failed to validate:
+        # another model may answer, and the key's health is unchanged.
         return "next_model"
     _apply_candidate_outcome(vault, fallback, cand, outcome, error, error_text=error_text)
     return "next_hop"
@@ -523,19 +527,57 @@ def _park_key_if_every_model_limited(
     )
 
 
-#: Top-level request fields OpenVault reads or a caller uses as a label, and no
-#: upstream chat API defines. ``schema`` is a caller's name for its response schema
-#: (DMS sends ``"schema": "QualifierVerifyReply"`` next to ``response_format``). A
-#: strict OpenAI-compatible upstream (NVIDIA) answers an unknown top-level field with
-#: HTTP 400, and a 400 ends the walk, so it must not leave the gateway. The real JSON
-#: schema travels in ``response_format`` and is forwarded unchanged.
-GATEWAY_ONLY_FIELDS: tuple[str, ...] = ("role", "service_id", "schema")
+#: Request flags the walk reads (``pop_local_only``, ``pop_strict``) and then drops.
+GATEWAY_FLAG_FIELDS: tuple[str, ...] = ("local_only", "strict")
+
+#: Every top-level request field the gateway owns. No upstream chat API defines
+#: them, and a strict OpenAI-compatible upstream (Groq, Google, NVIDIA) answers an
+#: unknown top-level property with HTTP 400, so none of them may leave the gateway.
+#:
+#: * ``role``, ``service_id``: the route role and the caller id; both arrive on the
+#:   SpendGuard.
+#: * ``schema``: a caller's name for its response schema (DMS sends
+#:   ``"schema": "GrainReading"`` next to ``response_format``). The real JSON schema
+#:   travels in ``response_format`` and is forwarded unchanged.
+#: * ``reading``: the DMS grain reading number (dms grain_ai.py). A client-side
+#:   label, never a model parameter.
+#: * ``local_only``, ``strict``: the walk flags above.
+#:
+#: Any other undeclared field still goes upstream as sent (``ChatBody`` is
+#: ``extra="allow"`` on purpose). Add a field here only when the gateway owns it.
+GATEWAY_ONLY_FIELDS: tuple[str, ...] = (
+    "role",
+    "service_id",
+    "schema",
+    "reading",
+    *GATEWAY_FLAG_FIELDS,
+)
 
 
-def drop_gateway_fields(body: dict[str, Any]) -> None:
-    """Remove gateway-only fields in place before any upstream call."""
+def drop_gateway_fields(body: dict[str, Any], *, keep_flags: bool = False) -> None:
+    """Remove gateway-only fields in place before any upstream call.
+
+    ``keep_flags`` leaves ``local_only`` and ``strict`` for the walk to read.
+    """
     for name in GATEWAY_ONLY_FIELDS:
+        if keep_flags and name in GATEWAY_FLAG_FIELDS:
+            continue
         body.pop(name, None)
+
+
+def _gateway_written_fields(caller: dict[str, Any], hop_body: dict[str, Any]) -> tuple[str, ...]:
+    """Top-level fields OpenVault wrote into this hop that the caller did not send as-is.
+
+    ``model`` is left out: an upstream answer about the model is classified as a
+    dead model already, and the word is in too many unrelated error bodies.
+    """
+    return tuple(
+        sorted(
+            name
+            for name, value in hop_body.items()
+            if name != "model" and (name not in caller or caller[name] != value)
+        )
+    )
 
 
 def _non_retryable(
@@ -940,7 +982,7 @@ def _why_pin_blocked(
                 record.provider,
             )
             continue
-        if quota_blocks(record.provider, vault.db_path):
+        if key_quota_blocks(vault, record):
             saw_quota = True
             quota_retry = quota_retry_after_s(record.provider)
             if quota_retry is not None:
@@ -1112,6 +1154,7 @@ def _admit_hop(
         prompt_tokens=prompt_tokens,
         max_output=reserved,
         completions=requested_completions(hop_body),
+        images=count_image_parts(hop_body),
     )
     # Only a hop that took a hold is bounded. A free hop goes upstream exactly
     # as the caller sent it. A paid hop with no cap is refused in admit and
@@ -1222,12 +1265,27 @@ class _Walk:
     local_only: bool
     strict_pin: str | None
     pin_fail: _PinFail | None
+    #: The vault is sealed, so only the local hop (no decrypt) is on this walk.
+    sealed: bool = False
 
 
 def _note_early(trace: HopTrace, early: tuple[int, dict[str, Any]]) -> None:
     err = early[1].get("error")
     if isinstance(err, dict) and err.get("type"):
         trace.error_type = str(err["type"])
+
+
+def _sealed_walk(trace: HopTrace, path: str, *, local_only: bool) -> _Walk:
+    log.warning("freeroute_refused", reason="vault_sealed", path=path)
+    trace.error_type = "openvault_vault_sealed"
+    trace.retry_after_s = None
+    return _Walk(
+        candidates=[],
+        early=_sealed_refusal(),
+        local_only=local_only,
+        strict_pin=None,
+        pin_fail=None,
+    )
 
 
 def _open_walk(
@@ -1249,9 +1307,22 @@ def _open_walk(
     strict = pop_strict(work)
     # Gateway fields. The role arrives on the SpendGuard; none goes upstream.
     drop_gateway_fields(work)
+    # The seal first: a sealed vault must not answer "all hops parked" (a wait
+    # that ends in 403) or "no keys" (a hunt for keys instead of an unseal).
+    sealed = vault.seal.is_sealed
     candidates, early = _collect_candidates(
         vault, fallback, work, tenant=tenant, local_only=local_only
     )
+    if sealed:
+        # The local hop uses a placeholder secret and decrypts nothing, so it
+        # still serves. Every vault hop needs a decrypt and is dropped.
+        candidates = [cand for cand in candidates if cand.served_local]
+        if candidates:
+            early = None
+        elif not (local_only and early is not None):
+            # A local_only refusal (local hop not configured) stays as it is:
+            # the seal is not why that request cannot be served.
+            return _sealed_walk(trace, path, local_only=local_only)
     if early is not None:
         status, body, retry = early
         if retry is not None:
@@ -1265,13 +1336,6 @@ def _open_walk(
             strict_pin=None,
             pin_fail=None,
         )
-    if vault.seal.is_sealed:
-        log.warning("freeroute_refused", reason="vault_sealed", path=path)
-        trace.error_type = "openvault_vault_sealed"
-        sealed = _sealed_refusal()
-        return _Walk(
-            candidates=[], early=sealed, local_only=local_only, strict_pin=None, pin_fail=None
-        )
     if not strict:
         return _Walk(
             candidates=candidates,
@@ -1279,6 +1343,7 @@ def _open_walk(
             local_only=local_only,
             strict_pin=None,
             pin_fail=None,
+            sealed=sealed,
         )
     raw_model = work.get("model")
     pin = raw_model.strip() if isinstance(raw_model, str) else ""
@@ -1287,6 +1352,8 @@ def _open_walk(
         vault, fallback, candidates, pin, multimodal=multimodal
     )
     if refusal is not None:
+        if sealed:
+            return _sealed_walk(trace, path, local_only=local_only)
         trace.error_type = PIN_UNAVAILABLE
         trace.retry_after_s = retry
         return _Walk(
@@ -1302,6 +1369,7 @@ def _open_walk(
         local_only=local_only,
         strict_pin=pin,
         pin_fail=_PinFail(),
+        sealed=sealed,
     )
 
 
@@ -1461,6 +1529,123 @@ def _note_budget_skip(
     )
 
 
+#: Every role-ladder step ended rate limited: a 429, or the model already parked.
+ALL_HOPS_RATE_LIMITED = "openvault_all_hops_rate_limited"
+#: A role ladder that had no step to try, or whose steps were all skipped.
+ROLE_NO_HOPS = "openvault_role_no_hops"
+_ALL_HOPS_PARKED = "openvault_all_hops_parked"
+
+
+@dataclass
+class _LadderTally:
+    """How each role-ladder step ended in one pass. Read only for a role walk."""
+
+    steps: int = 0
+    sent: int = 0
+    limited: int = 0
+    retries: list[int] | None = None
+
+    def note_step(
+        self,
+        fallback: FallbackManager,
+        cand: ProxyCandidate,
+        models: tuple[str, ...],
+        *,
+        sent_any: bool,
+        limited: int,
+        already_parked: int,
+        leave_hop: bool,
+    ) -> None:
+        """Count one step that reached its model loop."""
+        if sent_any:
+            self.sent += 1
+        if leave_hop or not models or limited + already_parked != len(models):
+            return
+        self.limited += 1
+        if self.retries is None:
+            self.retries = []
+        if cand.served_local:
+            return
+        for model in models:
+            retry = fallback.park_retry_after_s(cand.key_id, model)
+            if retry is not None:
+                self.retries.append(retry)
+
+
+def _ladder_providers(spend: SpendGuard) -> list[str]:
+    role = spend.route_role
+    if role is None:
+        return []
+    seen: list[str] = []
+    for hop in spend.policy.hops_for(role):
+        if hop.provider not in seen:
+            seen.append(hop.provider)
+    return seen
+
+
+def _ladder_exhausted(
+    trace: HopTrace,
+    vault: KeyVault,
+    fallback: FallbackManager,
+    spend: SpendGuard | None,
+    tally: _LadderTally,
+    errors: list[str],
+) -> tuple[int, dict[str, Any]] | None:
+    """Say why a role ladder served nothing, when it is not a plain 502.
+
+    * Every step rate limited: 429 with ``Retry-After`` from the soonest park,
+      so a caller can back off instead of retrying into the same limits.
+    * No step at all: no ladder provider had a usable key. A 503 that names the
+      ladder, with the soonest key park as ``Retry-After`` when one is parked.
+    * Steps, but none sent (circuit open, no secret, no model): a 503 that says
+      no hop was tried.
+
+    None keeps the generic 502: at least one hop was tried and failed for a
+    reason other than a rate limit.
+    """
+    if spend is None or spend.route_role is None:
+        return None
+    role = spend.route_role
+    if tally.steps and tally.limited == tally.steps:
+        retry = min(tally.retries) if tally.retries else 1
+        trace.error_type = ALL_HOPS_RATE_LIMITED
+        trace.retry_after_s = retry
+        return 429, {
+            "error": {
+                "message": f"every hop on role {role} is rate limited; retry in {retry}s",
+                "type": ALL_HOPS_RATE_LIMITED,
+                "retry_after_s": retry,
+                "details": errors,
+            }
+        }
+    if tally.steps and tally.sent:
+        return None
+    providers = _ladder_providers(spend)
+    named = ", ".join(providers) or "none"
+    if not tally.steps:
+        keyed = [
+            r for r in vault.pooled_ordered() if r.provider in providers and r.custody == "pooled"
+        ]
+        until = fallback.soonest_key_park_until([r.id for r in keyed])
+        if until is not None:
+            trace.error_type = _ALL_HOPS_PARKED
+            trace.retry_after_s = max(1, math.ceil(until - time.time()))
+            body = _all_hops_parked_body(until)
+            body["error"]["details"] = errors
+            return 503, body
+        have = {r.provider for r in keyed}
+        for provider in providers:
+            if provider in have:
+                errors.append(f"{provider}: no usable key (quota, auth or circuit)")
+            else:
+                errors.append(f"{provider}: no pooled key in the vault")
+        message = f"no usable key for any provider on role {role} ({named})"
+    else:
+        message = f"no hop on role {role} ({named}) could be tried"
+    trace.error_type = ROLE_NO_HOPS
+    return 503, {"error": {"message": message, "type": ROLE_NO_HOPS, "details": errors}}
+
+
 async def chat_completions(
     vault: KeyVault,
     fallback: FallbackManager,
@@ -1549,6 +1734,7 @@ async def _chat_completions_pass(
     considered = 0
     anthropic_skips: list[tuple[int, dict[str, Any]]] = []
     local_fail_reason = REASON_UNREACHABLE
+    tally = _LadderTally()
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         probe: _ProbeHold | None = None
@@ -1773,6 +1959,7 @@ async def _chat_completions_pass(
                         status_code,
                         body_text if status_code >= 400 else None,
                         headers=dict(resp.headers),
+                        gateway_fields=_gateway_written_fields(work, hop_body),
                     )
                     _ledger_attempt(
                         vault,
@@ -1843,6 +2030,15 @@ async def _chat_completions_pass(
                     leave_hop = True
                     break
 
+                tally.note_step(
+                    fallback,
+                    cand,
+                    models,
+                    sent_any=sent_any,
+                    limited=limited,
+                    already_parked=already_parked,
+                    leave_hop=leave_hop,
+                )
                 if (
                     not sent_any
                     and context_skips
@@ -1872,6 +2068,11 @@ async def _chat_completions_pass(
     if local_only:
         trace.error_type = "openvault_local_only_unavailable"
         return local_only_refusal(local_fail_reason)
+    if walk.sealed:
+        # Only the local hop could run, and it did not serve. Every other hop
+        # needs a decrypt, so the honest answer is the seal.
+        trace.error_type = "openvault_vault_sealed"
+        return _sealed_refusal()
 
     if context_blocked and context_blocked == considered:
         # Every candidate was refused for size and nothing was spent. Saying
@@ -1892,6 +2093,11 @@ async def _chat_completions_pass(
 
     if strict_pin is not None and pin_fail is not None:
         return _finish_pin(trace, strict_pin, pin_fail)
+
+    tally.steps = considered
+    exhausted = _ladder_exhausted(trace, vault, fallback, spend, tally, errors)
+    if exhausted is not None:
+        return exhausted
 
     trace.error_type = "openvault_fallback_exhausted"
     return 502, {
@@ -1982,6 +2188,7 @@ async def _prepare_chat_stream_pass(
     considered = 0
     anthropic_stream_skips = 0
     local_fail_reason = REASON_UNREACHABLE
+    tally = _LadderTally()
     client = httpx.AsyncClient(timeout=timeout_s)
 
     async def _close_client() -> None:
@@ -2184,7 +2391,10 @@ async def _prepare_chat_stream_pass(
                     # the status and the short reason code.
                     body_text = err_bytes.decode("utf-8", errors="replace")
                     outcome = classify_attempt(
-                        resp.status_code, body_text, headers=dict(resp.headers)
+                        resp.status_code,
+                        body_text,
+                        headers=dict(resp.headers),
+                        gateway_fields=_gateway_written_fields(payload, hop_payload),
                     )
                     _ledger_attempt(
                         vault,
@@ -2330,6 +2540,15 @@ async def _prepare_chat_stream_pass(
                     body_iter, gate.hand_off(), on_close=_close_unread
                 )
 
+            tally.note_step(
+                fallback,
+                cand,
+                models,
+                sent_any=sent_any,
+                limited=limited,
+                already_parked=already_parked,
+                leave_hop=leave_hop,
+            )
             if (
                 not sent_any
                 and context_skips
@@ -2363,6 +2582,11 @@ async def _prepare_chat_stream_pass(
     if local_only:
         trace.error_type = "openvault_local_only_unavailable"
         return local_only_refusal(local_fail_reason)
+    if walk.sealed:
+        # Only the local hop could run, and it did not serve. Every other hop
+        # needs a decrypt, so the honest answer is the seal.
+        trace.error_type = "openvault_vault_sealed"
+        return _sealed_refusal()
     if context_blocked and context_blocked == considered:
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
@@ -2383,6 +2607,11 @@ async def _prepare_chat_stream_pass(
 
     if strict_pin is not None and pin_fail is not None:
         return _finish_pin(trace, strict_pin, pin_fail)
+
+    tally.steps = considered
+    exhausted = _ladder_exhausted(trace, vault, fallback, spend, tally, errors)
+    if exhausted is not None:
+        return exhausted
 
     trace.error_type = "openvault_fallback_exhausted"
     return 502, {

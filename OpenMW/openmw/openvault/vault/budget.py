@@ -159,6 +159,23 @@ def estimate_tokens_for_body(body: dict[str, Any]) -> int:
     return max(1, math.ceil(chars / _CHARS_PER_TOKEN))
 
 
+#: Content part types that carry an image (OpenAI chat and Responses shapes).
+IMAGE_PART_TYPES = frozenset({"image_url", "input_image", "image"})
+
+
+def count_image_parts(body: dict[str, Any]) -> int:
+    """Image parts across every message. The spend hold prices each one."""
+    count = 0
+    for message in body.get("messages") or ():
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in IMAGE_PART_TYPES:
+                count += 1
+    return count
+
+
 def _valid_positive_int(value: Any) -> int | None:
     """Truncate first, then test. ``0.5`` is not a budget of zero — it is invalid.
 
@@ -293,9 +310,11 @@ def prepare_hop_body(
 
 
 __all__ = [
+    "IMAGE_PART_TYPES",
     "BudgetDecision",
     "configured_ceiling",
     "context_window_for",
+    "count_image_parts",
     "estimate_tokens_for_body",
     "prepare_hop_body",
 ]

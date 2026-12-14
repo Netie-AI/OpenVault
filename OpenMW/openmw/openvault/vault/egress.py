@@ -57,7 +57,9 @@ ALL_HOPS_BUSY = "openvault_all_hops_busy"
 #: daily reset; the existing park handles that.
 MAX_RETRY_HINT_S = 3600.0
 #: Walk outcomes a busy key could still turn into a served answer.
-_WAITABLE_ERRORS = frozenset({"openvault_fallback_exhausted", "pin_unavailable"})
+_WAITABLE_ERRORS = frozenset(
+    {"openvault_fallback_exhausted", "pin_unavailable", "openvault_role_no_hops"}
+)
 #: Added to every pace window at admit. Covers jitter between the stamp at
 #: hand-off and the arrival the provider counts. Measured in-process at
 #: 0.1-0.9 ms; 50 ms leaves room for a loaded runner and costs 0.08% of a
