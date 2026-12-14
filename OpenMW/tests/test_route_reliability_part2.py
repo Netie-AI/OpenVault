@@ -857,3 +857,123 @@ def test_image_tokens_must_be_a_positive_integer(
     )
     with pytest.raises(RoutePolicyError):
         load_route_policy()
+
+
+# --- defect 6: route-quota-provider-wide-vs-per-key ----------------------------
+
+_GROQ_LIMIT = 200_000
+
+
+def _spent(vault: KeyVault, provider: str, tokens: int, key_id: str = "") -> None:
+    from openmw.openvault.vault.usage_store import UsageEvent, UsageStore
+
+    UsageStore(db_path=vault.db_path).record(
+        UsageEvent(
+            identity="local",
+            tier="free",
+            provider=provider,
+            vault_key_id=key_id,
+            total_tokens=tokens,
+            status=200,
+        )
+    )
+
+
+def _available_ids(vault: KeyVault) -> set[str]:
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    return {r.id for r in FallbackManager(vault).ordered_candidates()}
+
+
+def test_groq_catalog_limit_is_the_one_these_tests_assume() -> None:
+    from openmw.openvault.vault.providers import get_provider
+
+    spec = get_provider("groq")
+    assert spec is not None and spec.daily_token_limit == _GROQ_LIMIT
+
+
+def test_two_accounts_each_keep_their_own_daily_limit(vault: KeyVault) -> None:
+    """Before the fix both keys were hidden: the provider-wide sum hit 200,000."""
+    a = _key(vault, "groq", 0, account_id="groq-acct-a")
+    b = _key(vault, "groq", 1, account_id="groq-acct-b")
+    _spent(vault, "groq", 100_000, a.id)
+    _spent(vault, "groq", 100_000, b.id)
+    assert {a.id, b.id} <= _available_ids(vault)
+
+
+def test_an_exhausted_account_hides_only_its_own_keys(vault: KeyVault) -> None:
+    a1 = _key(vault, "groq", 0, account_id="groq-acct-a")
+    a2 = _key(vault, "groq", 1, account_id="groq-acct-a")
+    b = _key(vault, "groq", 2, account_id="groq-acct-b")
+    # Account a spent its limit across two keys; neither key alone did.
+    _spent(vault, "groq", 120_000, a1.id)
+    _spent(vault, "groq", 80_000, a2.id)
+    available = _available_ids(vault)
+    assert a1.id not in available
+    assert a2.id not in available
+    assert b.id in available
+
+    rec = _Recorder(_ok("qwen/qwen3.8-27b"))
+    resp = _post(_client(vault), rec, {"role": "sql"})
+    assert resp.status_code == 200, resp.text
+    assert rec.providers == ["groq"]
+
+    from openmw.openvault.vault.fallback import FallbackManager
+
+    hops = {h["key_id"]: h for h in FallbackManager(vault).status().hops}
+    assert hops[a1.id]["health"] == "quota_exhausted"
+    assert hops[b.id]["health"] == "ok"
+
+    client = _client(vault)
+    assert client.get(f"/api/keys/{a2.id}/health").json()["current_status"] == "quota_exhausted"
+    assert client.get(f"/api/keys/{b.id}/health").json()["current_status"] == "ok"
+
+
+def test_keys_with_no_account_keep_the_provider_wide_limit(vault: KeyVault) -> None:
+    """Today's 52 pooled keys: nothing changes until accounts are recorded."""
+    a = _key(vault, "groq", 0)
+    b = _key(vault, "groq", 1, account_id="")
+    _spent(vault, "groq", 100_000, a.id)
+    _spent(vault, "groq", 100_000, b.id)
+    available = _available_ids(vault)
+    assert a.id not in available
+    assert b.id not in available
+
+
+def test_a_key_with_no_account_still_counts_keyless_rows(vault: KeyVault) -> None:
+    a = _key(vault, "groq", 0)
+    _spent(vault, "groq", _GROQ_LIMIT)  # no vault_key_id, as test_persisted_parks writes
+    assert a.id not in _available_ids(vault)
+
+
+def test_an_account_key_is_not_hidden_by_keyless_rows(vault: KeyVault) -> None:
+    """A keyless row cannot be pinned to an account, so it gates only no-account keys."""
+    a = _key(vault, "groq", 0, account_id="groq-acct-a")
+    legacy = _key(vault, "groq", 1)
+    _spent(vault, "groq", _GROQ_LIMIT)
+    available = _available_ids(vault)
+    assert a.id in available
+    assert legacy.id not in available
+
+
+def test_strict_pin_is_served_by_the_account_that_has_quota(vault: KeyVault) -> None:
+    """Before the fix: 503 pin_unavailable quota_exhausted, though account b had quota."""
+    from openmw.openvault.vault.fallback import FallbackManager
+    from openmw.openvault.vault.proxy import _why_pin_blocked
+
+    a = _key(vault, "groq", 0, account_id="groq-acct-a")
+    b = _key(vault, "groq", 1, account_id="groq-acct-b")
+    _spent(vault, "groq", _GROQ_LIMIT, a.id)
+    rec = _Recorder(_ok("openai/gpt-oss-120b"))
+    resp = _post(_client(vault), rec, {"model": "openai/gpt-oss-120b", "strict": True})
+    assert resp.status_code == 200, resp.text
+    assert rec.providers == ["groq"]
+
+    # With b's circuit open the pin cannot serve. The reason names the quota
+    # of the exhausted account a, and b is reported as a circuit, not quota.
+    from openmw.openvault.route.breaker import get_circuit_breaker
+
+    for _ in range(5):
+        get_circuit_breaker(b.id).record_failure(status=500)
+    block = _why_pin_blocked(vault, FallbackManager(vault), "openai/gpt-oss-120b", multimodal=False)
+    assert block.reason == "quota_exhausted"

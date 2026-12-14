@@ -49,6 +49,15 @@ probe is up. If the local hop is not on the walk (a role ladder) or does not ser
 the answer is the 403. A `local_only` request with no local hop configured keeps its
 own `openvault_local_only_unavailable` refusal.
 
+**Daily token limit per provider account.** A provider's catalog
+`daily_token_limit` (groq: 200,000) is an account allowance. Keys that share a
+non-empty `account_id` share one allowance, summed from their own `usage_events`
+rows; when it is spent, only that account's keys are hidden until the reset. A key
+with an empty `account_id` keeps the provider-wide sum (every row of that provider,
+keyless rows included), exactly as before. The same view drives the walk, strict-pin
+reasons, `GET /api/freeroute/status` health, and `GET /api/keys/{id}/health`. Until
+an operator records `account_id` on pooled keys, routing is unchanged.
+
 ## Response stamps
 
 Every JSON response from the gateway carries these top-level fields. That

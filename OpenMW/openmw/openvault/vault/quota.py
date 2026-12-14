@@ -3,6 +3,11 @@
 The limit and the reset zone live on ``ProviderSpec``. This module does not
 hard-code a provider id or a token number. ``usage_events`` is read only;
 this module does not change its schema.
+
+The limit belongs to a provider account (OpenVault#190). Keys that share a
+non-empty ``account_id`` share one allowance, counted from their own rows. A
+key with an empty ``account_id`` cannot be told apart from the others, so it
+keeps the provider-wide sum: every row of that provider, keyless rows too.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import structlog
 
 from openmw.openvault.vault.providers import get_provider
+from openmw.openvault.vault.store import KeyRecord, KeyVault
 
 log = structlog.get_logger()
 
@@ -120,14 +126,50 @@ def _tokens_since(db_path: Path, provider: str, since: float) -> int:
         conn.close()
 
 
-def quota_view(provider: str, db_path: Path, *, now: float | None = None) -> QuotaView:
-    """``ok`` under the catalog ceiling, ``quota_exhausted`` once it is spent."""
+def _tokens_for_keys(db_path: Path, provider: str, key_ids: tuple[str, ...], since: float) -> int:
+    """Successful tokens of these vault keys since ``since``. One query."""
+    if not key_ids or not db_path.is_file():
+        return 0
+    marks = ",".join("?" for _ in key_ids)
+    try:
+        with contextlib.closing(_connect(db_path)) as conn, conn:
+            found = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='usage_events'"
+            ).fetchone()
+            if found is None:
+                return 0
+            row = conn.execute(
+                "SELECT COALESCE(SUM(total_tokens), 0) FROM usage_events "
+                f"WHERE provider=? AND vault_key_id IN ({marks}) AND created_at>=? "
+                "AND status>=200 AND status<300",
+                (provider, *key_ids, float(since)),
+            ).fetchone()
+            return int(row[0] if row is not None else 0)
+    except sqlite3.Error:
+        return 0
+
+
+def quota_view(
+    provider: str,
+    db_path: Path,
+    *,
+    now: float | None = None,
+    key_ids: tuple[str, ...] | None = None,
+) -> QuotaView:
+    """``ok`` under the catalog ceiling, ``quota_exhausted`` once it is spent.
+
+    ``key_ids`` None sums every row of the provider (today's provider-wide
+    view). A tuple sums only those keys' rows: one provider account.
+    """
     spec = get_provider(provider)
     if spec is None or spec.daily_token_limit is None or spec.daily_token_limit <= 0:
         return QuotaView("ok", 0, None, None)
     tz_name = spec.quota_reset_tz or "UTC"
     start, nxt = window_bounds(tz_name, now)
-    used = _tokens_since(db_path, provider, start)
+    if key_ids is None:
+        used = _tokens_since(db_path, provider, start)
+    else:
+        used = _tokens_for_keys(db_path, provider, key_ids, start)
     reset_at = iso_utc(nxt)
     if used >= spec.daily_token_limit:
         return QuotaView("quota_exhausted", used, spec.daily_token_limit, reset_at)
@@ -136,6 +178,40 @@ def quota_view(provider: str, db_path: Path, *, now: float | None = None) -> Quo
 
 def quota_blocks(provider: str, db_path: Path) -> bool:
     return quota_view(provider, db_path).status != "ok"
+
+
+def account_of(record: KeyRecord) -> str:
+    """The provider account a key belongs to, or "" when none is recorded."""
+    return (record.account_id or "").strip()
+
+
+def account_key_ids(vault: KeyVault, record: KeyRecord) -> tuple[str, ...] | None:
+    """Every key of this provider account, or None for a key with no account.
+
+    Disabled and tenant keys of the account are included: what they spent
+    today came out of the same allowance.
+    """
+    account = account_of(record)
+    if not account:
+        return None
+    return tuple(
+        sorted(
+            other.id
+            for other in vault.list_keys()
+            if other.provider == record.provider and account_of(other) == account
+        )
+    )
+
+
+def key_quota_view(vault: KeyVault, record: KeyRecord, *, now: float | None = None) -> QuotaView:
+    """The daily allowance this key draws on: its account's, else the provider's."""
+    return quota_view(
+        record.provider, vault.db_path, now=now, key_ids=account_key_ids(vault, record)
+    )
+
+
+def key_quota_blocks(vault: KeyVault, record: KeyRecord) -> bool:
+    return key_quota_view(vault, record).status != "ok"
 
 
 def quota_window(provider: str, now: float | None = None) -> tuple[float, float, int | None]:

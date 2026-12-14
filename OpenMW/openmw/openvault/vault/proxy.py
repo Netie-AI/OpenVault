@@ -61,7 +61,7 @@ from openmw.openvault.vault.providers import (
     models_for,
     resolve_model,
 )
-from openmw.openvault.vault.quota import iso_utc, quota_blocks, quota_retry_after_s
+from openmw.openvault.vault.quota import iso_utc, key_quota_blocks, quota_retry_after_s
 from openmw.openvault.vault.ratelimit import DEFAULT_MAX_OUTPUT_TOKENS
 from openmw.openvault.vault.route_policy import (
     BudgetBlock,
@@ -982,7 +982,7 @@ def _why_pin_blocked(
                 record.provider,
             )
             continue
-        if quota_blocks(record.provider, vault.db_path):
+        if key_quota_blocks(vault, record):
             saw_quota = True
             quota_retry = quota_retry_after_s(record.provider)
             if quota_retry is not None:
