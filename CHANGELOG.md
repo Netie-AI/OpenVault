@@ -2,6 +2,21 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-14 - Anthropic hop translates tools; unmappable shapes and gone models walk on (Refs #230)
+
+- The Messages adapter translates OpenAI `tools`, `tool_choice` (`auto` / `none`),
+  `parallel_tool_calls: false`, assistant `tool_calls` and `role: tool` results, and
+  maps a `tool_use` reply back to `message.tool_calls`. A forced `tool_choice`,
+  legacy `functions`, and `n > 1` are still not mapped.
+- A request the adapter cannot map no longer ends the walk with a 400. The anthropic
+  hop is skipped before any hold or key use, named in `details` as
+  `<label>: unsupported (<reason>)`, and the next hop runs. Only an anthropic-only
+  walk returns the typed 400 `openvault_anthropic_unsupported`. This replaces the
+  2026-11 "typed 400 for tools or `n > 1`" rule below.
+- HTTP 410 (retired model) is `model_unavailable` like 404: ejected for the request,
+  recorded in `details`, next hop. Before, it was `openvault_non_retryable`.
+- Caps, keys, bind address and shipped `route_policy*.json` are unchanged.
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.

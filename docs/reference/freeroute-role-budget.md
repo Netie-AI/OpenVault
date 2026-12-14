@@ -345,12 +345,22 @@ Behaviour that differs from the OpenAI-compatible hops:
   (`POST https://api.anthropic.com/v1/messages`, `x-api-key`). The URL is fixed: the key
   is never sent to a `base_url` stored on a vault record. Errors are mapped so the
   existing walk classifies them (529 becomes a retryable 503).
-- **Typed 400 `openvault_anthropic_unsupported`** for a non-streaming request with
-  tools or functions, or `n > 1`, when it reaches an anthropic hop. It is returned
-  before a spend hold is taken and before the key is used. An image request skips the
-  hop (no vision model is catalogued) and the walk moves on. `stream: true` also skips
-  the hop and the walk moves on; only a walk with no other hop returns the 400 (see
-  Anthropic opt-in above). `temperature` and `top_p` are not forwarded.
+- **Tools (Refs #230).** OpenAI `tools` (`type: function`) are translated to Anthropic
+  `tools`; `tool_choice` `auto` / `none` and `parallel_tool_calls: false` map; assistant
+  `tool_calls` and `role: tool` results map both ways, and a `tool_use` reply comes back
+  as `message.tool_calls` with `finish_reason: tool_calls`.
+- **Unmappable shapes skip the hop.** A forced `tool_choice` (`required` or a named
+  function), legacy `functions` / `function_call`, a non-function tool type, tool
+  history with no `tools`, or `n > 1` skips the anthropic hop before a spend hold is
+  taken and before the key is used. The hop is named in `details` as
+  `<label>: unsupported (<reason>)` and the walk moves on. An image request skips the
+  hop (no vision model is catalogued), and so does `stream: true`. Only a walk with no
+  other hop returns typed 400 `openvault_anthropic_unsupported` (see Anthropic opt-in
+  above). `temperature` and `top_p` are not forwarded.
+- **Gone models.** A 404 or 410 from any hop (Anthropic included) is
+  `model_unavailable`: that (key, model) is ejected for this request, recorded in
+  `details` as `<label>: HTTP 410 (model_unavailable)`, and the walk moves on. Key
+  health is not touched.
 - **Output floor.** Anthropic hops get at least `max_tokens: 4096` (the adapter's
   `DEFAULT_MAX_TOKENS`), also when the caller named none, so adaptive thinking cannot
   use the whole budget and truncate the reply (`finish_reason: length`). The hold
