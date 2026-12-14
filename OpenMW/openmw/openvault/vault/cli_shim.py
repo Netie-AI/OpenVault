@@ -155,15 +155,17 @@ def run_backend(
 ) -> tuple[str, dict[str, int] | None]:
     """Run the CLI once. Returns (answer text, usage or None). Raises ShimError."""
     argv = list(backend.argv)
-    stdin: str | None = prompt
+    # Prompt on stdin, or as the last argument with stdin closed: a CLI that
+    # probes a non-TTY stdin must not block on the shim server's own stdin.
+    feed: dict[str, Any] = {"input": prompt}
     if backend.prompt_via == "arg":
         argv.append(prompt)
-        stdin = None
+        feed = {"stdin": subprocess.DEVNULL}
     started = time.perf_counter()
     try:
         done = runner(
             argv,
-            input=stdin,
+            **feed,
             capture_output=True,
             text=True,
             check=True,

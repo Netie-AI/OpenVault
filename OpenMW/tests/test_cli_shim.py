@@ -50,7 +50,8 @@ print(json.dumps({
 
 _FAKE_TEXT_CLI = r'''
 import sys
-print("text:" + sys.argv[-1])
+# An arg-prompt CLI gets a closed stdin, never the server's own.
+print("text:" + sys.argv[-1] + "|stdin:" + repr(sys.stdin.read()))
 '''
 
 
@@ -131,7 +132,7 @@ class TestShimHttp:
             "/v1/chat/completions", json={"messages": [{"role": "user", "content": "yo"}]}
         )
         assert resp.status_code == 200
-        assert resp.json()["choices"][0]["message"]["content"] == "text:user: yo"
+        assert resp.json()["choices"][0]["message"]["content"] == "text:user: yo|stdin:''"
         assert "usage" not in resp.json()
 
     @pytest.mark.parametrize(
