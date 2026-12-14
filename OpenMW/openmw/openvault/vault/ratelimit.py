@@ -45,6 +45,9 @@ class TierLimits:
     tokens_per_min: float
     request_burst: float | None = None
     token_burst: float | None = None
+    #: Most concurrent chat requests one caller may have open (OpenVault#201).
+    #: ``None`` is no cap. Enforced only with ``OPENVAULT_EGRESS_PACE=1``.
+    max_in_flight: int | None = None
 
     @property
     def request_capacity(self) -> float:
@@ -65,11 +68,16 @@ class TierLimits:
 
 # Loopback/dev "local" is effectively unmetered. free and pro are caller budgets.
 # service matches pro and is for a shared serving key. Do not put that key on local.
+# max_in_flight is a gateway default for fair share (OpenVault#201), not a provider
+# number; founder decision 3 sets the real values. Loopback local stays uncapped:
+# set OPENVAULT_REQUIRE_API_KEY=1 so each client holds its own ov_ key instead.
 DEFAULT_TIERS: dict[str, TierLimits] = {
     "local": TierLimits("local", requests_per_min=6000, tokens_per_min=6_000_000),
-    "free": TierLimits("free", requests_per_min=20, tokens_per_min=40_000),
-    "pro": TierLimits("pro", requests_per_min=120, tokens_per_min=400_000),
-    "service": TierLimits("service", requests_per_min=120, tokens_per_min=400_000),
+    "free": TierLimits("free", requests_per_min=20, tokens_per_min=40_000, max_in_flight=2),
+    "pro": TierLimits("pro", requests_per_min=120, tokens_per_min=400_000, max_in_flight=4),
+    "service": TierLimits(
+        "service", requests_per_min=120, tokens_per_min=400_000, max_in_flight=4
+    ),
 }
 
 
@@ -372,6 +380,9 @@ class TokenBudgetLimiter:
         self._clock = clock
         self._open_reservations: dict[str, int] = {}
         self._open_lock = threading.Lock()
+        self._in_flight: dict[str, int] = {}
+        # RLock: a GC finalizer may release on a thread already inside.
+        self._in_flight_lock = threading.RLock()
 
     def tier_for(self, name: str | None) -> TierLimits:
         """Resolve a tier name. An unknown name gets the *smallest* bucket.
@@ -433,6 +444,40 @@ class TokenBudgetLimiter:
             limited_by=outcome.limited_by,
             reservation_id=reservation_id,
         )
+
+    def try_enter(self, identity: str, *, tier: str | None = None) -> Callable[[], None] | None:
+        """Count one open request for this caller, or ``None`` at ``max_in_flight``.
+
+        The returned release is idempotent and must run on every exit path,
+        the end of a stream included. In process memory, like the buckets.
+        """
+        limits = self.tier_for(tier)
+        slot = f"{limits.name}:{identity}"
+        with self._in_flight_lock:
+            count = self._in_flight.get(slot, 0)
+            if limits.max_in_flight is not None and count >= limits.max_in_flight:
+                return None
+            self._in_flight[slot] = count + 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            with self._in_flight_lock:
+                if released:
+                    return
+                released = True
+                left = self._in_flight.get(slot, 0) - 1
+                if left > 0:
+                    self._in_flight[slot] = left
+                else:
+                    self._in_flight.pop(slot, None)
+
+        return release
+
+    def in_flight(self, identity: str, *, tier: str | None = None) -> int:
+        limits = self.tier_for(tier)
+        with self._in_flight_lock:
+            return self._in_flight.get(f"{limits.name}:{identity}", 0)
 
     def settle(
         self,

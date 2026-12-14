@@ -32,6 +32,7 @@ import structlog
 from openmw.openvault.route import semaphore
 from openmw.openvault.route.fallback_signals import parse_reset_from_headers
 from openmw.openvault.route.window_limiter import RateLimitWindow, SlidingWindowLimiter
+from openmw.openvault.vault.ratelimit import TokenBudgetLimiter
 from openmw.openvault.vault.route_policy import (
     PacePolicy,
     RoutePolicy,
@@ -233,6 +234,42 @@ class ReleasingStream:
             self._finalizer()
 
 
+class CallerSlot:
+    """One request's place in its caller's ``max_in_flight`` (OpenVault#201 slice B).
+
+    The route holds one of these for the whole request. A stream takes the
+    release with :meth:`hand_off`; every other exit is covered by
+    :meth:`release_unless_handed` in the route's ``finally``.
+    """
+
+    def __init__(self) -> None:
+        self._release: Callable[[], None] | None = None
+        self._handed = False
+
+    def enter(self, limiter: TokenBudgetLimiter, identity: str, tier: str | None) -> bool:
+        """False when the caller is already at ``max_in_flight``. Flag off: always True."""
+        if not egress_pace_enabled():
+            return True
+        release = limiter.try_enter(identity, tier=tier)
+        if release is None:
+            return False
+        self._release = release
+        return True
+
+    def hand_off(self) -> Callable[[], None]:
+        self._handed = True
+        release = self._release
+        return release if release is not None else _no_release
+
+    def release_unless_handed(self) -> None:
+        if not self._handed and self._release is not None:
+            self._release()
+
+
+def _no_release() -> None:
+    return None
+
+
 def release_on_collect(owner: object, release: Callable[[], None]) -> Callable[[], None]:
     """Run ``release`` once, now when called or later when ``owner`` is collected."""
     return weakref.finalize(owner, release)
@@ -248,6 +285,7 @@ def reset() -> None:
 __all__ = [
     "ALL_HOPS_BUSY",
     "EGRESS_PACE_ENV",
+    "CallerSlot",
     "EgressGate",
     "ReleasingStream",
     "egress_pace_enabled",

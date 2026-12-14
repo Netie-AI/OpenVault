@@ -144,6 +144,7 @@ from openmw.openvault.vault.chat_probe import (
 )
 from openmw.openvault.vault.cortex_key import tenant_key_payload
 from openmw.openvault.vault.crypto import Seal, VaultCryptoError, VaultSealedError
+from openmw.openvault.vault.egress import CallerSlot, release_on_collect
 from openmw.openvault.vault.env_ingest import ingest_environment, scan_environment
 from openmw.openvault.vault.fallback import FallbackConfig, FallbackManager
 from openmw.openvault.vault.free_keys_onboard import catalog_base_url, looks_like_site_password_key
@@ -3925,6 +3926,17 @@ def create_app(
 
     @app.post("/v1/chat/completions", response_model=None)
     async def v1_chat(body: ChatBody, request: Request) -> JSONResponse | StreamingResponse:
+        # OpenVault#201 slice B: the caller's in-flight slot is freed on every
+        # exit here, unless a stream took it (then the stream frees it).
+        slot = CallerSlot()
+        try:
+            return await _v1_chat_admitted(body, request, slot)
+        finally:
+            slot.release_unless_handed()
+
+    async def _v1_chat_admitted(
+        body: ChatBody, request: Request, slot: CallerSlot
+    ) -> JSONResponse | StreamingResponse:
         try:
             caller = resolve_caller(request, api_keys=state_api_keys)
         except AuthRefusedError as refusal:
@@ -4141,6 +4153,29 @@ def create_app(
         for ceiling in (configured_ceiling(), spend.max_tokens_cap):
             if ceiling is not None:
                 max_tokens = min(max_tokens, ceiling)
+        if not slot.enter(limiter, identity, tier):
+            # Fair share: this caller already has max_in_flight open. Other
+            # callers are not touched, and no token budget was taken.
+            trace.error_type = "rate_limited"
+            _record_usage(
+                status=429,
+                total_tokens=0,
+                estimated=False,
+                stream=bool(body.stream),
+                limited_by="in_flight",
+            )
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": "too many concurrent requests for this caller; retry later",
+                        "type": "rate_limited",
+                        "limited_by": "in_flight",
+                    },
+                    **empty_stamps(),
+                },
+                headers={**limiter.headers_for(identity, tier=tier), "Retry-After": "1"},
+            )
         decision = limiter.reserve(
             identity, tier=tier, prompt_tokens=prompt_tokens, max_tokens=max_tokens
         )
@@ -4196,6 +4231,8 @@ def create_app(
             so = payload.get("stream_options")
             want_usage = (isinstance(so, dict) and bool(so.get("include_usage"))) or spend.holding
 
+            release_caller = slot.hand_off()
+
             async def _stream() -> Any:
                 # TestClient/ASGI can run generator cleanup more than once; settle
                 # must be once-only or refunds stack and spent drops to ~0.
@@ -4240,10 +4277,18 @@ def create_app(
                             capture.feed(chunk)
                         yield chunk
                 finally:
-                    _settle_once()
+                    try:
+                        _settle_once()
+                    finally:
+                        release_caller()
 
+            body_iter = _stream()
+            # A client gone before the first chunk never starts the generator,
+            # so its finally never runs. Collection frees the caller slot; the
+            # proxy's ReleasingStream goes with it and frees the key slot.
+            release_on_collect(body_iter, release_caller)
             return StreamingResponse(
-                _stream(),
+                body_iter,
                 status_code=status,
                 media_type="text/event-stream",
                 headers={
