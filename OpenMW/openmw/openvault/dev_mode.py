@@ -124,9 +124,7 @@ def check_dev_start(host: str) -> Path:
         raise DevModeRefusedError(f"dev mode is off; set {DEV_MODE_ENV}=1 to opt in")
     cleaned = (host or "").strip() or "127.0.0.1"
     if not _bind_is_loopback(cleaned):
-        raise DevModeRefusedError(
-            f"dev mode binds loopback only; refusing host {cleaned!r}"
-        )
+        raise DevModeRefusedError(f"dev mode binds loopback only; refusing host {cleaned!r}")
     markers = production_markers()
     if markers:
         raise DevModeRefusedError(
@@ -192,8 +190,10 @@ def dev_hop_refusal(provider: str, base_url: str) -> str | None:
     if not dev_mode_requested():
         return None
     host = (urllib.parse.urlsplit(base_url or "").hostname or "").lower()
-    if provider == "anthropic" or host == _ANTHROPIC_HOST_SUFFIX or host.endswith(
-        "." + _ANTHROPIC_HOST_SUFFIX
+    if (
+        provider == "anthropic"
+        or host == _ANTHROPIC_HOST_SUFFIX
+        or host.endswith("." + _ANTHROPIC_HOST_SUFFIX)
     ):
         return DEV_NO_CLAUDE_API
     return None

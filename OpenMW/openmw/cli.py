@@ -251,9 +251,7 @@ def console_cmd(
 
 @app.command("cli-shim")
 def cli_shim_cmd(
-    backend: str = typer.Option(
-        "claude-code", "--backend", help="claude-code, cursor, or grok."
-    ),
+    backend: str = typer.Option("claude-code", "--backend", help="claude-code, cursor, or grok."),
     host: str = typer.Option("127.0.0.1", "--host", help="Loopback bind only."),
     port: int = typer.Option(8091, "--port", help="Shim HTTP port."),
 ) -> None:

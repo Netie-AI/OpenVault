@@ -37,7 +37,7 @@ from openmw.openvault.vault.cli_shim import (
     resolve_backend,
 )
 
-_FAKE_JSON_CLI = r'''
+_FAKE_JSON_CLI = r"""
 import json, os, sys
 prompt = sys.stdin.read() if len(sys.argv) < 2 else sys.argv[-1]
 leaked = sorted(k for k in os.environ if k.startswith("ANTHROPIC_"))
@@ -46,13 +46,13 @@ print(json.dumps({
     "result": "echo:" + prompt + "|leaked:" + ",".join(leaked),
     "usage": {"input_tokens": 11, "output_tokens": 2},
 }))
-'''
+"""
 
-_FAKE_TEXT_CLI = r'''
+_FAKE_TEXT_CLI = r"""
 import sys
 # An arg-prompt CLI gets a closed stdin, never the server's own.
 print("text:" + sys.argv[-1] + "|stdin:" + repr(sys.stdin.read()))
-'''
+"""
 
 
 def _script(tmp_path: Path, name: str, body: str) -> list[str]:
@@ -63,8 +63,9 @@ def _script(tmp_path: Path, name: str, body: str) -> list[str]:
 
 @pytest.fixture
 def json_backend(tmp_path: Path) -> CliBackend:
-    return CliBackend("claude-code", tuple(_script(tmp_path, "fake_claude.py", _FAKE_JSON_CLI)),
-                      "stdin", "json")
+    return CliBackend(
+        "claude-code", tuple(_script(tmp_path, "fake_claude.py", _FAKE_JSON_CLI)), "stdin", "json"
+    )
 
 
 class TestShimUnit:
@@ -140,16 +141,20 @@ class TestShimHttp:
         [
             ("import sys; sys.exit(3)", 502, "cli_shim_failed"),
             ("print('not json')", 502, "cli_shim_bad_output"),
-            ("import json; print(json.dumps({'is_error': True, 'result': 'x'}))", 502,
-             "cli_shim_failed"),
+            (
+                "import json; print(json.dumps({'is_error': True, 'result': 'x'}))",
+                502,
+                "cli_shim_failed",
+            ),
             ("import time; time.sleep(5)", 504, "cli_shim_timeout"),
         ],
     )
     def test_cli_failures_are_typed(
         self, tmp_path: Path, script: str, status: int, error_type: str
     ) -> None:
-        backend = CliBackend("claude-code", tuple(_script(tmp_path, "bad.py", script)),
-                             "stdin", "json")
+        backend = CliBackend(
+            "claude-code", tuple(_script(tmp_path, "bad.py", script)), "stdin", "json"
+        )
         resp = TestClient(build_shim_app(backend, timeout_s=1)).post(
             "/v1/chat/completions", json={"messages": [{"role": "user", "content": "x"}]}
         )
@@ -167,12 +172,16 @@ class TestShimHttp:
     def test_wrong_model_and_stream_are_refused(self, json_backend: CliBackend) -> None:
         client = TestClient(build_shim_app(json_backend, timeout_s=5))
         msgs = [{"role": "user", "content": "x"}]
-        assert client.post(
-            "/v1/chat/completions", json={"model": "gpt-4o", "messages": msgs}
-        ).status_code == 404
-        assert client.post(
-            "/v1/chat/completions", json={"messages": msgs, "stream": True}
-        ).status_code == 400
+        assert (
+            client.post(
+                "/v1/chat/completions", json={"model": "gpt-4o", "messages": msgs}
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post("/v1/chat/completions", json={"messages": msgs, "stream": True}).status_code
+            == 400
+        )
 
     def test_cli_command_refuses_a_lan_bind(self) -> None:
         result = CliRunner().invoke(cli_app, ["cli-shim", "--host", "0.0.0.0"])
@@ -194,8 +203,12 @@ def shim_url(json_backend: CliBackend) -> Iterator[str]:
     """The shim on a real loopback socket, as `openmw cli-shim` would serve it."""
     port = _free_port()
     server = uvicorn.Server(
-        uvicorn.Config(build_shim_app(json_backend, timeout_s=30), host="127.0.0.1", port=port,
-                       log_level="warning")
+        uvicorn.Config(
+            build_shim_app(json_backend, timeout_s=30),
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+        )
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
