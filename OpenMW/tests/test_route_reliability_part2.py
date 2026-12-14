@@ -667,3 +667,193 @@ def test_sealed_vault_role_walk_is_still_sealed(
     rec = _Recorder()
     _assert_sealed(_post(_client(vault), rec, {"role": "sql"}))
     assert rec.urls == []
+
+
+# --- defect 5: rprobe-multimodal-cap-overshoot ---------------------------------
+
+_IMAGE_BODY: dict[str, Any] = {
+    "model": "auto",
+    "max_tokens": 100,
+    "messages": [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/cat.png"}},
+            ],
+        }
+    ],
+}
+
+
+class _NoLedger:
+    """Nothing settled yet: every admitted hop is still a pending hold, as in flight."""
+
+    def spend_usd(
+        self, *, vault_key_id: str | None = None, service_id: str | None = None, since: float
+    ) -> float:
+        return 0.0
+
+
+def _vision_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    usd_in: float,
+    usd_out: float,
+    daily_usd: float,
+    image_tokens: int | None = None,
+) -> Any:
+    from openmw.openvault.vault.route_policy import load_route_policy
+
+    entry: dict[str, Any] = {"usd_per_1m_in": usd_in, "usd_per_1m_out": usd_out}
+    if image_tokens is not None:
+        entry["image_tokens"] = image_tokens
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {"summarize": [{"provider": "openai", "model": _PAID}]},
+            "models": {f"openai/{_PAID}": entry},
+            "caps": {"callers": {"rp-svc-img": {"daily_usd": daily_usd}}},
+        },
+    )
+    return load_route_policy()
+
+
+def _in_flight_image_requests(vault: KeyVault, policy: Any, n: int, billed_in: int) -> int:
+    """Admit ``n`` image requests whose holds all stay pending. Returns how many were sent."""
+    import asyncio
+
+    from openmw.openvault.vault.fallback import FallbackManager
+    from openmw.openvault.vault.proxy import chat_completions
+    from openmw.openvault.vault.route_policy import SpendGuard
+
+    fallback = FallbackManager(vault)
+    rec = _Recorder(*[_ok(_PAID, prompt=billed_in, completion=100) for _ in range(n)])
+
+    async def _run() -> None:
+        with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=rec.mock):
+            for _ in range(n):
+                guard = SpendGuard(
+                    policy=policy,
+                    ledger=_NoLedger(),
+                    caller_id="rp-svc-img",
+                    route_role="summarize",
+                )
+                await chat_completions(vault, fallback, dict(_IMAGE_BODY), spend=guard)
+
+    asyncio.run(_run())
+    return len(rec.urls)
+
+
+def test_concurrent_image_requests_never_overshoot_the_cap_with_a_model_allowance(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The probe: 4 holds of ~$0.10 admitted, each billed $0.95, 7.6x the cap.
+
+    With ``image_tokens: 8500`` for the model the hold covers what is billed.
+    """
+    _key(vault, "openai")
+    cap = 2.0
+    policy = _vision_policy(
+        tmp_path, monkeypatch, usd_in=100, usd_out=1000, daily_usd=cap, image_tokens=8500
+    )
+    sent = _in_flight_image_requests(vault, policy, 8, billed_in=8500)
+    billed = policy.price_for("openai", _PAID).cost(8500, 100)
+    assert sent >= 1
+    assert sent * billed <= cap, (sent, billed)
+
+
+def test_concurrent_image_requests_never_overshoot_the_cap_with_the_default(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No per-model value: the documented default covers the worst published image."""
+    from openmw.openvault.vault.route_policy import DEFAULT_IMAGE_TOKENS
+
+    _key(vault, "openai")
+    cap = 0.03
+    policy = _vision_policy(tmp_path, monkeypatch, usd_in=0.15, usd_out=0.6, daily_usd=cap)
+    sent = _in_flight_image_requests(vault, policy, 8, billed_in=DEFAULT_IMAGE_TOKENS)
+    billed = policy.price_for("openai", _PAID).cost(DEFAULT_IMAGE_TOKENS, 100)
+    assert sent >= 1
+    assert sent * billed <= cap, (sent, billed)
+
+
+def test_image_allowance_reserves_per_image_on_a_paid_hop_only() -> None:
+    from openmw.openvault.vault.route_policy import (
+        DEFAULT_IMAGE_TOKENS,
+        ModelPrice,
+        SpendCap,
+        SpendGuard,
+        load_route_policy,
+    )
+
+    # gpt-4o-mini high detail, worst case: 2,833 base + 8 tiles x 5,667.
+    assert DEFAULT_IMAGE_TOKENS == 2_833 + 8 * 5_667
+    base = load_route_policy()
+    policy = type(base)(
+        roles=base.roles,
+        models=(
+            (f"openai/{_PAID}", ModelPrice(False, 1.0, 1.0)),
+            ("openai/gpt-4o", ModelPrice(False, 1.0, 1.0, image_tokens=1_000)),
+            *base.models,
+        ),
+        key_caps={},
+        caller_caps={"svc": SpendCap(daily_usd=1_000.0)},
+        max_tokens_per_request=None,
+    )
+
+    def _hold(provider: str, model: str, images: int) -> float:
+        guard = SpendGuard(policy=policy, ledger=_NoLedger(), caller_id="svc")
+        assert (
+            guard.admit(
+                provider=provider,
+                model=model,
+                key_id="k",
+                prompt_tokens=10,
+                max_output=100,
+                images=images,
+            )
+            is None
+        )
+        held = guard._held_usd
+        guard.release()
+        return held
+
+    assert _hold("openai", _PAID, 0) == pytest.approx(110 / 1e6)
+    assert _hold("openai", _PAID, 2) == pytest.approx((110 + 2 * DEFAULT_IMAGE_TOKENS) / 1e6)
+    assert _hold("openai", "gpt-4o", 3) == pytest.approx((110 + 3_000) / 1e6)
+    # A free hop holds nothing, images or not.
+    guard = SpendGuard(policy=policy, ledger=_NoLedger(), caller_id="svc")
+    assert (
+        guard.admit(
+            provider="groq",
+            model="openai/gpt-oss-20b",
+            key_id="k",
+            prompt_tokens=10,
+            max_output=100,
+            images=5,
+        )
+        is None
+    )
+    assert not guard.holding
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, True, "8500"])
+def test_image_tokens_must_be_a_positive_integer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: Any
+) -> None:
+    from openmw.openvault.vault.route_policy import RoutePolicyError, load_route_policy
+
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "models": {
+                f"openai/{_PAID}": {"usd_per_1m_in": 1, "usd_per_1m_out": 1, "image_tokens": bad}
+            }
+        },
+    )
+    with pytest.raises(RoutePolicyError):
+        load_route_policy()

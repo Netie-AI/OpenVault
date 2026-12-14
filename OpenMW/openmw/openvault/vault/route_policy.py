@@ -105,6 +105,16 @@ _SCOPE_CALLER = "caller"
 #: Largest ``n`` or ``best_of`` a capped paid hop will reserve for. OpenAI's own
 #: ``n`` ceiling; anything above it is refused rather than guessed at.
 MAX_COMPLETIONS = 128
+
+#: Input tokens one image part may bill, held on a capped paid hop when the
+#: model's policy entry names no ``image_tokens``. It is the largest published
+#: per-image count we know of: OpenAI's gpt-4o-mini at high detail bills 2,833
+#: base tokens plus 5,667 per 512 px tile, and the largest tiling after its
+#: 2048 px / 768 px scaling is 4 x 2 = 8 tiles, so 2,833 + 8 x 5,667 = 48,169
+#: (OpenAI vision guide, "Calculating costs"). Other OpenAI models, Anthropic
+#: (about 1,600 per image) and Gemini (258 per tile) bill less. An operator who
+#: knows a model's own worst case sets ``models[*].image_tokens``.
+DEFAULT_IMAGE_TOKENS = 2_833 + 8 * 5_667
 _COMPLETION_FIELDS = ("n", "best_of")
 
 
@@ -125,6 +135,13 @@ class ModelPrice:
     usd_per_1m_out: float | None = None
     usd_per_1m_cache_read: float | None = None
     usd_per_1m_cache_write: float | None = None
+    #: Worst-case input tokens for one image part on this model, or None for
+    #: ``DEFAULT_IMAGE_TOKENS``. Used only to size the hold on a capped paid hop.
+    image_tokens: int | None = None
+
+    @property
+    def image_allowance(self) -> int:
+        return self.image_tokens if self.image_tokens is not None else DEFAULT_IMAGE_TOKENS
 
     def cost(
         self,
@@ -348,6 +365,9 @@ def _parse_models(raw: Any, where: str) -> list[tuple[str, ModelPrice]]:
                     usd_per_1m_cache_write=_non_negative(
                         entry.get("usd_per_1m_cache_write"),
                         f"{where}.models.{pattern}.usd_per_1m_cache_write",
+                    ),
+                    image_tokens=_positive_int(
+                        entry.get("image_tokens"), f"{where}.models.{pattern}.image_tokens"
                     ),
                 ),
             )
@@ -1003,12 +1023,18 @@ class SpendGuard:
         prompt_tokens: int,
         max_output: int,
         completions: int | None = 1,
+        images: int = 0,
     ) -> BudgetBlock | None:
         """Reserve this hop's worst-case cost, or say which cap refuses it.
 
         ``max_output`` is per completion. The reservation covers ``completions``
         of them (``requested_completions``); ``None`` is refused on a capped
         paid hop because the spend could not be bounded.
+
+        ``images`` is the number of image parts in the request. Each adds the
+        model's ``image_allowance`` to the prompt, because a character count of
+        an image part (about 26 tokens for a URL) is far below what a provider
+        bills for it (OpenVault#190).
         """
         self.release()
         denied = self.provider_block(provider, model)
@@ -1017,6 +1043,7 @@ class SpendGuard:
         price = self.policy.price_for(provider, model)
         if price.free:
             return None
+        prompt_tokens = prompt_tokens + max(0, images) * price.image_allowance
         caps = self._applicable(key_id)
         if not caps:
             # Fail closed. Omitting role used to take the pool walk and serve

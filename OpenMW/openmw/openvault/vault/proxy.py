@@ -21,7 +21,9 @@ from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
 from openmw.openvault.vault.budget import (
+    IMAGE_PART_TYPES,
     BudgetDecision,
+    count_image_parts,
     estimate_tokens_for_body,
     prepare_hop_body,
     resolve_requested_budget,
@@ -184,7 +186,7 @@ def _is_multimodal(body: dict[str, Any]) -> bool:
         if not isinstance(content, list):
             continue
         for part in content:
-            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+            if isinstance(part, dict) and part.get("type") in IMAGE_PART_TYPES:
                 return True
     return False
 
@@ -1152,6 +1154,7 @@ def _admit_hop(
         prompt_tokens=prompt_tokens,
         max_output=reserved,
         completions=requested_completions(hop_body),
+        images=count_image_parts(hop_body),
     )
     # Only a hop that took a hold is bounded. A free hop goes upstream exactly
     # as the caller sent it. A paid hop with no cap is refused in admit and

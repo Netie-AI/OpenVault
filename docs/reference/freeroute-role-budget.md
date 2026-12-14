@@ -282,6 +282,14 @@ Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two colum
   in-flight holds in this process, plus this hop's worst case (prompt estimate
   plus the output budget actually sent, once per completion). Windows are UTC
   day and UTC month.
+- Images: each image part (`image_url`, `input_image`, `image`) adds the model's
+  per-image allowance to that worst case. The allowance is
+  `models[*].image_tokens` (a positive integer) when the policy names one, else
+  `DEFAULT_IMAGE_TOKENS` = 48,169: OpenAI's gpt-4o-mini at high detail, 2,833 base
+  tokens plus 8 tiles of 5,667, the largest published per-image count we know of.
+  A character count of an image part (about 26 tokens for a URL) let concurrent
+  vision requests overshoot a hard cap several times over (Refs #190). Free hops
+  hold nothing, images or not. The ledger still records the measured usage.
 - Completions: a capped paid hop reserves `n` times `best_of` completions
   (each defaults to 1). Each must be a whole number from 1 to 128. Anything
   else (a string, float, bool, zero, negative, over 128) cannot be bounded, so
