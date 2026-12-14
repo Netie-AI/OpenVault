@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
@@ -31,7 +32,7 @@ from openmw.openvault.ship.cloud_targets import (
 )
 from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
-from openmw.openvault.ship.inject import HOST_ENV_LABELS, scrub_mapping
+from openmw.openvault.ship.inject import HOST_ENV_LABELS, redact_plaintext, scrub_mapping
 from openmw.openvault.ship.library import ensure_local_clone, inspect_folder, inspect_github_url
 
 if TYPE_CHECKING:
@@ -55,6 +56,9 @@ class EngineStep:
     detail: str = ""
     #: Host step only: app env names the adapter placed on the host. Names only.
     env_delivered: list[str] = field(default_factory=list)
+    #: Tail of the raw build or provider output, scrubbed, at most
+    #: ``_LOG_TAIL_CHARS``. ``detail`` stays the one-line summary.
+    log: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -230,12 +234,19 @@ class DeployRecorder:
         self._lock = threading.RLock()
         self._last_save = 0.0
         self._dirty = False
+        self._flush_timer: threading.Timer | None = None
 
     def save(self) -> None:
         with self._lock:
             save_deployment(self.dep, redact=self.redact)
             self._last_save = time.monotonic()
             self._dirty = False
+
+    def scrub(self, text: str) -> str:
+        """Redact this deploy's secret values. Call before any cut: a tail or
+        line cut through a value would leave a piece the save-time scrub
+        cannot recognise."""
+        return redact_plaintext(text, self.redact) if self.redact else text
 
     def _step_event(self, step: EngineStep) -> None:
         self.dep.events.append(
@@ -244,10 +255,47 @@ class DeployRecorder:
                 "id": step.id,
                 "title": step.title,
                 "status": step.status,
-                "detail": _event_detail(step.detail),
+                "detail": _event_detail(self.scrub(step.detail)),
                 "at": time.time(),
             }
         )
+
+    def line(self, step_id: str, text: str, *, level: str = "info") -> None:
+        """Append one output line; saved at most every ``SAVE_EVERY_S``."""
+        clean = self.scrub(text)[:_LINE_MAX_CHARS]
+        with self._lock:
+            self.dep.events.append({"kind": "line", "step": step_id, "text": clean, "level": level})
+            self._dirty = True
+            wait = self.SAVE_EVERY_S - (time.monotonic() - self._last_save)
+            if wait <= 0:
+                self.save()
+            elif self._flush_timer is None:
+                # A build that prints one line and then works quietly for a
+                # minute must still show that line within SAVE_EVERY_S.
+                self._flush_timer = threading.Timer(wait, self._flush)
+                self._flush_timer.daemon = True
+                self._flush_timer.start()
+
+    def _flush(self) -> None:
+        with self._lock:
+            self._flush_timer = None
+            if self._dirty:
+                try:
+                    self.save()
+                except OSError as exc:
+                    log.warning("ship_record_flush_failed", error=type(exc).__name__)
+
+    def lines(self, step_id: str, *, level: str = "info") -> LineSink:
+        return LineSink(self, step_id, level=level)
+
+    def output(self, step_id: str, text: str, *, level: str = "info") -> None:
+        """Put a finished block of output (a provider log) into the deploy log."""
+        if not text.strip():
+            return
+        sink = self.lines(step_id, level=level)
+        for raw in text.splitlines():
+            sink(raw)
+        sink.close()
 
     def step(self, step: EngineStep) -> EngineStep:
         """Append a step (running or already finished) and save."""
@@ -272,6 +320,7 @@ class DeployRecorder:
             step.status = final.status
             step.detail = final.detail
             step.env_delivered = list(final.env_delivered)
+            step.log = final.log
             return self.update(step)
 
     def finish(self, *, status: str, ready: bool, public_url: str = "", mode: str = "") -> None:
@@ -288,6 +337,56 @@ class DeployRecorder:
         with self._lock:
             data = self.dep.to_dict()
         return scrub_mapping(data, self.redact) if self.redact else data
+
+
+class LineSink:
+    """Feeds output lines into the deploy log, bounded.
+
+    The first ``_LIVE_LINES_MAX`` lines go out as they arrive. After that only
+    the last ``_LIVE_TAIL_LINES`` are kept, and ``close()`` writes a marker and
+    then those, so the log always ends with the lines that hold the error.
+    """
+
+    def __init__(self, recorder: DeployRecorder, step_id: str, *, level: str = "info") -> None:
+        self._recorder = recorder
+        self._step_id = step_id
+        self._level = level
+        self._sent = 0
+        self._held: deque[str] = deque(maxlen=_LIVE_TAIL_LINES)
+        self._over = 0
+        self._lock = threading.Lock()
+
+    def __call__(self, raw: str) -> None:
+        text = raw.rstrip("\r\n")
+        if "\r" in text:
+            # A progress bar redraws itself with \r; keep what it ended on.
+            text = next((part for part in reversed(text.split("\r")) if part), "")
+        with self._lock:
+            if self._sent < _LIVE_LINES_MAX:
+                self._sent += 1
+                self._recorder.line(self._step_id, text, level=self._level)
+            else:
+                self._over += 1
+                self._held.append(text)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._over:
+                hidden = self._over - len(self._held)
+                if hidden:
+                    self._recorder.line(
+                        self._step_id,
+                        f"... {hidden} lines not shown (the step log keeps the tail) ...",
+                    )
+                for text in self._held:
+                    self._recorder.line(self._step_id, text, level=self._level)
+                self._held.clear()
+                self._over = 0
+        self._recorder.save()
+
+
+def _tail(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[-limit:]
 
 
 def _event_detail(detail: str) -> str:
@@ -431,6 +530,16 @@ _BUILD_TIMEOUT_S = 600.0
 #: on the output. Bounded so a process that escaped the kill cannot hold the
 #: request, and with it the project deploy lock, forever.
 _KILL_GRACE_S = 10.0
+#: Raw output kept in memory from a build (whole lines, tail end).
+_OUTPUT_TAIL_CHARS = 32_000
+#: ``EngineStep.log``: the scrubbed tail of build or provider output.
+_LOG_TAIL_CHARS = 8000
+#: Output tail appended to a build step's one-line summary in ``detail``.
+_DETAIL_TAIL_CHARS = 4000
+#: Deploy-log lines sent live per step, then the last ``_LIVE_TAIL_LINES``.
+_LIVE_LINES_MAX = 300
+_LIVE_TAIL_LINES = 100
+_LINE_MAX_CHARS = 1000
 
 
 def build_commands(stack: Any) -> list[str]:
@@ -469,11 +578,23 @@ def _kill_tree(proc: subprocess.Popen[str]) -> None:
         proc.kill()
 
 
-def _run_command_tree(command: str, *, cwd: Path, timeout_s: float) -> tuple[int | None, str]:
-    """Run a shell command in its own process group. Returns (exit code, output).
+def _run_command_tree(
+    command: str,
+    *,
+    cwd: Path,
+    timeout_s: float,
+    on_line: Callable[[str], None] | None = None,
+) -> tuple[int | None, str]:
+    """Run a shell command in its own process group. Returns (exit code, output tail).
+
+    Output lines go to ``on_line`` as they arrive. The returned output is the
+    last ``_OUTPUT_TAIL_CHARS`` of it, in whole lines: the error that ends a
+    long npm log is what the user needs, not its first screen.
 
     The exit code is ``None`` when the command timed out; the whole tree is
-    killed before the output is read, so the call always returns.
+    killed before the output is read, so the call always returns. If the
+    command exits but something it started still holds the pipe, that tree is
+    killed after ``_KILL_GRACE_S`` too.
     """
     group: dict[str, Any] = (
         {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
@@ -489,33 +610,68 @@ def _run_command_tree(command: str, *, cwd: Path, timeout_s: float) -> tuple[int
         stderr=subprocess.STDOUT,
         encoding="utf-8",
         errors="replace",
+        bufsize=1,
         **group,
     )
+    tail: deque[str] = deque()
+    tail_chars = 0
+
+    def pump() -> None:
+        nonlocal tail_chars
+        stream = proc.stdout
+        if stream is None:  # pragma: no cover - stdout=PIPE always sets it
+            return
+        for line in stream:
+            tail.append(line)
+            tail_chars += len(line)
+            while tail_chars > _OUTPUT_TAIL_CHARS and len(tail) > 1:
+                tail_chars -= len(tail.popleft())
+            if on_line is not None:
+                try:
+                    on_line(line)
+                except Exception as exc:  # a log sink must never stop the build
+                    log.warning("ship_build_line_sink_failed", error=type(exc).__name__)
+
+    reader = threading.Thread(target=pump, name="ship-build-output", daemon=True)
+    reader.start()
+    code: int | None
     try:
-        out, _ = proc.communicate(timeout=timeout_s)
+        code = proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
-        try:
-            out, _ = proc.communicate(timeout=_KILL_GRACE_S)
-        except subprocess.TimeoutExpired:
-            out = ""
-        return None, out or ""
-    return proc.returncode, out or ""
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_KILL_GRACE_S)
+        code = None
+    reader.join(timeout=_KILL_GRACE_S)
+    if reader.is_alive():
+        # The shell is gone but a grandchild still holds the pipe.
+        _kill_tree(proc)
+        reader.join(timeout=_KILL_GRACE_S)
+    return code, "".join(list(tail))
 
 
-def _run_build(commands: list[str], cwd: Path) -> tuple[bool, str]:
+def _run_build(
+    commands: list[str], cwd: Path, *, on_line: Callable[[str], None] | None = None
+) -> tuple[bool, str, str]:
+    """Run the build. Returns (ok, one-line summary, raw output tail)."""
     if not commands:
-        return False, "no build commands"
+        return False, "no build commands", ""
     joined = " && ".join(commands)
     try:
-        code, output = _run_command_tree(joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S)
+        code, output = _run_command_tree(
+            joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S, on_line=on_line
+        )
     except OSError as exc:
-        return False, str(exc)
-    detail = output.strip()
+        return False, str(exc), ""
     if code is None:
-        reason = f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds"
-        return False, f"{reason}\n{detail[:4000]}".strip()
-    return code == 0, detail[:4000] or f"exit={code}"
+        return False, f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds", output
+    return code == 0, ("build passed" if code == 0 else f"build failed: exit={code}"), output
+
+
+def _output_detail(summary: str, scrubbed_output: str) -> str:
+    """Summary line plus the tail of the (already scrubbed) output, bounded."""
+    body = _tail(scrubbed_output.strip(), _DETAIL_TAIL_CHARS)
+    return f"{summary}\n{body}".strip() if body else summary
 
 
 def _from_env(
@@ -658,7 +814,7 @@ def _host_cloudflare_pages(
 
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
-        return EngineStep("host", "Cloudflare Pages", "fail", result.detail), ""
+        return EngineStep("host", "Cloudflare Pages", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -674,7 +830,7 @@ def _host_cloudflare_pages(
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
     return (
-        EngineStep("host", "Cloudflare Pages", "pass", detail),
+        EngineStep("host", "Cloudflare Pages", "pass", detail, log=result.log),
         result.url,
     )
 
@@ -700,9 +856,12 @@ def _host_spaceship_ftp(
     result = adapter.deploy(artifact, project=project, env=dict(ship_env or {}))
     delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered), ""
+        return (
+            EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered, result.log),
+            "",
+        )
     return (
-        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered),
+        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered, result.log),
         result.url or "",
     )
 
@@ -722,7 +881,7 @@ def _host_coolify(
     # Artifact path unused by Coolify; pass work_path for protocol symmetry.
     result = adapter.deploy(work_path, project=project)
     if not result.ok:
-        return EngineStep("host", "Coolify", "fail", result.detail), ""
+        return EngineStep("host", "Coolify", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -735,7 +894,7 @@ def _host_coolify(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", "Coolify", "pass", detail), result.url
+    return EngineStep("host", "Coolify", "pass", detail, log=result.log), result.url
 
 
 def _host_netlify(
@@ -783,7 +942,7 @@ def _host_netlify(
     adapter = netlify_adapter(host_env)
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
-        return EngineStep("host", "Netlify", "fail", result.detail), ""
+        return EngineStep("host", "Netlify", "fail", result.detail, log=result.log), ""
 
     detail = result.detail
     if hostname:
@@ -796,7 +955,7 @@ def _host_netlify(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", "Netlify", "pass", detail), result.url
+    return EngineStep("host", "Netlify", "pass", detail, log=result.log), result.url
 
 
 def _host_vps_ssh(
@@ -838,7 +997,7 @@ def _host_vps_ssh(
     )
     delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", label, "fail", result.detail, delivered), ""
+        return EngineStep("host", label, "fail", result.detail, delivered, result.log), ""
 
     detail = result.detail
     if hostname:
@@ -849,7 +1008,7 @@ def _host_vps_ssh(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", label, "pass", detail, delivered), result.url
+    return EngineStep("host", label, "pass", detail, delivered, result.log), result.url
 
 
 #: Targets whose host step calls an adapter (and can take a while).
@@ -1188,9 +1347,15 @@ def _run_ship_engine_locked(
         )
         # Detected commands belong to stack.root_directory — in a monorepo that
         # is the sub-app, not the repo root.
-        ok_b, detail = _run_build(local_build, Path(work_path, stack.root_directory))
+        sink = recorder.lines("build")
+        ok_b, summary, output = _run_build(
+            local_build, Path(work_path, stack.root_directory), on_line=sink
+        )
+        sink.close()
+        scrubbed = recorder.scrub(output)
         build_step.status = "pass" if ok_b else "fail"
-        build_step.detail = detail
+        build_step.detail = _output_detail(summary, scrubbed)
+        build_step.log = _tail(scrubbed, _LOG_TAIL_CHARS)
         recorder.update(build_step)
     elif build_here:
         recorder.step(
@@ -1296,10 +1461,16 @@ def _run_ship_engine_locked(
                 "fail",
                 no_url,
                 step.env_delivered,
+                step.log,
             )
             public = ""
         elif target == "vps_ssh":
             dep_mode = "guide" if step.status == "pending" else "local_engine"
+        # The provider's own words (wrangler, Coolify, docker build), scrubbed
+        # before the cut, into the step and the live log.
+        provider_log = recorder.scrub(step.log)
+        step.log = _tail(provider_log, _LOG_TAIL_CHARS)
+        recorder.output("host", provider_log, level="error" if step.status == "fail" else "info")
         recorder.replace(running, step)
     elif target == "aws_guide":
         recorder.step(

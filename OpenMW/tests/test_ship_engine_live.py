@@ -230,3 +230,161 @@ def test_stream_resume_skips_frames_already_sent(
     tail = asyncio.run(collect(4))
     assert [f["eventId"] for f in tail] == [f["eventId"] for f in full if f["eventId"] > 4]
     assert tail == [f for f in full if f["eventId"] > 4]
+
+
+# --- item 2: provider and build logs reach the record, tail kept, scrubbed ---
+
+
+def _built_site(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> Path:
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    app_dir = tmp_path / "site"
+    app_dir.mkdir()
+    (app_dir / "build.py").write_text(
+        "import pathlib\npathlib.Path('dist').mkdir(exist_ok=True)\n"
+        "pathlib.Path('dist/index.html').write_text('ok')\n" + script,
+        encoding="utf-8",
+    )
+    _fake_stack(monkeypatch, build=_py(app_dir / "build.py"))
+    return app_dir
+
+
+def _fake_cloudflare(monkeypatch: pytest.MonkeyPatch, result: Any) -> None:
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+
+    def deploy(self: object, artifact_dir: Path, **_: object) -> Any:
+        return result
+
+    monkeypatch.setattr(CloudflarePagesAdapter, "deploy", deploy)
+
+
+def _record_text(tmp_path: Path, dep_id: str) -> str:
+    return (_records_dir(tmp_path) / f"{dep_id}.json").read_text(encoding="utf-8")
+
+
+def test_wrangler_failure_log_reaches_the_record_and_the_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ship-provider-logs-dropped: the record said only 'wrangler exited 1'."""
+    from openmw.openvault.ship.hosts.base import DeployResult
+    from openmw.openvault.ship.stream import deployment_frames
+
+    app_dir = _built_site(tmp_path, monkeypatch, "print('built')\n")
+    _fake_cloudflare(
+        monkeypatch,
+        DeployResult(
+            ok=False,
+            detail="wrangler exited 1",
+            log="Uploading... (3/3)\n✘ [ERROR] A request to the Cloudflare API failed.\n"
+            "Authentication error [code: 10000]\n",
+        ),
+    )
+
+    out = run_ship_engine(target="cloudflare_pages", project_path=str(app_dir))
+
+    host = next(s for s in out["deployment"]["steps"] if s["id"] == "host")
+    assert host["status"] == "fail"
+    assert host["detail"] == "wrangler exited 1"
+    assert "Authentication error [code: 10000]" in host["log"]
+    dep = load_deployment(out["deployment"]["deployment_id"])
+    assert dep is not None
+    saved_host = next(s for s in dep.steps if s.id == "host")
+    assert "Authentication error [code: 10000]" in saved_host.log
+    logs = "".join(_log_text(json.loads(f.split("data: ", 1)[1])) for f in deployment_frames(dep))
+    assert "Authentication error [code: 10000]" in logs
+
+
+def test_build_output_keeps_the_tail_not_the_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The npm or vite error is at the end of a long log; detail[:4000] cut it off."""
+    app_dir = _built_site(
+        tmp_path,
+        monkeypatch,
+        "import sys\n"
+        "for i in range(3000):\n"
+        "    print('transforming module %05d ' % i + 'x' * 40)\n"
+        "print('error TS2322: the real cause is here')\n"
+        "sys.exit(1)\n",
+    )
+
+    out = run_ship_engine(target="local_demo", project_path=str(app_dir), run_build=True)
+
+    build = next(s for s in out["deployment"]["steps"] if s["id"] == "build")
+    assert build["status"] == "fail"
+    assert "the real cause is here" in build["detail"]
+    assert "the real cause is here" in build["log"]
+    assert "module 00000" not in build["detail"], "the head was kept"
+    assert len(build["detail"]) <= 4200
+    assert len(build["log"]) <= 8200
+    # The live log is bounded too, and still ends with the error line.
+    dep = load_deployment(out["deployment"]["deployment_id"])
+    assert dep is not None
+    lines = [e["text"] for e in dep.events if e["kind"] == "line"]
+    assert 0 < len(lines) <= 450
+    assert lines[-1].endswith("the real cause is here")
+    assert any("lines not shown" in line for line in lines)
+
+
+def test_build_lines_reach_the_record_while_the_build_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build output used to be captured whole and shown only at the end."""
+    seen = tmp_path / "seen.json"
+    app_dir = _built_site(
+        tmp_path,
+        monkeypatch,
+        "import json, sys, time\n"
+        "print('step one of the build', flush=True)\n"
+        "time.sleep(1.2)\n"
+        f"d = pathlib.Path({str(_records_dir(tmp_path))!r})\n"
+        "recs = [json.loads(p.read_text()) for p in d.glob('*.json')]\n"
+        f"pathlib.Path({str(seen)!r}).write_text(json.dumps(recs))\n",
+    )
+
+    run_ship_engine(target="local_demo", project_path=str(app_dir), run_build=True)
+
+    during = json.loads(seen.read_text(encoding="utf-8"))
+    texts = [e.get("text", "") for e in during[0]["events"] if e["kind"] == "line"]
+    assert "step one of the build" in texts
+
+
+def test_a_planted_secret_never_reaches_the_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host token and app env values are scrubbed from build output, provider
+    log, step detail and the returned payload, even where a tail cut would
+    split the value."""
+    from openmw.openvault.ship.hosts.base import DeployResult
+
+    token = "cf-planted-TOKEN-9f8e7d6c5b4a"
+    app_dir = _built_site(
+        tmp_path,
+        monkeypatch,
+        # The long run of Z puts the tail cut in the middle of the token.
+        f"print('using token {token}' + 'Z' * 1990)\nprint('built')\n",
+    )
+    _fake_cloudflare(
+        monkeypatch,
+        DeployResult(
+            ok=False,
+            detail=f"wrangler exited 1 (token {token})",
+            log=f"Authorization: Bearer {token}\nAuthentication error [code: 10000]\n",
+        ),
+    )
+
+    out = run_ship_engine(
+        target="cloudflare_pages",
+        project_path=str(app_dir),
+        ship_env={"CLOUDFLARE_API_TOKEN": token, "CLOUDFLARE_ACCOUNT_ID": "acct-planted-77"},
+    )
+
+    dep_id = out["deployment"]["deployment_id"]
+    on_disk = _record_text(tmp_path, dep_id)
+    returned = json.dumps(out)
+    for blob in (on_disk, returned):
+        assert token not in blob
+        assert token[-10:] not in blob, "a tail cut left part of the token"
+        assert token[:10] not in blob, "a line cut left part of the token"
+        assert "acct-planted-77" not in blob
+    assert "Authentication error [code: 10000]" in on_disk
+    assert "[redacted]" in on_disk
