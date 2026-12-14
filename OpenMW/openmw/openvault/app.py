@@ -179,6 +179,7 @@ from openmw.openvault.vault.providers import (
 )
 from openmw.openvault.vault.proxy import (
     STRICT_PIN_HEADER,
+    UPSTREAM_STREAM_BROKEN,
     chat_completions,
     drop_gateway_fields,
     prepare_chat_stream,
@@ -4253,9 +4254,9 @@ def create_app(
                     headers=_chat_result_headers(limiter.headers_for(identity, tier=tier), trace),
                 )
 
-            # Only settle from real usage when the client asked for it. Otherwise
-            # keep the reservation (never invent / under-charge silently). A paid
-            # hop that holds a reservation was sent include_usage by the proxy, so
+            # The caller's rate bucket settles from real usage only when the
+            # client asked for it; otherwise it keeps the reservation. A paid hop
+            # that holds a reservation was sent include_usage by the proxy, so
             # its frame is read whether or not the client asked.
             so = payload.get("stream_options")
             want_usage = (isinstance(so, dict) and bool(so.get("include_usage"))) or spend.holding
@@ -4265,45 +4266,48 @@ def create_app(
             async def _stream() -> Any:
                 # TestClient/ASGI can run generator cleanup more than once; settle
                 # must be once-only or refunds stack and spent drops to ~0.
-                actual = decision.reserved_tokens
-                capture = SseUsageCapture() if want_usage else None
+                # The capture always runs (OpenVault#190): the ledger row feeds
+                # the provider's daily quota, and a usage frame the upstream sent
+                # on its own (Groq's x_groq, OpenRouter) is what was really used.
+                capture = SseUsageCapture()
                 settled = False
 
                 def _settle_once() -> None:
-                    nonlocal settled, actual
+                    nonlocal settled
                     if settled:
                         return
                     settled = True
-                    measured = False
-                    if capture is not None:
-                        capture.finish()
-                        if capture.total_tokens is not None:
-                            actual = capture.total_tokens
-                            measured = True
+                    capture.finish()
+                    measured = capture.total_tokens
                     limiter.settle(
                         identity,
                         tier=tier,
                         reserved_tokens=decision.reserved_tokens,
-                        actual_tokens=actual,
+                        actual_tokens=(
+                            measured
+                            if want_usage and measured is not None
+                            else decision.reserved_tokens
+                        ),
                         reservation_id=decision.reservation_id,
                     )
-                    # A stream without include_usage gives no usage frame. The
-                    # row is the reservation, flagged — never a number we made up.
+                    # No usage frame at all: the row is the reservation, flagged,
+                    # never a number we made up. A body that broke mid-way is a
+                    # failed row (502), still billed at the reserved worst case.
+                    broken = trace.error_type == UPSTREAM_STREAM_BROKEN
                     _record_usage(
-                        status=status,
-                        total_tokens=actual,
-                        estimated=not measured,
+                        status=502 if broken else status,
+                        total_tokens=decision.reserved_tokens if measured is None else measured,
+                        estimated=measured is None,
                         stream=True,
-                        prompt_tokens_in=(capture.prompt_tokens or 0) if capture else 0,
-                        completion_tokens_in=(capture.completion_tokens or 0) if capture else 0,
-                        tokens_in=capture.prompt_tokens if capture else None,
-                        tokens_out=capture.completion_tokens if capture else None,
+                        prompt_tokens_in=capture.prompt_tokens or 0,
+                        completion_tokens_in=capture.completion_tokens or 0,
+                        tokens_in=capture.prompt_tokens,
+                        tokens_out=capture.completion_tokens,
                     )
 
                 try:
                     async for chunk in result:
-                        if capture is not None:
-                            capture.feed(chunk)
+                        capture.feed(chunk)
                         yield chunk
                 finally:
                     try:
