@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import threading
 import time
 import uuid
@@ -34,6 +33,7 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.inject import HOST_ENV_LABELS, redact_plaintext, scrub_mapping
 from openmw.openvault.ship.library import ensure_local_clone, inspect_folder, inspect_github_url
+from openmw.openvault.ship.proc import run_tree
 
 if TYPE_CHECKING:
     from openmw.openvault.ship.hosts.base import HostAdapter
@@ -526,10 +526,6 @@ def project_deploy_lock(project_key: str) -> Iterator[None]:
 
 
 _BUILD_TIMEOUT_S = 600.0
-#: After a tree kill, how long to wait for the pipes to close before giving up
-#: on the output. Bounded so a process that escaped the kill cannot hold the
-#: request, and with it the project deploy lock, forever.
-_KILL_GRACE_S = 10.0
 #: Raw output kept in memory from a build (whole lines, tail end).
 _OUTPUT_TAIL_CHARS = 32_000
 #: ``EngineStep.log``: the scrubbed tail of build or provider output.
@@ -555,101 +551,6 @@ def build_commands(stack: Any) -> list[str]:
     return [c for c in (install, build) if c]
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    """Kill ``proc`` and everything it started. Never raises."""
-    if os.name == "nt":
-        # cmd.exe dies on proc.kill(), but its children keep the pipes open.
-        try:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                check=False,
-                capture_output=True,
-                timeout=30.0,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.warning("ship_build_taskkill_failed", error=str(exc))
-    else:
-        import signal
-
-        # start_new_session made the shell a group leader: pgid == pid.
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(proc.pid, signal.SIGKILL)
-    with suppress(OSError):
-        proc.kill()
-
-
-def _run_command_tree(
-    command: str,
-    *,
-    cwd: Path,
-    timeout_s: float,
-    on_line: Callable[[str], None] | None = None,
-) -> tuple[int | None, str]:
-    """Run a shell command in its own process group. Returns (exit code, output tail).
-
-    Output lines go to ``on_line`` as they arrive. The returned output is the
-    last ``_OUTPUT_TAIL_CHARS`` of it, in whole lines: the error that ends a
-    long npm log is what the user needs, not its first screen.
-
-    The exit code is ``None`` when the command timed out; the whole tree is
-    killed before the output is read, so the call always returns. If the
-    command exits but something it started still holds the pipe, that tree is
-    killed after ``_KILL_GRACE_S`` too.
-    """
-    group: dict[str, Any] = (
-        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-        if os.name == "nt"
-        else {"start_new_session": True}
-    )
-    proc = subprocess.Popen(
-        command,
-        shell=True,
-        cwd=str(cwd),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        **group,
-    )
-    tail: deque[str] = deque()
-    tail_chars = 0
-
-    def pump() -> None:
-        nonlocal tail_chars
-        stream = proc.stdout
-        if stream is None:  # pragma: no cover - stdout=PIPE always sets it
-            return
-        for line in stream:
-            tail.append(line)
-            tail_chars += len(line)
-            while tail_chars > _OUTPUT_TAIL_CHARS and len(tail) > 1:
-                tail_chars -= len(tail.popleft())
-            if on_line is not None:
-                try:
-                    on_line(line)
-                except Exception as exc:  # a log sink must never stop the build
-                    log.warning("ship_build_line_sink_failed", error=type(exc).__name__)
-
-    reader = threading.Thread(target=pump, name="ship-build-output", daemon=True)
-    reader.start()
-    code: int | None
-    try:
-        code = proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        with suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=_KILL_GRACE_S)
-        code = None
-    reader.join(timeout=_KILL_GRACE_S)
-    if reader.is_alive():
-        # The shell is gone but a grandchild still holds the pipe.
-        _kill_tree(proc)
-        reader.join(timeout=_KILL_GRACE_S)
-    return code, "".join(list(tail))
-
-
 def _run_build(
     commands: list[str], cwd: Path, *, on_line: Callable[[str], None] | None = None
 ) -> tuple[bool, str, str]:
@@ -658,11 +559,16 @@ def _run_build(
         return False, "no build commands", ""
     joined = " && ".join(commands)
     try:
-        code, output = _run_command_tree(
-            joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S, on_line=on_line
+        result = run_tree(
+            joined,
+            cwd=cwd,
+            timeout_s=_BUILD_TIMEOUT_S,
+            on_line=on_line,
+            tail_chars=_OUTPUT_TAIL_CHARS,
         )
     except OSError as exc:
         return False, str(exc), ""
+    code, output = result.code, result.output
     if code is None:
         return False, f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds", output
     return code == 0, ("build passed" if code == 0 else f"build failed: exit={code}"), output
