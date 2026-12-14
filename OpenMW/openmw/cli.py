@@ -204,6 +204,7 @@ def console_cmd(
     import uvicorn
 
     from openmw.openvault.app import create_app
+    from openmw.openvault.dev_mode import DevModeRefusedError, dev_mode_requested, open_dev_vault
     from openmw.openvault.mesh.local_mesh import cortex_base_url
     from openmw.openvault.ports import resolve_port
     from openmw.openvault.vault.system_plane import SystemPlaneError, require_private_bind
@@ -218,8 +219,19 @@ def console_cmd(
     except SystemPlaneError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=2) from exc
+    dev_vault = None
+    if dev_mode_requested():
+        # OPENVAULT_DEV_MODE=1: loopback only, no production marker, throwaway
+        # vault unsealed at start. Refused means the process does not start.
+        try:
+            dev_vault = open_dev_vault(host)
+        except DevModeRefusedError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=2) from exc
+        typer.echo("OpenVault DEV MODE: throwaway vault, unsealed, never for customers.")
     resolved_cortex = cortex_url if cortex_url is not None else cortex_base_url()
     app = create_app(
+        vault=dev_vault,
         cortex_url=resolved_cortex,
         openide_url=openide_url,
         mock_health=mock_health,
@@ -235,6 +247,31 @@ def console_cmd(
     if open_browser and host in ("127.0.0.1", "localhost"):
         webbrowser.open(url)
     uvicorn.run(app, host=host, port=port, log_level="info", proxy_headers=False)
+
+
+@app.command("cli-shim")
+def cli_shim_cmd(
+    backend: str = typer.Option("claude-code", "--backend", help="claude-code, cursor, or grok."),
+    host: str = typer.Option("127.0.0.1", "--host", help="Loopback bind only."),
+    port: int = typer.Option(8091, "--port", help="Shim HTTP port."),
+) -> None:
+    """Serve a local model CLI as an OpenAI-compat endpoint for OpenVault's local hop."""
+    import uvicorn
+
+    from openmw.openvault.vault.auth import is_loopback
+    from openmw.openvault.vault.cli_shim import build_shim_app, resolve_backend
+
+    if not is_loopback(host.strip()):
+        typer.echo(f"cli-shim binds loopback only; refusing host {host!r}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        chosen = resolve_backend(backend)
+    except ValueError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from exc
+    typer.echo(f"OPENVAULT_LOCAL_BASE_URL=http://{host}:{port}/v1")
+    typer.echo(f"OPENVAULT_LOCAL_MODEL={chosen.model}")
+    uvicorn.run(build_shim_app(chosen), host=host, port=port, log_level="info")
 
 
 @app.command("demo-ui")

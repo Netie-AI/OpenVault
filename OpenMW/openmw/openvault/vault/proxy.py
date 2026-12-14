@@ -15,6 +15,7 @@ from typing import Any, Literal
 import httpx
 import structlog
 
+from openmw.openvault.dev_mode import dev_hop_refusal
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
@@ -100,8 +101,13 @@ def _policy_enables_anthropic(provider: str, role_models: tuple[str, ...] | None
     return provider == "anthropic" and role_models is not None
 
 
-def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) -> str | None:
+def _compat_skip(
+    label: str, provider: str, *, anthropic_enabled: bool = False, base_url: str = ""
+) -> str | None:
     """Why this hop cannot go through the OpenAI-compat /v1 spend path.
+
+    Dev mode (``OPENVAULT_DEV_MODE=1``) refuses an Anthropic API hop first,
+    policy or not: tests reach Claude Code only through the loopback CLI shim.
 
     ``anthropic_enabled`` is set only for an explicit policy hop. The adapter
     then serves ``/v1/chat/completions``. Every other anthropic candidate keeps
@@ -110,6 +116,9 @@ def _compat_skip(label: str, provider: str, *, anthropic_enabled: bool = False) 
     strict pin or a local-only request never carries a role step, so none of
     them can reach it (BANK-03).
     """
+    dev_refusal = dev_hop_refusal(provider, base_url)
+    if dev_refusal is not None:
+        return f"{label}: {dev_refusal}"
     if provider == ANTHROPIC:
         if anthropic_enabled:
             return None
@@ -1468,7 +1477,9 @@ async def _chat_completions_pass(
             url = f"{base}/chat/completions"
             headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
             anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
-            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
+            skip = _compat_skip(
+                cand.label, cand.provider, anthropic_enabled=anthropic_enabled, base_url=base
+            )
             if skip is not None:
                 errors.append(skip)
                 continue
@@ -1870,7 +1881,9 @@ async def _prepare_chat_stream_pass(
                 continue
 
             anthropic_enabled = _policy_enables_anthropic(cand.provider, role_models)
-            skip = _compat_skip(cand.label, cand.provider, anthropic_enabled=anthropic_enabled)
+            skip = _compat_skip(
+                cand.label, cand.provider, anthropic_enabled=anthropic_enabled, base_url=base
+            )
             if skip is not None:
                 errors.append(skip)
                 continue
