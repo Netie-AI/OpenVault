@@ -120,6 +120,7 @@ def main() -> int:
                             "auth_provider": "netie_email",
                             "local_part": f"sim{index}",
                         },
+                        headers=admin,
                     ),
                     200,
                 )
