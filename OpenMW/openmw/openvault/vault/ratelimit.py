@@ -347,10 +347,20 @@ class SseUsageCapture:
             obj = json.loads(payload)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             return
+        if not isinstance(obj, dict):
+            return
+        if not isinstance(obj.get("usage"), dict):
+            # Groq puts the counts on the final chunk under ``x_groq`` when the
+            # caller did not ask for include_usage (OpenVault#190).
+            vendor = obj.get("x_groq")
+            vendor_usage = vendor.get("usage") if isinstance(vendor, dict) else None
+            if not isinstance(vendor_usage, dict):
+                return
+            obj = {"usage": vendor_usage}
         got = usage_total_tokens(obj)
         if got is not None:
             self.total_tokens = got
-            usage = obj.get("usage") if isinstance(obj, dict) else None
+            usage = obj.get("usage")
             if isinstance(usage, dict):
                 prompt = usage.get("prompt_tokens")
                 completion = usage.get("completion_tokens")
