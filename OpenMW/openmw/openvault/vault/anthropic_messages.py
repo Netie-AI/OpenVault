@@ -36,9 +36,19 @@ Request mapping (OpenAI chat body -> ``POST /v1/messages``):
   values are a 400 on the current Claude models, so forwarding the caller's
   value would turn a working request into a hard failure.
 * ``thinking`` and ``effort`` are not sent. The models' own defaults apply.
-* Tools, images, ``stream`` and ``n > 1`` raise ``UnsupportedRequestError``.
-  ``call`` turns that into a typed 400. Image and tool parts are refused rather
-  than silently dropped, for the reason ``proxy._is_multimodal`` documents.
+* Tools (OpenVault#230). ``tools`` of ``type: function`` become Anthropic
+  ``tools`` (``parameters`` -> ``input_schema``). ``tool_choice`` ``auto`` and
+  ``none`` map; ``parallel_tool_calls: false`` sets ``disable_parallel_tool_use``.
+  Assistant ``tool_calls`` become ``tool_use`` blocks (arguments must be a JSON
+  object). ``role: tool`` messages become ``tool_result`` blocks in the next
+  user turn. A ``tool_use`` reply comes back as ``message.tool_calls`` with
+  ``finish_reason: tool_calls``. A forced ``tool_choice`` (``required`` or a
+  named function), legacy ``functions`` / ``function_call``, non-function tool
+  types, and tool history with no ``tools`` raise ``UnsupportedRequestError``.
+* Images, ``stream`` and ``n > 1`` raise ``UnsupportedRequestError``. ``call``
+  turns that into a typed 400; the proxy skips the hop and keeps walking.
+  Image parts are refused rather than silently dropped, for the reason
+  ``proxy._is_multimodal`` documents.
 
 Secrets: ``call`` takes a ``KeyHandle`` (a zero-argument callable), reveals the
 key only while building the request header, and never logs, returns or
@@ -137,6 +147,125 @@ class _Block:
     text: str
     cache_control: dict[str, str] | None = None
     stable: bool = False
+    # A non-text content block (tool_use / tool_result), sent as-is. ``text``
+    # is unused when set.
+    raw: dict[str, Any] | None = None
+
+
+def _has_body(block: _Block) -> bool:
+    return block.raw is not None or bool(block.text.strip())
+
+
+# --------------------------------------------------------------------------
+# tools (OpenVault#230)
+
+
+def _tools_payload(body: dict[str, Any]) -> list[dict[str, Any]]:
+    """OpenAI ``tools`` -> Anthropic ``tools``. Only ``type: function`` maps."""
+    if body.get("functions") or body.get("function_call"):
+        raise UnsupportedRequestError(
+            "legacy functions / function_call are not supported by the Anthropic adapter"
+        )
+    raw = body.get("tools")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise UnsupportedRequestError("tools must be a list")
+    out: list[dict[str, Any]] = []
+    for tool in raw:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            kind = tool.get("type") if isinstance(tool, dict) else type(tool).__name__
+            raise UnsupportedRequestError(f"tool type {kind!r} is not supported")
+        fn = tool.get("function")
+        if not isinstance(fn, dict):
+            raise UnsupportedRequestError("a function tool needs a function object")
+        name = fn.get("name")
+        if not isinstance(name, str) or not name:
+            raise UnsupportedRequestError("a function tool needs a name")
+        params = fn.get("parameters")
+        if params is None:
+            params = {"type": "object", "properties": {}}
+        if not isinstance(params, dict):
+            raise UnsupportedRequestError(f"tool {name!r} parameters must be an object")
+        item: dict[str, Any] = {"name": name, "input_schema": params}
+        description = fn.get("description")
+        if isinstance(description, str) and description:
+            item["description"] = description
+        out.append(item)
+    return out
+
+
+def _tool_choice_payload(body: dict[str, Any], *, has_tools: bool) -> dict[str, Any] | None:
+    """OpenAI ``tool_choice`` / ``parallel_tool_calls`` -> Anthropic ``tool_choice``.
+
+    ``auto`` and ``none`` map. ``required`` and a named function would be
+    Anthropic ``any`` / ``tool``, a 400 on the current Claude models while
+    thinking is on by default, so they raise and the proxy skips this hop.
+    """
+    choice = body.get("tool_choice")
+    parallel = body.get("parallel_tool_calls")
+    if choice is None and parallel is not False:
+        return None
+    if not has_tools:
+        raise UnsupportedRequestError("tool_choice without tools is not supported")
+    if choice is None or choice == "auto":
+        out: dict[str, Any] = {"type": "auto"}
+    elif choice == "none":
+        out = {"type": "none"}
+    elif choice == "required" or isinstance(choice, dict):
+        raise UnsupportedRequestError(
+            "a forced tool_choice is not supported by the Anthropic adapter"
+        )
+    else:
+        raise UnsupportedRequestError(f"tool_choice {choice!r} is not supported")
+    if parallel is False and out["type"] == "auto":
+        out["disable_parallel_tool_use"] = True
+    return out
+
+
+def _tool_use_blocks(tool_calls: Any) -> list[_Block]:
+    """Assistant ``tool_calls`` -> ``tool_use`` blocks. Arguments must be a JSON object."""
+    if not isinstance(tool_calls, list):
+        raise UnsupportedRequestError("tool_calls must be a list")
+    out: list[_Block] = []
+    for call in tool_calls:
+        if not isinstance(call, dict) or call.get("type", "function") != "function":
+            raise UnsupportedRequestError("only function tool_calls are supported")
+        fn = call.get("function")
+        call_id = call.get("id")
+        if not isinstance(fn, dict):
+            raise UnsupportedRequestError("a tool_call needs a function object")
+        name = fn.get("name")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str) or not name:
+            raise UnsupportedRequestError("a tool_call needs an id and a function name")
+        arguments = fn.get("arguments")
+        if arguments is None or (isinstance(arguments, str) and not arguments.strip()):
+            parsed: Any = {}
+        elif isinstance(arguments, str):
+            try:
+                parsed = json.loads(arguments)
+            except ValueError as exc:
+                raise UnsupportedRequestError(
+                    f"tool_call {call_id!r} arguments are not valid JSON"
+                ) from exc
+        else:
+            parsed = arguments
+        if not isinstance(parsed, dict):
+            raise UnsupportedRequestError(f"tool_call {call_id!r} arguments must be an object")
+        out.append(
+            _Block("", raw={"type": "tool_use", "id": call_id, "name": name, "input": parsed})
+        )
+    return out
+
+
+def _tool_result_block(msg: dict[str, Any], message_cc: dict[str, str] | None) -> _Block:
+    """One ``role: tool`` message -> a ``tool_result`` block for the next user turn."""
+    call_id = msg.get("tool_call_id")
+    if not isinstance(call_id, str) or not call_id:
+        raise UnsupportedRequestError("a tool message needs a tool_call_id")
+    text = _text_of(msg.get("content"), role="tool")
+    raw: dict[str, Any] = {"type": "tool_result", "tool_use_id": call_id, "content": text}
+    return _Block("", cache_control=message_cc, raw=raw)
 
 
 def _parse_cache_control(raw: Any) -> dict[str, str] | None:
@@ -216,14 +345,16 @@ def _blocks_of(content: Any, *, role: str, message_cc: dict[str, str] | None) ->
 
 
 def _block_payload(block: _Block) -> dict[str, Any]:
-    item: dict[str, Any] = {"type": "text", "text": block.text}
+    item: dict[str, Any] = (
+        dict(block.raw) if block.raw is not None else {"type": "text", "text": block.text}
+    )
     if block.cache_control is not None:
         item["cache_control"] = dict(block.cache_control)
     return item
 
 
 def _turn_content(blocks: list[_Block]) -> Any:
-    if len(blocks) == 1 and blocks[0].cache_control is None:
+    if len(blocks) == 1 and blocks[0].cache_control is None and blocks[0].raw is None:
         return blocks[0].text
     return [_block_payload(block) for block in blocks]
 
@@ -232,6 +363,8 @@ def _can_merge_strings(left: list[_Block], right: list[_Block]) -> bool:
     return (
         len(left) == 1
         and len(right) == 1
+        and left[0].raw is None
+        and right[0].raw is None
         and left[0].cache_control is None
         and right[0].cache_control is None
         and not left[0].stable
@@ -287,26 +420,48 @@ def to_anthropic_body(
     n = body.get("n")
     if isinstance(n, int) and n > 1:
         raise UnsupportedRequestError("n > 1 is not supported by the Anthropic adapter")
-    if body.get("tools") or body.get("functions") or body.get("tool_choice"):
-        raise UnsupportedRequestError("tools are not supported by the Anthropic adapter yet")
+    tools = _tools_payload(body)
+    tool_choice = _tool_choice_payload(body, has_tools=bool(tools))
 
     system_blocks: list[_Block] = []
     turns: list[tuple[str, list[_Block]]] = []
+    tool_history = False
     for msg in body.get("messages") or ():
         if not isinstance(msg, dict):
             raise UnsupportedRequestError("messages must be objects")
         role = msg.get("role")
-        if role in ("tool", "function") or msg.get("tool_calls"):
+        if role == "function" or msg.get("function_call"):
             raise UnsupportedRequestError(
-                "tool messages are not supported by the Anthropic adapter yet"
+                "legacy function messages are not supported by the Anthropic adapter"
             )
         message_cc = _parse_cache_control(msg.get("cache_control"))
+        if role == "tool":
+            # Tool results ride in the next user turn, in message order.
+            tool_history = True
+            result = _tool_result_block(msg, message_cc)
+            if turns and turns[-1][0] == "user":
+                turns[-1][1].append(result)
+            else:
+                turns.append(("user", [result]))
+            continue
+        tool_calls = msg.get("tool_calls")
+        if tool_calls and role != "assistant":
+            raise UnsupportedRequestError(f"{role} messages cannot carry tool_calls")
         blocks = _blocks_of(msg.get("content"), role=str(role), message_cc=message_cc)
+        if tool_calls:
+            tool_history = True
+            # Anthropic refuses an empty text block, and a tool-calling turn
+            # usually has null content.
+            uses = _tool_use_blocks(tool_calls)
+            kept = [block for block in blocks if block.text.strip()]
+            if not kept and message_cc is not None:
+                uses[-1].cache_control = message_cc
+            blocks = kept + uses
         if role in ("system", "developer"):
             if any(block.text.strip() or block.cache_control for block in blocks):
                 system_blocks.extend(blocks)
         elif role in ("user", "assistant"):
-            if not any(block.text.strip() for block in blocks):
+            if not any(_has_body(block) for block in blocks):
                 continue
             if turns and turns[-1][0] == role:
                 prev = turns[-1][1]
@@ -321,6 +476,9 @@ def to_anthropic_body(
 
     if not turns or turns[0][0] != "user":
         raise UnsupportedRequestError("the conversation must start with a non-empty user message")
+    if tool_history and not tools:
+        # Anthropic rejects tool_use / tool_result blocks with no tools defined.
+        raise UnsupportedRequestError("tool calls or results in messages need tools")
 
     caller_marks = [b for b in _iter_prompt_blocks(system_blocks, turns) if b.cache_control]
     if not caller_marks and prompt_cache_enabled():
@@ -371,6 +529,10 @@ def to_anthropic_body(
         out["stop_sequences"] = [stop]
     elif isinstance(stop, list) and stop:
         out["stop_sequences"] = [str(s) for s in stop if s]
+    if tools:
+        out["tools"] = tools
+    if tool_choice is not None:
+        out["tool_choice"] = tool_choice
     return out
 
 
@@ -403,6 +565,26 @@ def from_anthropic_response(
     )
     if json_mode:
         text = _strip_json(text)
+    tool_calls = [
+        {
+            "id": str(b.get("id") or ""),
+            "type": "function",
+            "function": {
+                "name": str(b.get("name") or ""),
+                "arguments": json.dumps(
+                    b.get("input") if isinstance(b.get("input"), dict) else {},
+                    separators=(",", ":"),
+                ),
+            },
+        }
+        for b in (blocks if isinstance(blocks, list) else ())
+        if isinstance(b, dict) and b.get("type") == "tool_use"
+    ]
+    message: dict[str, Any] = {"role": "assistant", "content": text}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        if not text:
+            message["content"] = None
     raw_usage = payload.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
     input_tokens = int(usage.get("input_tokens") or 0)
@@ -419,7 +601,7 @@ def from_anthropic_response(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": text},
+                "message": message,
                 "finish_reason": _FINISH_REASONS.get(stop_reason, "stop"),
             }
         ],
@@ -498,10 +680,10 @@ def _unsupported_body(message: str) -> dict[str, Any]:
 def refusal_for(body: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
     """The typed 400 ``call`` would return for this body, or ``None`` if it maps.
 
-    Lets the non-streaming proxy path refuse a request this adapter cannot
-    translate (tools, images, ``n > 1``) before it takes a spend hold or touches
-    the key. A stream request never gets here: the stream path skips the
-    anthropic hop and keeps walking.
+    Lets the non-streaming proxy path skip a hop this adapter cannot translate
+    (forced tool_choice, images, ``n > 1``) before it takes a spend hold or
+    touches the key. A stream request never gets here: the stream path skips
+    the anthropic hop and keeps walking.
     """
     try:
         to_anthropic_body(body)

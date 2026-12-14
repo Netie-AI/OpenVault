@@ -253,3 +253,34 @@ def test_404_is_model_unavailable_and_plain_400_is_dead() -> None:
     assert auth.attempt_class == "auth_fail"
     assert auth.candidate == "quarantine_key"
     assert auth.job == "continue_chain"
+
+
+def test_410_gone_is_model_unavailable_not_dead() -> None:
+    # OpenVault#230: a retired NVIDIA model answered 410 and ended the walk.
+    gone = classify_attempt(410, '{"detail":"Function not found for account"}')
+    assert gone.attempt_class == "model_unavailable"
+    assert gone.job == "continue_chain"
+    assert gone.candidate == "eject_for_job"
+    assert gone.counts_as_hard_fail is False
+    assert gone.trip_provider_breaker is False
+
+
+def test_410_on_hop_1_is_served_by_hop_2(vault: KeyVault) -> None:
+    primary = _hop(vault, "groq-a", role="primary", secret="gsk-test-ov230-aaaa")
+    backup = _hop(vault, "groq-b", role="backup", secret="gsk-test-ov230-bbbb")
+    mgr = FallbackManager(vault)
+    gone = _response(410, f'{{"detail":"{_RESP}"}}')
+    ok = _response(200, '{"id":"chatcmpl-hop2"}', {"id": "chatcmpl-hop2", "choices": []})
+    mock = _client(gone, ok)
+    trace = HopTrace()
+
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=mock):
+        status, payload = asyncio.run(chat_completions(vault, mgr, _chat(_MODEL_A), trace=trace))
+
+    assert status == 200
+    assert isinstance(payload, dict)
+    assert payload.get("id") == "chatcmpl-hop2"
+    assert trace.vault_key_id == backup.id
+    assert mock.post.await_count == 2
+    assert mgr._circuit(primary.id).park_until is None
+    assert mgr._circuit(primary.id).failures == 0

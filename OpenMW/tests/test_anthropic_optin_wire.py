@@ -479,7 +479,11 @@ def test_a_per_request_cap_below_the_floor_skips_claude_with_a_reason(
 @pytest.mark.parametrize(
     "extra",
     [
-        {"tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]},
+        # Plain tools translate since OpenVault#230; a forced choice still does not.
+        {
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            "tool_choice": "required",
+        },
         {"n": 2},
         {"stream": True},
     ],

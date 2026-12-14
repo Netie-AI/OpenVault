@@ -1355,6 +1355,7 @@ async def chat_completions(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
+    anthropic_skips: list[tuple[int, dict[str, Any]]] = []
     local_fail_reason = REASON_UNREACHABLE
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
@@ -1414,13 +1415,16 @@ async def chat_completions(
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
             if cand.provider == ANTHROPIC:
-                # Tools and n > 1 do not map. Say so with a typed 400 before any
-                # hold, key use or upstream call. Images were skipped above (no
-                # vision model) and stream takes prepare_chat_stream, which skips.
+                # A shape the adapter cannot map (forced tool_choice, n > 1) skips
+                # this hop before any hold, key use or upstream call, and the walk
+                # goes on (OpenVault#230). Images were skipped above (no vision
+                # model) and stream takes prepare_chat_stream, which also skips.
                 refused = anthropic_messages.refusal_for(work)
                 if refused is not None:
-                    trace.error_type = ANTHROPIC_UNSUPPORTED
-                    return refused
+                    reason = refused[1]["error"]["message"]
+                    errors.append(f"{cand.label}: unsupported ({reason})")
+                    anthropic_skips.append(refused)
+                    continue
 
             limited = 0
             already_parked = 0
@@ -1625,6 +1629,14 @@ async def chat_completions(
         # "all hops failed" here would blame the pool for the caller's prompt.
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
+
+    if anthropic_skips and considered == len(anthropic_skips):
+        # Only the anthropic hop could take this request and it cannot map the
+        # shape. That is the caller's request, so it stays the typed 400.
+        trace.error_type = ANTHROPIC_UNSUPPORTED
+        status, refusal = anthropic_skips[0]
+        refusal["error"]["details"] = errors
+        return status, refusal
 
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)

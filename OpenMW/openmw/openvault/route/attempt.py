@@ -59,8 +59,13 @@ def _body_says_model_unavailable(error_text: str | None) -> bool:
 
 
 def _is_model_unavailable(status: int, error_text: str | None) -> bool:
-    """404 always. 400/422 only when the body names a dead model."""
-    if status == 404:
+    """404 and 410 always. 400/422 only when the body names a dead model.
+
+    410 Gone is what a retired catalog model answers (NVIDIA
+    ``nemotron-3-super-120b-a12b``, OpenVault#230). It is that hop's model, not
+    the caller's request, so the walk goes on.
+    """
+    if status in (404, 410):
         return True
     return status in (400, 422) and _body_says_model_unavailable(error_text)
 
