@@ -523,19 +523,57 @@ def _park_key_if_every_model_limited(
     )
 
 
-#: Top-level request fields OpenVault reads or a caller uses as a label, and no
-#: upstream chat API defines. ``schema`` is a caller's name for its response schema
-#: (DMS sends ``"schema": "QualifierVerifyReply"`` next to ``response_format``). A
-#: strict OpenAI-compatible upstream (NVIDIA) answers an unknown top-level field with
-#: HTTP 400, and a 400 ends the walk, so it must not leave the gateway. The real JSON
-#: schema travels in ``response_format`` and is forwarded unchanged.
-GATEWAY_ONLY_FIELDS: tuple[str, ...] = ("role", "service_id", "schema")
+#: Request flags the walk reads (``pop_local_only``, ``pop_strict``) and then drops.
+GATEWAY_FLAG_FIELDS: tuple[str, ...] = ("local_only", "strict")
+
+#: Every top-level request field the gateway owns. No upstream chat API defines
+#: them, and a strict OpenAI-compatible upstream (Groq, Google, NVIDIA) answers an
+#: unknown top-level property with HTTP 400, so none of them may leave the gateway.
+#:
+#: * ``role``, ``service_id``: the route role and the caller id; both arrive on the
+#:   SpendGuard.
+#: * ``schema``: a caller's name for its response schema (DMS sends
+#:   ``"schema": "GrainReading"`` next to ``response_format``). The real JSON schema
+#:   travels in ``response_format`` and is forwarded unchanged.
+#: * ``reading``: the DMS grain reading number (dms grain_ai.py). A client-side
+#:   label, never a model parameter.
+#: * ``local_only``, ``strict``: the walk flags above.
+#:
+#: Any other undeclared field still goes upstream as sent (``ChatBody`` is
+#: ``extra="allow"`` on purpose). Add a field here only when the gateway owns it.
+GATEWAY_ONLY_FIELDS: tuple[str, ...] = (
+    "role",
+    "service_id",
+    "schema",
+    "reading",
+    *GATEWAY_FLAG_FIELDS,
+)
 
 
-def drop_gateway_fields(body: dict[str, Any]) -> None:
-    """Remove gateway-only fields in place before any upstream call."""
+def drop_gateway_fields(body: dict[str, Any], *, keep_flags: bool = False) -> None:
+    """Remove gateway-only fields in place before any upstream call.
+
+    ``keep_flags`` leaves ``local_only`` and ``strict`` for the walk to read.
+    """
     for name in GATEWAY_ONLY_FIELDS:
+        if keep_flags and name in GATEWAY_FLAG_FIELDS:
+            continue
         body.pop(name, None)
+
+
+def _gateway_written_fields(caller: dict[str, Any], hop_body: dict[str, Any]) -> tuple[str, ...]:
+    """Top-level fields OpenVault wrote into this hop that the caller did not send as-is.
+
+    ``model`` is left out: an upstream answer about the model is classified as a
+    dead model already, and the word is in too many unrelated error bodies.
+    """
+    return tuple(
+        sorted(
+            name
+            for name, value in hop_body.items()
+            if name != "model" and (name not in caller or caller[name] != value)
+        )
+    )
 
 
 def _non_retryable(
@@ -1770,6 +1808,7 @@ async def _chat_completions_pass(
                         status_code,
                         body_text if status_code >= 400 else None,
                         headers=dict(resp.headers),
+                        gateway_fields=_gateway_written_fields(work, hop_body),
                     )
                     _ledger_attempt(
                         vault,
@@ -2178,7 +2217,10 @@ async def _prepare_chat_stream_pass(
                     # the status and the short reason code.
                     body_text = err_bytes.decode("utf-8", errors="replace")
                     outcome = classify_attempt(
-                        resp.status_code, body_text, headers=dict(resp.headers)
+                        resp.status_code,
+                        body_text,
+                        headers=dict(resp.headers),
+                        gateway_fields=_gateway_written_fields(payload, hop_payload),
                     )
                     _ledger_attempt(
                         vault,

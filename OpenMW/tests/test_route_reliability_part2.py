@@ -1,0 +1,346 @@
+"""OV-ROUTE-RELIABILITY-01 (#190, part 2): body fields, output 400s, exhaustion, seal, caps.
+
+No network and no real keys: upstream httpx is mocked and every secret is a
+placeholder string. Each test reproduces one defect from the 2026-11-06 probe.
+Part 1 (stream usage, broken streams, malformed 200, probe slot) is in
+``test_route_reliability.py``.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+from openmw.openvault.app import create_app
+from openmw.openvault.route.attempt import classify_attempt
+from openmw.openvault.route.breaker import reset_all_circuit_breakers
+from openmw.openvault.vault.crypto import Seal
+from openmw.openvault.vault.route_policy import POLICY_ENV, reset_pending
+from openmw.openvault.vault.store import KeyRecord, KeyVault
+
+_HOSTS = {
+    "groq": "https://api.groq.com/openai/v1",
+    "google": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "nvidia": "https://integrate.api.nvidia.com/v1",
+    "sea_lion": "https://api.sea-lion.ai/v1",
+    "openai": "https://api.openai.com/v1",
+    "mistral": "https://api.mistral.ai/v1",
+}
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch: pytest.MonkeyPatch) -> Any:
+    for name in (
+        POLICY_ENV,
+        "OPENVAULT_LOCAL_BASE_URL",
+        "OPENVAULT_MAX_OUTPUT_TOKENS",
+        "OPENVAULT_EGRESS_PACE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    reset_all_circuit_breakers()
+    reset_pending()
+    yield
+    reset_all_circuit_breakers()
+    reset_pending()
+
+
+@pytest.fixture()
+def vault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> KeyVault:
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "home"))
+    return KeyVault(db_path=tmp_path / "keys.db", seal=Seal(Fernet.generate_key()))
+
+
+def _key(vault: KeyVault, provider: str, priority: int = 0, **extra: Any) -> KeyRecord:
+    record = vault.create(
+        label=f"{provider}-{priority}",
+        provider=provider,
+        secret=f"placeholder-{provider}-{priority}-not-a-key",
+        role="primary",
+        priority=priority,
+        base_url=_HOSTS[provider],
+        **extra,
+    )
+    vault.set_precheck(record.id, status="ok", latency_ms=5.0, error=None)
+    return record
+
+
+def _client(vault: KeyVault) -> TestClient:
+    app = create_app(
+        vault=vault,
+        mock_health=True,
+        enable_precheck_loop=False,
+        cortex_url="http://127.0.0.1:9",
+    )
+    return TestClient(app, client=("127.0.0.1", 5555))
+
+
+class _Recorder:
+    """Non-streaming httpx stand-in that answers each POST from a queue."""
+
+    def __init__(self, *responses: MagicMock) -> None:
+        self.urls: list[str] = []
+        self.bodies: list[dict[str, Any]] = []
+        self._responses = list(responses)
+        mock = MagicMock()
+        mock.post = AsyncMock(side_effect=self._post)
+        mock.__aenter__ = AsyncMock(return_value=mock)
+        mock.__aexit__ = AsyncMock(return_value=None)
+        mock.aclose = AsyncMock(return_value=None)
+        self.mock = mock
+
+    async def _post(self, url: str, **kwargs: Any) -> MagicMock:
+        self.urls.append(url)
+        self.bodies.append(json.loads(json.dumps(kwargs.get("json") or {})))
+        if not self._responses:
+            raise AssertionError(f"unexpected upstream call {url}")
+        return self._responses.pop(0)
+
+    @property
+    def providers(self) -> list[str]:
+        found: list[str] = []
+        for url in self.urls:
+            match = [p for p, base in _HOSTS.items() if url.startswith(base)]
+            found.append(match[0] if match else url)
+        return found
+
+
+def _resp(status: int, *, body: Any = None, text: str = "", headers: Any = None) -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = status
+    resp.text = text if text else (json.dumps(body) if body is not None else "")
+    resp.headers = dict(headers or {})
+    resp.json = MagicMock(return_value=body if body is not None else {})
+    return resp
+
+
+def _ok(model: str, prompt: int = 4, completion: int = 2) -> MagicMock:
+    return _resp(
+        200,
+        body={
+            "id": "chatcmpl-mock",
+            "model": model,
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+            },
+        },
+    )
+
+
+def _err400(message: str, *, code: str = "", param: str | None = None, **extra: Any) -> MagicMock:
+    err: dict[str, Any] = {"message": message, "type": "invalid_request_error"}
+    if code:
+        err["code"] = code
+    if param is not None:
+        err["param"] = param
+    err.update(extra)
+    return _resp(400, body={"error": err})
+
+
+def _post(client: TestClient, rec: _Recorder, body: dict[str, Any]) -> Any:
+    payload = {"model": "auto", "messages": [{"role": "user", "content": "hello"}], **body}
+    with patch("openmw.openvault.vault.proxy.httpx.AsyncClient", return_value=rec.mock):
+        return client.post("/v1/chat/completions", json=payload)
+
+
+class _StreamResp:
+    def __init__(self, status: int, chunks: list[bytes], err: bytes = b"") -> None:
+        self.status_code = status
+        self.headers: dict[str, str] = {"content-type": "text/event-stream"}
+        self._chunks = chunks
+        self._err = err
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        for c in self._chunks:
+            yield c
+
+    async def aread(self) -> bytes:
+        return self._err
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _stream_client(sent: list[dict[str, Any]], answers: list[_StreamResp]) -> Any:
+    class _Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def build_request(self, *args: Any, **kwargs: Any) -> object:
+            sent.append(json.loads(json.dumps(kwargs.get("json") or {})))
+            return object()
+
+        async def send(self, request: object, *, stream: bool = False) -> _StreamResp:
+            if not answers:
+                raise AssertionError("unexpected upstream stream call")
+            return answers.pop(0)
+
+        async def aclose(self) -> None:
+            return None
+
+    return _Client
+
+
+def _stream_post(
+    client: TestClient, client_cls: Any, body: dict[str, Any]
+) -> tuple[int, bytes, dict[str, str]]:
+    payload = {"messages": [{"role": "user", "content": "hello"}], "stream": True, **body}
+    with (
+        patch("openmw.openvault.vault.proxy.httpx.AsyncClient", client_cls),
+        client.stream("POST", "/v1/chat/completions", json=payload) as resp,
+    ):
+        data = b"".join(resp.iter_bytes())
+        return resp.status_code, data, dict(resp.headers)
+
+
+_DELTA = b'data: {"id":"1","choices":[{"delta":{"content":"hi"}}]}\n\n'
+_DONE = b"data: [DONE]\n\n"
+
+
+# --- defect 1: dms-01, gateway-owned body fields ------------------------------
+
+#: The grain body DMS sends (dms grain_ai.py: role, reading, schema next to messages).
+_GRAIN = {
+    "role": "grain",
+    "reading": 1,
+    "schema": "GrainReading",
+    "response_format": {"type": "json_object"},
+}
+_OPENAI_CHAT_FIELDS = {
+    "model",
+    "messages",
+    "response_format",
+    "max_tokens",
+    "max_completion_tokens",
+    "stream",
+    "stream_options",
+    "temperature",
+}
+
+
+def test_dms_grain_body_sends_no_gateway_field_upstream(vault: KeyVault) -> None:
+    """Before the fix ``reading`` went to groq, which answers 400 to an unknown field."""
+    _key(vault, "groq")
+    rec = _Recorder(_ok("openai/gpt-oss-20b"))
+    resp = _post(_client(vault), rec, _GRAIN)
+    assert resp.status_code == 200, resp.text
+    sent = rec.bodies[0]
+    for name in ("reading", "schema", "role", "service_id", "local_only", "strict"):
+        assert name not in sent, name
+    assert set(sent) <= _OPENAI_CHAT_FIELDS, sorted(sent)
+    assert sent["response_format"] == {"type": "json_object"}
+
+
+def test_dms_grain_stream_sends_no_gateway_field_upstream(vault: KeyVault) -> None:
+    _key(vault, "groq")
+    sent: list[dict[str, Any]] = []
+    status, data, _ = _stream_post(
+        _client(vault), _stream_client(sent, [_StreamResp(200, [_DELTA, _DONE])]), _GRAIN
+    )
+    assert status == 200, data
+    assert "reading" not in sent[0]
+    assert "schema" not in sent[0]
+    assert set(sent[0]) <= _OPENAI_CHAT_FIELDS, sorted(sent[0])
+
+
+def test_gateway_field_list_is_one_place() -> None:
+    from openmw.openvault.vault.proxy import GATEWAY_ONLY_FIELDS, drop_gateway_fields
+
+    assert {"role", "service_id", "schema", "reading", "local_only", "strict"} <= set(
+        GATEWAY_ONLY_FIELDS
+    )
+    body = {name: 1 for name in GATEWAY_ONLY_FIELDS} | {"messages": [], "model": "auto"}
+    drop_gateway_fields(body)
+    assert body == {"messages": [], "model": "auto"}
+    flagged = {"local_only": True, "strict": True, "reading": 1}
+    drop_gateway_fields(flagged, keep_flags=True)
+    assert flagged == {"local_only": True, "strict": True}
+
+
+_PAID = "gpt-4o-mini"
+
+
+def _policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, doc: dict[str, Any]) -> None:
+    path = tmp_path / "route_policy.override.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    monkeypatch.setenv(POLICY_ENV, str(path))
+
+
+def test_400_on_a_field_the_gateway_wrote_moves_to_the_next_hop(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capped paid stream gets ``stream_options.include_usage`` from the gateway.
+
+    The caller sent no ``stream_options``. An upstream refusing that property
+    refused the gateway's body, not the caller's request, so the walk goes on
+    to the next hop instead of returning 400 non_retryable.
+    """
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {
+                "summarize": [
+                    {"provider": "openai", "model": _PAID},
+                    {"provider": "groq", "model": "openai/gpt-oss-20b"},
+                ]
+            },
+            "models": {f"openai/{_PAID}": {"usd_per_1m_in": 0.15, "usd_per_1m_out": 0.6}},
+            "caps": {"callers": {"svc": {"daily_usd": 5}}},
+        },
+    )
+    paid = _key(vault, "openai")
+    _key(vault, "groq")
+    sent: list[dict[str, Any]] = []
+    refusal = json.dumps(
+        {"error": {"message": "property 'stream_options' is unsupported", "param": None}}
+    ).encode()
+    answers = [_StreamResp(400, [], err=refusal), _StreamResp(200, [_DELTA, _DONE])]
+    status, data, _ = _stream_post(
+        _client(vault),
+        _stream_client(sent, answers),
+        {"role": "summarize", "service_id": "svc", "max_tokens": 64},
+    )
+    assert status == 200, data
+    assert b"[DONE]" in data
+    assert [b["model"] for b in sent] == [_PAID, "openai/gpt-oss-20b"]
+    assert sent[0]["stream_options"] == {"include_usage": True}
+
+    from openmw.openvault.route.breaker import get_circuit_breaker
+
+    assert get_circuit_breaker(paid.id).failure_count == 0  # key health untouched
+
+
+def test_400_on_the_callers_own_field_still_ends_the_walk(vault: KeyVault) -> None:
+    _key(vault, "groq")
+    _key(vault, "google")
+    rec = _Recorder(_err400("property 'frobnicate' is unsupported"))
+    resp = _post(_client(vault), rec, {"role": "grain", "frobnicate": 1})
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["type"] == "openvault_non_retryable"
+    assert rec.providers == ["groq"]
+
+
+def test_classify_gateway_body_400() -> None:
+    text = json.dumps({"error": {"message": "property 'stream_options' is unsupported"}})
+    outcome = classify_attempt(400, text, gateway_fields=("stream_options",))
+    assert outcome.attempt_class == "gateway_body"
+    assert outcome.job == "continue_chain"
+    assert outcome.candidate == "eject_for_job"
+    assert not outcome.counts_as_hard_fail
+    # A name that is only a substring of another word is not a match.
+    other = classify_attempt(
+        400, '{"error":"bad stream_options_x"}', gateway_fields=("stream_options",)
+    )
+    assert other.job == "dead"
+    assert classify_attempt(400, text).job == "dead"
