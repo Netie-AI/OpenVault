@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -247,25 +247,96 @@ def project_deploy_lock(project_key: str) -> Iterator[None]:
             _ACTIVE_DEPLOYS.pop(project_key, None)
 
 
+_BUILD_TIMEOUT_S = 600.0
+#: After a tree kill, how long to wait for the pipes to close before giving up
+#: on the output. Bounded so a process that escaped the kill cannot hold the
+#: request, and with it the project deploy lock, forever.
+_KILL_GRACE_S = 10.0
+
+
+def build_commands(stack: Any) -> list[str]:
+    """The commands the local build step runs: install, then build. Never start.
+
+    ``suggested_build`` is a display list that ends with the start command, and
+    a start command is a server that does not exit. Chaining it into the build
+    launched the app on the operator's machine and held the step until the
+    timeout (ov#191).
+    """
+    install = (getattr(stack, "install_command", "") or "").strip()
+    build = (getattr(stack, "build_command", "") or "").strip()
+    return [c for c in (install, build) if c]
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill ``proc`` and everything it started. Never raises."""
+    if os.name == "nt":
+        # cmd.exe dies on proc.kill(), but its children keep the pipes open.
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                check=False,
+                capture_output=True,
+                timeout=30.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("ship_build_taskkill_failed", error=str(exc))
+    else:
+        import signal
+
+        # start_new_session made the shell a group leader: pgid == pid.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError):
+        proc.kill()
+
+
+def _run_command_tree(command: str, *, cwd: Path, timeout_s: float) -> tuple[int | None, str]:
+    """Run a shell command in its own process group. Returns (exit code, output).
+
+    The exit code is ``None`` when the command timed out; the whole tree is
+    killed before the output is read, so the call always returns.
+    """
+    group: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        **group,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return None, out or ""
+    return proc.returncode, out or ""
+
+
 def _run_build(commands: list[str], cwd: Path) -> tuple[bool, str]:
     if not commands:
         return False, "no build commands"
-    # Safety: only run first suggested command chain split by &&
     joined = " && ".join(commands)
     try:
-        proc = subprocess.run(
-            joined,
-            shell=True,
-            cwd=str(cwd),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=600.0,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        code, output = _run_command_tree(joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S)
+    except OSError as exc:
         return False, str(exc)
-    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    return proc.returncode == 0, detail[:4000] or f"exit={proc.returncode}"
+    detail = output.strip()
+    if code is None:
+        reason = f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds"
+        return False, f"{reason}\n{detail[:4000]}".strip()
+    return code == 0, detail[:4000] or f"exit={code}"
 
 
 def _from_env(
@@ -727,13 +798,12 @@ def _run_ship_engine_locked(
     build_here = run_build or needs_local_build(target)
 
     # Local build (off unless this target needs an artifact from this machine)
-    if build_here and stack.suggested_build:
-        steps.append(
-            EngineStep("build", "Local build", "running", " -> ".join(stack.suggested_build))
-        )
+    local_build = build_commands(stack)
+    if build_here and local_build:
+        steps.append(EngineStep("build", "Local build", "running", " -> ".join(local_build)))
         # Detected commands belong to stack.root_directory — in a monorepo that
         # is the sub-app, not the repo root.
-        ok_b, detail = _run_build(stack.suggested_build, Path(work_path, stack.root_directory))
+        ok_b, detail = _run_build(local_build, Path(work_path, stack.root_directory))
         steps[-1].status = "pass" if ok_b else "fail"
         steps[-1].detail = detail
     elif build_here:
