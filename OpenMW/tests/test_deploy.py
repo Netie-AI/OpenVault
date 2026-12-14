@@ -156,3 +156,34 @@ def test_domain_guide_and_cicd_and_one_press(
     assert pbody["ship_id"]
     assert pbody["domain_guide"]["hostname"] == "app.example.com"
     assert pbody["cicd"]["status"] == "present"
+
+
+def test_roll_gate_never_claims_a_rollback_that_does_not_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ov#191: no target has a rollback, and vendor OpenShip is not a product path (DR-0003)."""
+    from types import SimpleNamespace
+
+    from openmw.openvault.ship import deploy as deploy_mod
+    from openmw.openvault.ship.deploy import build_deploy_plan, execute_deploy
+
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ovhome"))
+    project = tmp_path / "app"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"demo"}', encoding="utf-8")
+    # A run the executor calls ready: the wording on the "pass" branch is the claim.
+    monkeypatch.setattr(
+        deploy_mod,
+        "execute_openship_plan",
+        lambda plan, **_: SimpleNamespace(
+            adapter={}, ship_id=plan.ship_id, executed=True, ready=True, steps=[]
+        ),
+    )
+
+    plan = execute_deploy(build_deploy_plan(project_path=str(project)), simulate=True)
+
+    roll = next(g for g in plan.gates if g.id == "roll")
+    assert roll.status == "pass"
+    assert "openship roll rollback" not in roll.detail
+    assert "rollback ready" not in roll.title.lower()
+    assert "no rollback" in roll.detail.lower()
