@@ -33,6 +33,7 @@ OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 _HISTORY_STATUSES = frozenset({"ok", "auth_fail", "rate_limit", "error", "timeout"})
 SITE_PASSWORD_NOT_HOP = "site password, not an LLM hop"
 LITELLM_PROXY_DOWN = "LiteLLM proxy not running on :4000"
+CHAT_REFUSAL_KEPT = "chat refused; only a chat probe 2xx clears it"
 
 
 @dataclass(frozen=True)
@@ -191,6 +192,32 @@ def _key_ref(key_id: str) -> str:
     return key_id[:8] if key_id else ""
 
 
+def _keep_chat_refusal(
+    vault: KeyVault, record: KeyRecord, result: PrecheckResult
+) -> PrecheckResult:
+    """A models-list or ``/api/v1/key`` 200 does not clear a chat refusal.
+
+    OpenRouter's ``/api/v1/key`` answers 200 on a key whose chat is refused
+    (OpenVault#201: 13 keys, 324 chat 403s, all still ``ok``). A key the chat
+    path quarantined stays ``auth_fail`` until a chat probe returns 2xx.
+    """
+    if result.status != "ok" or record.precheck_status != "auth_fail":
+        return result
+    # Local import: chat_probe imports this module.
+    from openmw.openvault.vault.chat_probe import is_chat_unusable
+
+    if not is_chat_unusable(vault.db_path, record.id):
+        return result
+    return PrecheckResult(
+        record.id,
+        "auth_fail",
+        result.latency_ms,
+        CHAT_REFUSAL_KEPT,
+        limit_remaining=result.limit_remaining,
+        is_free_tier=result.is_free_tier,
+    )
+
+
 async def precheck_one(vault: KeyVault, key_id: str) -> PrecheckResult:
     record = vault.get(key_id)
     if record is None:
@@ -264,7 +291,7 @@ async def precheck_one(vault: KeyVault, key_id: str) -> PrecheckResult:
             error="secret missing",
         )
         return PrecheckResult(key_id, "error", None, "secret missing")
-    result = await probe_key(record, secret)
+    result = _keep_chat_refusal(vault, record, await probe_key(record, secret))
     vault.set_precheck(
         key_id,
         status=result.status,

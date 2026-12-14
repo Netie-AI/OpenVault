@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sqlite3
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
@@ -24,7 +25,14 @@ from openmw.openvault.vault.budget import (
     prepare_hop_body,
     resolve_requested_budget,
 )
+from openmw.openvault.vault.chat_probe import mark_chat_refused
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
+from openmw.openvault.vault.egress import (
+    EgressGate,
+    ReleasingStream,
+    open_gate,
+    reset_trace_for_retry,
+)
 from openmw.openvault.vault.fallback import FallbackManager, note_key_used
 from openmw.openvault.vault.free_keys_onboard import looks_like_site_password_key
 from openmw.openvault.vault.hop_attempts import record_hop_attempt
@@ -675,6 +683,12 @@ def _apply_outcome(
 
     if outcome.candidate == "quarantine_key":
         vault.set_precheck(key_id, status="auth_fail", latency_ms=None, error=error)
+        # Sticky (OpenVault#201): a models-list precheck 200 cannot clear a
+        # chat refusal. Only a chat probe 2xx does.
+        try:
+            mark_chat_refused(vault.db_path, key_id, error_text=error_text or error)
+        except sqlite3.Error:
+            log.warning("openvault_chat_refusal_not_recorded", key_ref=key_id[:8])
         return
 
     if outcome.candidate == "eject_for_job":
@@ -1342,6 +1356,58 @@ async def chat_completions(
 ) -> tuple[int, dict[str, Any] | str]:
     """Try each healthy hop until one succeeds.
 
+    With ``OPENVAULT_EGRESS_PACE=1`` a busy upstream key is skipped, not waited
+    on. A walk that served nothing because keys were busy waits for a slot up
+    to the pace queue deadline, then returns 429 ``openvault_all_hops_busy``
+    (OpenVault#201). Flag off, this is one walk, as before.
+    """
+    trace = trace if trace is not None else HopTrace()
+    gate = open_gate(spend.policy if spend is not None else None)
+    if gate is None:
+        return await _chat_completions_pass(
+            vault, fallback, body, timeout_s=timeout_s, trace=trace, tenant=tenant, spend=spend
+        )
+    while True:
+        gate.begin_pass()
+        try:
+            status, payload = await _chat_completions_pass(
+                vault,
+                fallback,
+                body,
+                timeout_s=timeout_s,
+                trace=trace,
+                tenant=tenant,
+                spend=spend,
+                gate=gate,
+            )
+        finally:
+            gate.release_held()
+        if not gate.should_wait(trace, status):
+            return status, payload
+        if not await gate.wait():
+            return gate.refusal(trace, _error_details(payload))
+        reset_trace_for_retry(trace)
+
+
+def _error_details(payload: object) -> list[str]:
+    err = payload.get("error") if isinstance(payload, dict) else None
+    details = err.get("details") if isinstance(err, dict) else None
+    return [str(d) for d in details] if isinstance(details, list) else []
+
+
+async def _chat_completions_pass(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    body: dict[str, Any],
+    *,
+    timeout_s: float = 60.0,
+    trace: HopTrace | None = None,
+    tenant: str = "",
+    spend: SpendGuard | None = None,
+    gate: EgressGate | None = None,
+) -> tuple[int, dict[str, Any] | str]:
+    """One walk over the hops. ``gate`` is None when egress pacing is off.
+
     Returns ``(status_code, payload)``. Pass ``trace`` to learn which hop
     actually served — the usage ledger cannot attribute spend without it, and
     the return tuple is unpacked by four test modules that do not want it.
@@ -1369,8 +1435,20 @@ async def chat_completions(
     errors.extend(_role_walk_notes(candidates, spend))
     async with httpx.AsyncClient(timeout=timeout_s) as client:
         for cand, role_models in _walk_plan(candidates, spend):
+            if gate is not None:
+                # The previous hop is done; its key slot goes back now.
+                gate.release_held()
             considered += 1
             if _provider_denied(spend, cand, errors):
+                continue
+            if (
+                gate is not None
+                and not cand.served_local
+                and gate.enter_hop(cand.provider, cand.key_id) is None
+            ):
+                # A full or held key is skipped, not waited on (OpenVault#201).
+                # Before the breaker, so a busy skip never spends a probe slot.
+                errors.append(f"{cand.label}: key busy")
                 continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
@@ -1469,6 +1547,15 @@ async def chat_completions(
                     errors.append(f"{cand.label}: {decision.refusal}")
                     continue
                 hop_body = decision.body
+                if (
+                    gate is not None
+                    and not cand.served_local
+                    and not gate.may_send(cand.provider, cand.key_id)
+                ):
+                    # Paced or held by a 429 hint. Checked before the spend hold.
+                    errors.append(f"{cand.label}: key paced")
+                    leave_hop = True
+                    break
                 before_admit = resolve_requested_budget(hop_body)[0]
                 blocked = _admit_hop(spend, cand, model, hop_body, prompt_estimate)
                 if blocked is not None:
@@ -1550,6 +1637,8 @@ async def chat_completions(
                     reason=outcome.reason or "",
                 )
                 err = f"HTTP {status_code}"
+                if gate is not None and status_code == 429 and not cand.served_local:
+                    gate.note_upstream_429(cand.key_id, dict(resp.headers))
                 snippet = provider_error_text(body_text, status=status_code)
                 step = _on_model_outcome(
                     vault, fallback, cand, outcome, err, model, error_text=snippet
@@ -1680,7 +1769,51 @@ async def prepare_chat_stream(
     On success returns ``(status, async_iterator[bytes])``. On failure returns
     ``(status, error_payload)`` so the gateway can still emit a JSON error
     with the correct HTTP status (streaming cannot change status mid-flight).
+
+    With ``OPENVAULT_EGRESS_PACE=1`` the served key's slot travels with the
+    iterator and is freed at stream end, on a client disconnect, on
+    ``CancelledError``, or when an unread stream is collected (OpenVault#201).
     """
+    trace = trace if trace is not None else HopTrace()
+    gate = open_gate(spend.policy if spend is not None else None)
+    if gate is None:
+        return await _prepare_chat_stream_pass(
+            vault, fallback, body, timeout_s=timeout_s, trace=trace, tenant=tenant, spend=spend
+        )
+    while True:
+        gate.begin_pass()
+        try:
+            status, result = await _prepare_chat_stream_pass(
+                vault,
+                fallback,
+                body,
+                timeout_s=timeout_s,
+                trace=trace,
+                tenant=tenant,
+                spend=spend,
+                gate=gate,
+            )
+        finally:
+            gate.release_held()
+        if not isinstance(result, dict) or not gate.should_wait(trace, status):
+            return status, result
+        if not await gate.wait():
+            return gate.refusal(trace, _error_details(result))
+        reset_trace_for_retry(trace)
+
+
+async def _prepare_chat_stream_pass(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    body: dict[str, Any],
+    *,
+    timeout_s: float = 120.0,
+    trace: HopTrace | None = None,
+    tenant: str = "",
+    spend: SpendGuard | None = None,
+    gate: EgressGate | None = None,
+) -> tuple[int, dict[str, Any] | AsyncIterator[bytes]]:
+    """One streaming walk. ``gate`` is None when egress pacing is off."""
     trace = trace if trace is not None else HopTrace()
     request_id = uuid.uuid4().hex
     work = dict(body)
@@ -1708,8 +1841,19 @@ async def prepare_chat_stream(
     errors.extend(_role_walk_notes(candidates, spend))
     try:
         for cand, role_models in _walk_plan(candidates, spend):
+            if gate is not None:
+                gate.release_held()
             considered += 1
             if _provider_denied(spend, cand, errors):
+                continue
+            if (
+                gate is not None
+                and not cand.served_local
+                and gate.enter_hop(cand.provider, cand.key_id) is None
+            ):
+                # A full or held key is skipped, not waited on (OpenVault#201).
+                # Before the breaker, so a busy skip never spends a probe slot.
+                errors.append(f"{cand.label}: key busy")
                 continue
             breaker = _hop_breaker(cand)
             if not breaker.acquire_probe_slot():
@@ -1809,6 +1953,15 @@ async def prepare_chat_stream(
                     continue
                 hop_payload = decision.body
                 hop_payload["stream"] = True
+                if (
+                    gate is not None
+                    and not cand.served_local
+                    and not gate.may_send(cand.provider, cand.key_id)
+                ):
+                    # Paced or held by a 429 hint. Checked before the spend hold.
+                    errors.append(f"{cand.label}: key paced")
+                    leave_hop = True
+                    break
                 before_admit = resolve_requested_budget(hop_payload)[0]
                 blocked = _admit_hop(spend, cand, model, hop_payload, prompt_estimate, stream=True)
                 if blocked is not None:
@@ -1886,6 +2039,8 @@ async def prepare_chat_stream(
                         reason=outcome.reason or "",
                     )
                     err = f"HTTP {resp.status_code}"
+                    if gate is not None and resp.status_code == 429 and not cand.served_local:
+                        gate.note_upstream_429(cand.key_id, dict(resp.headers))
                     snippet = provider_error_text(body_text, status=resp.status_code)
                     step = _on_model_outcome(
                         vault, fallback, cand, outcome, err, model, error_text=snippet
@@ -1979,7 +2134,16 @@ async def prepare_chat_stream(
                         await response.aclose()
                         await _close_client()
 
-                return resp.status_code, _byte_iter()
+                if gate is None:
+                    return resp.status_code, _byte_iter()
+
+                async def _close_unread(response: httpx.Response = resp) -> None:
+                    await response.aclose()
+                    await _close_client()
+
+                return resp.status_code, ReleasingStream(
+                    _byte_iter(), gate.hand_off(), on_close=_close_unread
+                )
 
             if (
                 not sent_any

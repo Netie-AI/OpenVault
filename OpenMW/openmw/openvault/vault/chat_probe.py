@@ -224,6 +224,36 @@ def chat_unusable_ids(db_path: Path) -> set[str]:
     return {str(row["key_id"]) for row in rows}
 
 
+def is_chat_unusable(db_path: Path, key_id: str) -> bool:
+    """True when this key's last chat-level result marked it unusable. Read only."""
+    if not db_path.is_file():
+        return False
+    with contextlib.closing(_connect(db_path)) as conn, conn:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_probe'"
+        ).fetchone()
+        if found is None:
+            return False
+        row = conn.execute("SELECT unusable FROM chat_probe WHERE key_id=?", (key_id,)).fetchone()
+    return row is not None and bool(int(row["unusable"]))
+
+
+def mark_chat_refused(db_path: Path, key_id: str, *, error_text: str) -> None:
+    """The chat path was refused (401/403/deactivated). Only a chat 2xx clears it.
+
+    Uses the ``chat_probe`` table that already exists for this flag, so no
+    ``keys`` column is added (OpenVault#201 slice C). ``checked_at`` is now,
+    so the quarantine probe's first try is one backoff step from here.
+    """
+    _save_status(
+        db_path,
+        key_id=key_id,
+        status="auth_fail",
+        error_text=error_text,
+        unusable=True,
+    )
+
+
 def _save_status(
     db_path: Path,
     *,
@@ -446,6 +476,12 @@ def _apply_http(
         unusable=unusable,
         checked_at=checked_at,
     )
+    if 200 <= code < 300:
+        record = vault.get(key_id)
+        if record is not None and record.precheck_status == "auth_fail":
+            # A chat 2xx is the one result that lifts a chat-path quarantine.
+            vault.set_precheck(key_id, status="ok", latency_ms=None, error=None)
+            log.info("openvault_chat_probe_cleared_auth_fail", key_ref=key_id[:8])
     if park:
         fallback.record_park(
             key_id,
@@ -693,3 +729,124 @@ class ChatProbeLoop:
                     error=clip_error_text(type(exc).__name__),
                 )
             await asyncio.sleep(self._interval_s)
+
+
+#: Backoff between chat probes of a quarantined key (OpenVault#201 slice C):
+#: 15 min, then 1 h, then every 6 h. Not the 86400s scheduled pass. A
+#: low-cap provider still waits its own 6 h floor (``probe_gap_s``).
+QUARANTINE_PROBE_BACKOFF_S: tuple[float, ...] = (15.0 * 60.0, 60.0 * 60.0, 6.0 * 60.0 * 60.0)
+QUARANTINE_PROBE_TICK_S = 60.0
+# Misses since the last 2xx, per key. Process memory: after a restart the
+# ladder starts at 15 min again, measured from the stored ``checked_at``.
+_quarantine_misses: dict[str, int] = {}
+
+
+def quarantine_gap_s(key_id: str) -> float:
+    step = min(_quarantine_misses.get(key_id, 0), len(QUARANTINE_PROBE_BACKOFF_S) - 1)
+    return QUARANTINE_PROBE_BACKOFF_S[step]
+
+
+def reset_quarantine_backoff() -> None:
+    """Tests only."""
+    _quarantine_misses.clear()
+
+
+async def probe_quarantined_chats(
+    vault: KeyVault,
+    fallback: FallbackManager,
+    *,
+    client: httpx.AsyncClient | None = None,
+    timeout_s: float | None = None,
+    now: float | None = None,
+) -> list[ChatProbeResult]:
+    """Chat-probe each ``auth_fail`` key whose backoff step has passed.
+
+    A 2xx clears the quarantine (see ``_apply_http``) and resets the ladder.
+    Anything else moves the key one step down the ladder.
+    """
+    if vault.seal.is_sealed:
+        return []
+    stamp = time.time() if now is None else float(now)
+    due: list[str] = []
+    for record in vault.list_keys():
+        if not record.enabled or record.precheck_status != "auth_fail":
+            continue
+        if chat_probe_target(record.provider) is None:
+            continue
+        last = _last_checked_at(vault.db_path, record.id)
+        if last is not None and (stamp - last) < quarantine_gap_s(record.id):
+            continue
+        due.append(record.id)
+    if not due:
+        return []
+    limit_s = chat_probe_timeout_s() if timeout_s is None else float(timeout_s)
+    owns = client is None
+    http = client or httpx.AsyncClient(timeout=limit_s, trust_env=False, follow_redirects=False)
+    results: list[ChatProbeResult] = []
+    try:
+        for key_id in due:
+            try:
+                result = await probe_key_chat(
+                    vault,
+                    fallback,
+                    key_id,
+                    client=http,
+                    timeout_s=limit_s,
+                    now=stamp,
+                    interval_s=quarantine_gap_s(key_id),
+                )
+            except Exception as exc:
+                log.warning(
+                    "openvault_quarantine_probe_key_error",
+                    key_ref=key_id[:8],
+                    error=clip_error_text(type(exc).__name__),
+                )
+                continue
+            if result.status == "skipped":
+                continue
+            code = result.http_status
+            if code is not None and 200 <= code < 300:
+                _quarantine_misses.pop(key_id, None)
+            else:
+                _quarantine_misses[key_id] = _quarantine_misses.get(key_id, 0) + 1
+            results.append(result)
+        return results
+    finally:
+        if owns:
+            await http.aclose()
+
+
+class QuarantineProbeLoop:
+    """Wakes every minute; probes only quarantined keys whose backoff is up."""
+
+    def __init__(
+        self,
+        vault: KeyVault,
+        fallback: FallbackManager,
+        *,
+        tick_s: float = QUARANTINE_PROBE_TICK_S,
+        timeout_s: float | None = None,
+    ) -> None:
+        self._vault = vault
+        self._fallback = fallback
+        self._tick_s = tick_s
+        self._timeout_s = chat_probe_timeout_s() if timeout_s is None else float(timeout_s)
+        self._stop = False
+
+    def stop(self) -> None:
+        self._stop = True
+
+    async def run_forever(self) -> None:
+        import asyncio
+
+        while not self._stop:
+            try:
+                await probe_quarantined_chats(
+                    self._vault, self._fallback, timeout_s=self._timeout_s
+                )
+            except Exception as exc:
+                log.warning(
+                    "openvault_quarantine_probe_loop_error",
+                    error=clip_error_text(type(exc).__name__),
+                )
+            await asyncio.sleep(self._tick_s)

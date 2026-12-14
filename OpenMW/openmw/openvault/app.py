@@ -139,11 +139,13 @@ from openmw.openvault.vault.auth import AuthRefusedError, resolve_caller
 from openmw.openvault.vault.budget import configured_ceiling, resolve_requested_budget
 from openmw.openvault.vault.chat_probe import (
     ChatProbeLoop,
+    QuarantineProbeLoop,
     chat_probe_interval_s,
     chat_probe_timeout_s,
 )
 from openmw.openvault.vault.cortex_key import tenant_key_payload
 from openmw.openvault.vault.crypto import Seal, VaultCryptoError, VaultSealedError
+from openmw.openvault.vault.egress import CallerSlot, release_on_collect
 from openmw.openvault.vault.env_ingest import ingest_environment, scan_environment
 from openmw.openvault.vault.fallback import FallbackConfig, FallbackManager
 from openmw.openvault.vault.free_keys_onboard import catalog_base_url, looks_like_site_password_key
@@ -1401,6 +1403,10 @@ def create_app(
     task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
     chat_holder: dict[str, ChatProbeLoop | None] = {"loop": None}
     chat_task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
+    quarantine_holder: dict[str, QuarantineProbeLoop | asyncio.Task[None] | None] = {
+        "loop": None,
+        "task": None,
+    }
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
@@ -1441,6 +1447,13 @@ def create_app(
                 interval_s=chat_loop.interval_s,
                 timeout_s=chat_loop.timeout_s,
             )
+            # OpenVault#201: a chat-refused key is re-probed on a 15m/1h/6h
+            # ladder, not the 86400s pass. Only a chat 2xx lets it back in.
+            quarantine_loop = QuarantineProbeLoop(
+                state_vault, fallback, timeout_s=chat_probe_timeout_s()
+            )
+            quarantine_holder["loop"] = quarantine_loop
+            quarantine_holder["task"] = asyncio.create_task(quarantine_loop.run_forever())
         log.info(
             "openvault_local_mesh_ready",
             cortex_url=cortex_url,
@@ -1461,6 +1474,14 @@ def create_app(
             chat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_task
+        q_loop = quarantine_holder["loop"]
+        if isinstance(q_loop, QuarantineProbeLoop):
+            q_loop.stop()
+        q_task = quarantine_holder["task"]
+        if isinstance(q_task, asyncio.Task):
+            q_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await q_task
 
     docs_on = dev_docs_enabled()
     app = FastAPI(
@@ -3934,6 +3955,17 @@ def create_app(
 
     @app.post("/v1/chat/completions", response_model=None)
     async def v1_chat(body: ChatBody, request: Request) -> JSONResponse | StreamingResponse:
+        # OpenVault#201 slice B: the caller's in-flight slot is freed on every
+        # exit here, unless a stream took it (then the stream frees it).
+        slot = CallerSlot()
+        try:
+            return await _v1_chat_admitted(body, request, slot)
+        finally:
+            slot.release_unless_handed()
+
+    async def _v1_chat_admitted(
+        body: ChatBody, request: Request, slot: CallerSlot
+    ) -> JSONResponse | StreamingResponse:
         try:
             caller = resolve_caller(request, api_keys=state_api_keys)
         except AuthRefusedError as refusal:
@@ -4150,6 +4182,29 @@ def create_app(
         for ceiling in (configured_ceiling(), spend.max_tokens_cap):
             if ceiling is not None:
                 max_tokens = min(max_tokens, ceiling)
+        if not slot.enter(limiter, identity, tier):
+            # Fair share: this caller already has max_in_flight open. Other
+            # callers are not touched, and no token budget was taken.
+            trace.error_type = "rate_limited"
+            _record_usage(
+                status=429,
+                total_tokens=0,
+                estimated=False,
+                stream=bool(body.stream),
+                limited_by="in_flight",
+            )
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": "too many concurrent requests for this caller; retry later",
+                        "type": "rate_limited",
+                        "limited_by": "in_flight",
+                    },
+                    **empty_stamps(),
+                },
+                headers={**limiter.headers_for(identity, tier=tier), "Retry-After": "1"},
+            )
         decision = limiter.reserve(
             identity, tier=tier, prompt_tokens=prompt_tokens, max_tokens=max_tokens
         )
@@ -4205,6 +4260,8 @@ def create_app(
             so = payload.get("stream_options")
             want_usage = (isinstance(so, dict) and bool(so.get("include_usage"))) or spend.holding
 
+            release_caller = slot.hand_off()
+
             async def _stream() -> Any:
                 # TestClient/ASGI can run generator cleanup more than once; settle
                 # must be once-only or refunds stack and spent drops to ~0.
@@ -4249,10 +4306,18 @@ def create_app(
                             capture.feed(chunk)
                         yield chunk
                 finally:
-                    _settle_once()
+                    try:
+                        _settle_once()
+                    finally:
+                        release_caller()
 
+            body_iter = _stream()
+            # A client gone before the first chunk never starts the generator,
+            # so its finally never runs. Collection frees the caller slot; the
+            # proxy's ReleasingStream goes with it and frees the key slot.
+            release_on_collect(body_iter, release_caller)
             return StreamingResponse(
-                _stream(),
+                body_iter,
                 status_code=status,
                 media_type="text/event-stream",
                 headers={

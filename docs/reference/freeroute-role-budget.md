@@ -377,3 +377,56 @@ Behaviour that differs from the OpenAI-compatible hops:
 - **Catalog.** `anthropic` lists the three models in `chat_models` for display. It
   stays `openai_compatible: false` and `spendable: false`, and is in no default pool.
   A key for it is still added through the existing precheck, not a chat probe.
+
+## Egress pacing, caller in-flight cap, sticky auth_fail (OV-LOAD-20, Refs #201)
+
+`OPENVAULT_EGRESS_PACE=1` turns on the first two. Any other value (unset
+included) leaves the walk as it was. Turn it on after the OV-LOAD-20 proof
+(`OpenMW/tests/test_load_concurrent_clients.py`) and one founder soak on the box.
+
+### `pace` block (per upstream key)
+
+```json
+"pace": {
+  "queue_deadline_ms": 2000,
+  "default": {"max_in_flight": 2, "source": "..."},
+  "providers": {"groq": {"requests": 30, "window_ms": 60000, "source": "<console URL>"}},
+  "keys": {"<vault key id>": {"max_in_flight": 1, "source": "..."}}
+}
+```
+
+- Order: `default`, then `providers.<name>`, then `keys.<vault key id>`. Each field
+  a later layer sets wins. An operator file merges `providers` and `keys` by id.
+- `max_in_flight` caps concurrent sends on one vault key. `requests` per
+  `window_ms` paces sends over a trailing window. The two window fields go together.
+- Every entry that sets a number has a `source`: the provider console or docs page,
+  or the decision that set a gateway default. A number with no source is refused at
+  load, like a paid model with no price. The shipped file sets only a gateway default
+  of 2 in flight per key; no provider rate is shipped.
+- A full, paced, or 429-held key is skipped, not waited on. A walk that served
+  nothing because keys were busy waits for a slot up to `queue_deadline_ms`, then
+  returns 429 `openvault_all_hops_busy` with `Retry-After`.
+- An upstream 429 with `Retry-After` (seconds or a date) or `X-RateLimit-Reset`
+  holds that key for the hint, capped at 1 h. The existing park still applies.
+- The slot is freed when the hop ends, on any error or `CancelledError`, at stream
+  end, on a client disconnect, and when an unread stream is collected.
+
+### Caller in-flight cap
+
+`TierLimits.max_in_flight`: free 2, pro 4, service 4, local none. A caller at the cap
+gets 429 `rate_limited` with `limited_by: "in_flight"` and `Retry-After: 1`, before
+any token budget is reserved. Other callers are not touched.
+
+Ops, no code: give each client its own `ov_` key and set
+`OPENVAULT_REQUIRE_API_KEY=1`. Without that, every keyless loopback client shares one
+uncapped `local` bucket.
+
+### A chat refusal stays out
+
+A chat-path 401/403 (or deactivated account) sets `precheck_status=auth_fail` and
+marks the key unusable in the `chat_probe` table. The 60 s models-list precheck, and
+OpenRouter's `/api/v1/key`, cannot set it back to `ok`; the key keeps `auth_fail`
+with the error "chat refused; only a chat probe 2xx clears it". A chat probe 2xx
+clears it. Quarantined keys are chat-probed on a 15 min, 1 h, then 6 h ladder (the
+ladder is process memory; a restart starts it at 15 min from the stored
+`checked_at`). Low-cap providers keep their 6 h floor. No `keys` column was added.
