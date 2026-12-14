@@ -207,7 +207,7 @@ class BudgetLease:
             calls=int(summary.get("requests", len(events))),
             usd=usd,
             cost_unknown=unknown,
-            failed=int(summary.get("failed", 0)),
+            failed=int(summary.get("failed_requests", 0)),
         )
 
     def close(self) -> LeaseReport:
