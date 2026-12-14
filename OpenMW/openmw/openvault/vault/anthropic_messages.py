@@ -345,7 +345,9 @@ def _blocks_of(content: Any, *, role: str, message_cc: dict[str, str] | None) ->
 
 
 def _block_payload(block: _Block) -> dict[str, Any]:
-    item: dict[str, Any] = dict(block.raw) if block.raw is not None else {"type": "text", "text": block.text}
+    item: dict[str, Any] = (
+        dict(block.raw) if block.raw is not None else {"type": "text", "text": block.text}
+    )
     if block.cache_control is not None:
         item["cache_control"] = dict(block.cache_control)
     return item
