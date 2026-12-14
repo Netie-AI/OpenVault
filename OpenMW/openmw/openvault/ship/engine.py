@@ -14,10 +14,10 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 
@@ -33,6 +33,14 @@ from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.inject import HOST_ENV_LABELS
 from openmw.openvault.ship.library import ensure_local_clone, inspect_folder, inspect_github_url
 
+if TYPE_CHECKING:
+    from openmw.openvault.ship.hosts.base import HostAdapter
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
+
 log = structlog.get_logger()
 
 StepStatus = Literal["pass", "fail", "pending", "skipped", "simulated", "running"]
@@ -44,6 +52,8 @@ class EngineStep:
     title: str
     status: StepStatus
     detail: str = ""
+    #: Host step only: app env names the adapter placed on the host. Names only.
+    env_delivered: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -247,25 +257,96 @@ def project_deploy_lock(project_key: str) -> Iterator[None]:
             _ACTIVE_DEPLOYS.pop(project_key, None)
 
 
+_BUILD_TIMEOUT_S = 600.0
+#: After a tree kill, how long to wait for the pipes to close before giving up
+#: on the output. Bounded so a process that escaped the kill cannot hold the
+#: request, and with it the project deploy lock, forever.
+_KILL_GRACE_S = 10.0
+
+
+def build_commands(stack: Any) -> list[str]:
+    """The commands the local build step runs: install, then build. Never start.
+
+    ``suggested_build`` is a display list that ends with the start command, and
+    a start command is a server that does not exit. Chaining it into the build
+    launched the app on the operator's machine and held the step until the
+    timeout (ov#191).
+    """
+    install = (getattr(stack, "install_command", "") or "").strip()
+    build = (getattr(stack, "build_command", "") or "").strip()
+    return [c for c in (install, build) if c]
+
+
+def _kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill ``proc`` and everything it started. Never raises."""
+    if os.name == "nt":
+        # cmd.exe dies on proc.kill(), but its children keep the pipes open.
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                check=False,
+                capture_output=True,
+                timeout=30.0,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("ship_build_taskkill_failed", error=str(exc))
+    else:
+        import signal
+
+        # start_new_session made the shell a group leader: pgid == pid.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError):
+        proc.kill()
+
+
+def _run_command_tree(command: str, *, cwd: Path, timeout_s: float) -> tuple[int | None, str]:
+    """Run a shell command in its own process group. Returns (exit code, output).
+
+    The exit code is ``None`` when the command timed out; the whole tree is
+    killed before the output is read, so the call always returns.
+    """
+    group: dict[str, Any] = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    proc = subprocess.Popen(
+        command,
+        shell=True,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        **group,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        try:
+            out, _ = proc.communicate(timeout=_KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return None, out or ""
+    return proc.returncode, out or ""
+
+
 def _run_build(commands: list[str], cwd: Path) -> tuple[bool, str]:
     if not commands:
         return False, "no build commands"
-    # Safety: only run first suggested command chain split by &&
     joined = " && ".join(commands)
     try:
-        proc = subprocess.run(
-            joined,
-            shell=True,
-            cwd=str(cwd),
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=600.0,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        code, output = _run_command_tree(joined, cwd=cwd, timeout_s=_BUILD_TIMEOUT_S)
+    except OSError as exc:
         return False, str(exc)
-    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()
-    return proc.returncode == 0, detail[:4000] or f"exit={proc.returncode}"
+    detail = output.strip()
+    if code is None:
+        reason = f"Command {joined!r} timed out after {_BUILD_TIMEOUT_S} seconds"
+        return False, f"{reason}\n{detail[:4000]}".strip()
+    return code == 0, detail[:4000] or f"exit={code}"
 
 
 def _from_env(
@@ -282,6 +363,85 @@ def _from_env(
     return default
 
 
+def cloudflare_pages_adapter(host_env: Mapping[str, str] | None) -> CloudflarePagesAdapter:
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+
+    return CloudflarePagesAdapter(
+        api_token=_from_env(host_env, "CLOUDFLARE_API_TOKEN"),
+        account_id=_from_env(host_env, "CLOUDFLARE_ACCOUNT_ID"),
+    )
+
+
+def spaceship_ftp_adapter(host_env: Mapping[str, str] | None) -> SpaceshipFtpAdapter:
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+
+    return SpaceshipFtpAdapter(
+        host=_from_env(host_env, "SPACESHIP_FTP_HOST"),
+        user=_from_env(host_env, "SPACESHIP_FTP_USER"),
+        password=_from_env(host_env, "SPACESHIP_FTP_PASS"),
+        remote_dir=_from_env(host_env, "SPACESHIP_FTP_DIR"),
+        public_url=_from_env(host_env, "SPACESHIP_PUBLIC_URL"),
+        env_dir=_from_env(host_env, "SPACESHIP_FTP_ENV_DIR"),
+    )
+
+
+def coolify_adapter(host_env: Mapping[str, str] | None) -> CoolifyAdapter:
+    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
+
+    return CoolifyAdapter(
+        base_url=_from_env(host_env, "COOLIFY_URL"),
+        api_token=_from_env(host_env, "COOLIFY_TOKEN"),
+        app_uuid=_from_env(host_env, "COOLIFY_APP_UUID"),
+    )
+
+
+def netlify_adapter(host_env: Mapping[str, str] | None) -> NetlifyAdapter:
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+
+    return NetlifyAdapter(
+        api_token=_from_env(host_env, "NETLIFY_AUTH_TOKEN"),
+        site_id=_from_env(host_env, "NETLIFY_SITE_ID"),
+    )
+
+
+def vps_ssh_adapter(
+    host_env: Mapping[str, str] | None, *, vps_host: str, stack: Any = None
+) -> VpsSshAdapter:
+    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
+
+    return VpsSshAdapter(
+        host=vps_host,
+        user=_from_env(host_env, "OPENVAULT_VPS_USER", "root") or "root",
+        port=int(_from_env(host_env, "OPENVAULT_VPS_PORT", "22") or "22"),
+        key_path=_from_env(host_env, "OPENVAULT_VPS_KEY", "") or "",
+        stack=stack,
+        replicas=int(_from_env(host_env, "OPENVAULT_VPS_REPLICAS", "2") or "2"),
+    )
+
+
+def host_adapter(
+    target: str, *, host_env: Mapping[str, str] | None, vps_host: str = ""
+) -> HostAdapter | None:
+    """The adapter a deploy to ``target`` would use, built from the same credentials.
+
+    Preflight calls this so that "ready" is a statement about the credentials
+    the host step will actually read: vault rows by exact label (see
+    ``inject.TARGET_HOST_LABELS``), then process env. ``None`` for targets with
+    no adapter (local_demo, aws_guide).
+    """
+    if target == "cloudflare_pages":
+        return cloudflare_pages_adapter(host_env)
+    if target == "spaceship_ftp":
+        return spaceship_ftp_adapter(host_env)
+    if target == "coolify":
+        return coolify_adapter(host_env)
+    if target == "netlify":
+        return netlify_adapter(host_env)
+    if target == "vps_ssh":
+        return vps_ssh_adapter(host_env, vps_host=vps_host)
+    return None
+
+
 def _host_cloudflare_pages(
     *,
     work_path: Path,
@@ -296,8 +456,6 @@ def _host_cloudflare_pages(
     case that the old ``simulated`` host step would have reported as a
     successful deploy with a URL that did not exist.
     """
-    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
-
     if not run_build:
         return (
             EngineStep(
@@ -327,9 +485,7 @@ def _host_cloudflare_pages(
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
 
-    token = _from_env(host_env, "CLOUDFLARE_API_TOKEN")
-    account = _from_env(host_env, "CLOUDFLARE_ACCOUNT_ID")
-    adapter = CloudflarePagesAdapter(api_token=token, account_id=account)
+    adapter = cloudflare_pages_adapter(host_env)
 
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
@@ -367,24 +523,19 @@ def _host_spaceship_ftp(
     Never invents ``https://netie.ai``. URL comes from SPACESHIP_PUBLIC_URL
     only after a successful probe.
     """
-    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
-
     output_dir = (getattr(stack, "output_directory", "") or "").strip() or "."
     root = getattr(stack, "root_directory", "") or ""
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
-    adapter = SpaceshipFtpAdapter(
-        host=_from_env(host_env, "SPACESHIP_FTP_HOST"),
-        user=_from_env(host_env, "SPACESHIP_FTP_USER"),
-        password=_from_env(host_env, "SPACESHIP_FTP_PASS"),
-        remote_dir=_from_env(host_env, "SPACESHIP_FTP_DIR"),
-        public_url=_from_env(host_env, "SPACESHIP_PUBLIC_URL"),
-        env_dir=_from_env(host_env, "SPACESHIP_FTP_ENV_DIR"),
-    )
+    adapter = spaceship_ftp_adapter(host_env)
     result = adapter.deploy(artifact, project=project, env=dict(ship_env or {}))
+    delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", "Spaceship FTP", "fail", result.detail), ""
-    return EngineStep("host", "Spaceship FTP", "pass", result.detail), result.url or ""
+        return EngineStep("host", "Spaceship FTP", "fail", result.detail, delivered), ""
+    return (
+        EngineStep("host", "Spaceship FTP", "pass", result.detail, delivered),
+        result.url or "",
+    )
 
 
 def _host_coolify(
@@ -397,14 +548,8 @@ def _host_coolify(
 
     Coolify builds from the app's configured source — no local artifact upload.
     """
-    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
-
     project = hostname.split(".")[0] if hostname else work_path.name
-    adapter = CoolifyAdapter(
-        base_url=_from_env(host_env, "COOLIFY_URL"),
-        api_token=_from_env(host_env, "COOLIFY_TOKEN"),
-        app_uuid=_from_env(host_env, "COOLIFY_APP_UUID"),
-    )
+    adapter = coolify_adapter(host_env)
     # Artifact path unused by Coolify; pass work_path for protocol symmetry.
     result = adapter.deploy(work_path, project=project)
     if not result.ok:
@@ -437,8 +582,6 @@ def _host_netlify(
     Same honesty as Cloudflare Pages: needs a built artifact directory. URL
     comes only from Netlify's deploy response — never constructed.
     """
-    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
-
     if not run_build:
         return (
             EngineStep(
@@ -468,10 +611,7 @@ def _host_netlify(
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
 
-    adapter = NetlifyAdapter(
-        api_token=_from_env(host_env, "NETLIFY_AUTH_TOKEN"),
-        site_id=_from_env(host_env, "NETLIFY_SITE_ID"),
-    )
+    adapter = netlify_adapter(host_env)
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
         return EngineStep("host", "Netlify", "fail", result.detail), ""
@@ -506,8 +646,6 @@ def _host_vps_ssh(
     server address is ``pending`` (the user has nothing to deploy to yet), not
     ``fail`` — everything after that is a real failure with a real reason.
     """
-    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
-
     label = f"Your VPS {vps_host}" if vps_host else "Your VPS"
     if not vps_host:
         return (
@@ -522,22 +660,16 @@ def _host_vps_ssh(
         )
 
     project = remote_project_name(hostname=hostname, project_path=str(work_path))
-    adapter = VpsSshAdapter(
-        host=vps_host,
-        user=_from_env(host_env, "OPENVAULT_VPS_USER", "root") or "root",
-        port=int(_from_env(host_env, "OPENVAULT_VPS_PORT", "22") or "22"),
-        key_path=_from_env(host_env, "OPENVAULT_VPS_KEY", "") or "",
-        stack=stack,
-        replicas=int(_from_env(host_env, "OPENVAULT_VPS_REPLICAS", "2") or "2"),
-    )
+    adapter = vps_ssh_adapter(host_env, vps_host=vps_host, stack=stack)
     result = adapter.deploy(
         work_path,
         project=project,
         hostname=hostname,
         env=dict(ship_env or {}),
     )
+    delivered = list(result.env_delivered)
     if not result.ok:
-        return EngineStep("host", label, "fail", result.detail), ""
+        return EngineStep("host", label, "fail", result.detail, delivered), ""
 
     detail = result.detail
     if hostname:
@@ -548,7 +680,18 @@ def _host_vps_ssh(
             )
             detail = f"{detail} · {domain.detail}{f' [{records}]' if records else ''}"
 
-    return EngineStep("host", label, "pass", detail), result.url
+    return EngineStep("host", label, "pass", detail, delivered), result.url
+
+
+_HOST_TITLES: dict[str, str] = {
+    "spaceship_ftp": "Spaceship FTP",
+    "cloudflare_pages": "Cloudflare Pages",
+    "coolify": "Coolify",
+    "netlify": "Netlify",
+    "vps_ssh": "Your VPS",
+    "aws_guide": "AWS teach plan",
+    "local_demo": "Local demo",
+}
 
 
 def run_ship_engine(
@@ -727,13 +870,12 @@ def _run_ship_engine_locked(
     build_here = run_build or needs_local_build(target)
 
     # Local build (off unless this target needs an artifact from this machine)
-    if build_here and stack.suggested_build:
-        steps.append(
-            EngineStep("build", "Local build", "running", " -> ".join(stack.suggested_build))
-        )
+    local_build = build_commands(stack)
+    if build_here and local_build:
+        steps.append(EngineStep("build", "Local build", "running", " -> ".join(local_build)))
         # Detected commands belong to stack.root_directory — in a monorepo that
         # is the sub-app, not the repo root.
-        ok_b, detail = _run_build(stack.suggested_build, Path(work_path, stack.root_directory))
+        ok_b, detail = _run_build(local_build, Path(work_path, stack.root_directory))
         steps[-1].status = "pass" if ok_b else "fail"
         steps[-1].detail = detail
     elif build_here:
@@ -761,7 +903,30 @@ def _run_ship_engine_locked(
     # response that already carries an observed URL) may set public_url.
     public = ""
     dep_mode = "local_engine"
-    if target == "spaceship_ftp":
+    # A failed detect or local build stops here. The host step would otherwise
+    # upload whatever stale output directory is on disk (or, for Spaceship FTP,
+    # the project folder) and the record would say "failed" about a site that
+    # had just changed.
+    blocker = next(
+        (
+            s
+            for s in steps
+            if s.status == "fail"
+            and (s.id == "detect" or (s.id == "build" and s.title == "Local build"))
+        ),
+        None,
+    )
+    if blocker is not None:
+        what = "build" if blocker.id == "build" else "stack detection"
+        steps.append(
+            EngineStep(
+                "host",
+                _HOST_TITLES.get(target, "Host"),
+                "skipped",
+                f"{what} failed: nothing was published",
+            )
+        )
+    elif target == "spaceship_ftp":
         step, public = _host_spaceship_ftp(
             work_path=Path(work_path),
             stack=stack,
@@ -778,6 +943,7 @@ def _run_ship_engine_locked(
                 "Spaceship FTP",
                 "fail",
                 "deploy reported success but no observed public URL - refusing to invent one",
+                step.env_delivered,
             )
             public = ""
     elif target == "cloudflare_pages":
@@ -855,6 +1021,7 @@ def _run_ship_engine_locked(
                 "Your VPS",
                 "fail",
                 "deploy reported success but no observed URL — refusing to invent one",
+                step.env_delivered,
             )
             public = ""
         else:

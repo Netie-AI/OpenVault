@@ -409,7 +409,7 @@ def build_deploy_plan(
     gates.append(
         Gate(
             "roll",
-            "Roll update / rollback ready",
+            "Roll update",
             "pending",
             (
                 "After green gates: install or update apps+services only "
@@ -525,7 +525,7 @@ def execute_deploy(
         if gate.id == "roll":
             gate.status = "pass" if executed.ready else "fail"
             gate.detail = (
-                "roll complete — rollback via openship roll rollback"
+                "roll complete — no rollback exists yet; redeploy the previous version to undo"
                 if executed.ready
                 else "roll failed — see openship steps"
             )

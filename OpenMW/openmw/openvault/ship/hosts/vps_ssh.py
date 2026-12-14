@@ -450,6 +450,8 @@ class VpsSshAdapter:
     credential_provider = "vps_ssh"
     # We build on the user's box - that is the point of "we host it".
     needs_local_build = False
+    # deploy(env=...) puts a docker --env-file on the box for container apps.
+    delivers_app_env = True
 
     def __init__(
         self,
@@ -790,8 +792,13 @@ class VpsSshAdapter:
             return DeployResult(ok=False, detail=err)
 
         if plan.mode == "static":
+            # Files behind Caddy: no process exists to receive env, so none is
+            # delivered (and env_delivered stays empty).
             return self._deploy_static(plan)
-        return self._deploy_container(plan, env or {})
+        written: list[str] = []
+        result = self._deploy_container(plan, env or {}, written)
+        result.env_delivered = written
+        return result
 
     def _build_static_remotely(self, plan: SitePlan) -> tuple[bool, str]:
         """Build a static site in a throwaway container on the box.
@@ -861,7 +868,10 @@ class VpsSshAdapter:
             detail=f"Live at {url} — static files served by Caddy on your VPS ({detail})",
         )
 
-    def _deploy_container(self, plan: SitePlan, env: Mapping[str, str]) -> DeployResult:
+    def _deploy_container(
+        self, plan: SitePlan, env: Mapping[str, str], written: list[str]
+    ) -> DeployResult:
+        """``written`` receives the env names once the env file is on the box."""
         ok, which = self._ensure_dockerfile(plan)
         if not ok:
             return DeployResult(ok=False, detail=which)
@@ -878,6 +888,7 @@ class VpsSshAdapter:
                 return DeployResult(
                     ok=False, detail=f"could not place the injected secrets: {put.tail()}"
                 )
+            written.extend(sorted(env))
             env_flag = f" --env-file {shlex.quote(env_path)}"
 
         tag = str(int(time.time()))

@@ -11,6 +11,14 @@ One :class:`EgressGate` serves one request. The proxy asks it twice per hop:
 * :meth:`EgressGate.may_send` paces each send over a trailing window
   (``route/window_limiter.py``) and re-checks a 429 hold set mid-hop.
 
+A provider counts a send when it arrives, so the window is stamped when the
+request is handed to the transport (:meth:`EgressGate.sending`), not when
+:meth:`EgressGate.may_send` admits it. Between the two the send holds a
+pending place in the window, so a slow step after admit can never let more
+than the paced count arrive inside one trailing window. The gap from hand-off
+to arrival is short but not zero (httpx work, a GC pause, a busy loop), so a
+send is admitted against the window plus :data:`ARRIVAL_GUARD_MS`.
+
 When a pass ends with nothing served and at least one key was skipped as busy,
 the proxy waits for a slot release (bounded by ``pace.queue_deadline_ms``) and
 walks again. Past the deadline the caller gets 429 ``openvault_all_hops_busy``
@@ -52,9 +60,16 @@ MAX_RETRY_HINT_S = 3600.0
 _WAITABLE_ERRORS = frozenset(
     {"openvault_fallback_exhausted", "pin_unavailable", "openvault_role_no_hops"}
 )
+#: Added to every pace window at admit. Covers jitter between the stamp at
+#: hand-off and the arrival the provider counts. Measured in-process at
+#: 0.1-0.9 ms; 50 ms leaves room for a loaded runner and costs 0.08% of a
+#: 60 s window.
+ARRIVAL_GUARD_MS = 50
 
-_window = SlidingWindowLimiter()
+_window = SlidingWindowLimiter(now=lambda: time.monotonic() * 1000.0)
 _window_lock = threading.Lock()
+#: Admitted sends per key not yet handed to the transport. Guarded by _window_lock.
+_pending: dict[str, int] = {}
 
 
 def egress_pace_enabled(environ: Mapping[str, str] | None = None) -> bool:
@@ -71,6 +86,7 @@ class EgressGate:
         self._busy = 0
         self._hints: list[float] = []
         self._held: list[Callable[[], None]] = []
+        self._reserved: list[str] = []
         self._deadline = time.monotonic() + pace.queue_deadline_ms / 1000.0
 
     @property
@@ -99,12 +115,14 @@ class EgressGate:
 
     def release_held(self) -> None:
         """Free every slot this request still holds. Safe to call again."""
+        self.drop_unsent()
         held, self._held = self._held, []
         for release in held:
             release()
 
     def hand_off(self) -> Callable[[], None]:
         """Move the held slots to the caller (a stream), which must call the result."""
+        self.drop_unsent()
         held, self._held = self._held, []
 
         def release() -> None:
@@ -114,7 +132,12 @@ class EgressGate:
         return release
 
     def may_send(self, provider: str, key_id: str) -> bool:
-        """Pace one send on this key. False means skip the key for this pass."""
+        """Pace one send on this key. False means skip the key for this pass.
+
+        True reserves a place in the key's window. Call :meth:`sending` right
+        before the transport call; an unsent reservation is dropped by
+        :meth:`release_held` or :meth:`hand_off`.
+        """
         hold = semaphore.rate_limited_for_s(key_id)
         if hold > 0:
             self._note_busy(hold)
@@ -123,11 +146,40 @@ class EgressGate:
         if limit.requests is None or limit.window_ms is None:
             return True
         with _window_lock:
-            got = _window.try_acquire(key_id, RateLimitWindow(limit.requests, limit.window_ms))
+            got = _window.try_acquire(
+                key_id,
+                RateLimitWindow(limit.requests, limit.window_ms + ARRIVAL_GUARD_MS),
+                pending=_pending.get(key_id, 0),
+                record=False,
+            )
+            if got.allowed:
+                _pending[key_id] = _pending.get(key_id, 0) + 1
+                self._reserved.append(key_id)
         if got.allowed:
             return True
         self._note_busy(got.retry_after_ms / 1000.0)
         return False
+
+    def sending(self, key_id: str) -> None:
+        """Stamp the window: the send admitted on ``key_id`` goes to the transport now.
+
+        No-op for a key this request did not reserve (a local hop, or no pace).
+        """
+        if key_id not in self._reserved:
+            return
+        self._reserved.remove(key_id)
+        with _window_lock:
+            _unpend(key_id)
+            _window.record(key_id)
+
+    def drop_unsent(self) -> None:
+        """Give back every reservation that never reached the transport."""
+        reserved, self._reserved = self._reserved, []
+        if not reserved:
+            return
+        with _window_lock:
+            for key_id in reserved:
+                _unpend(key_id)
 
     def note_upstream_429(self, key_id: str, headers: Mapping[str, str]) -> None:
         """Hold the key for the upstream retry hint (#155 option a). No hint, no hold."""
@@ -268,6 +320,15 @@ class CallerSlot:
             self._release()
 
 
+def _unpend(key_id: str) -> None:
+    """Caller holds ``_window_lock``."""
+    left = _pending.get(key_id, 0) - 1
+    if left > 0:
+        _pending[key_id] = left
+    else:
+        _pending.pop(key_id, None)
+
+
 def _no_release() -> None:
     return None
 
@@ -282,10 +343,12 @@ def reset() -> None:
     semaphore.reset()
     with _window_lock:
         _window.reset()
+        _pending.clear()
 
 
 __all__ = [
     "ALL_HOPS_BUSY",
+    "ARRIVAL_GUARD_MS",
     "EGRESS_PACE_ENV",
     "CallerSlot",
     "EgressGate",

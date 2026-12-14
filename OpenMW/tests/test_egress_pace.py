@@ -22,7 +22,12 @@ from fastapi.testclient import TestClient
 from openmw.openvault.app import create_app
 from openmw.openvault.route import semaphore
 from openmw.openvault.route.breaker import reset_all_circuit_breakers
-from openmw.openvault.vault import egress
+from openmw.openvault.route.window_limiter import (
+    AcquireResult,
+    RateLimitWindow,
+    SlidingWindowLimiter,
+)
+from openmw.openvault.vault import egress, proxy
 from openmw.openvault.vault.chat_probe import (
     QUARANTINE_PROBE_BACKOFF_S,
     is_chat_unusable,
@@ -598,3 +603,190 @@ def test_quarantine_probe_backs_off_15m_1h_6h(vault: KeyVault) -> None:
     assert len(calls) == 2
     rec = vault.get(key_id)
     assert rec is not None and rec.precheck_status == "auth_fail"
+
+
+# --- pace by arrival (OpenVault#201 follow-up) ----------------------------------
+
+_ARRIVAL_REQUESTS = 2
+_ARRIVAL_WINDOW_MS = 300
+_ADMIT_TO_SEND_S = 0.15
+_SEND_TO_ARRIVAL_S = 0.02
+
+
+class _LateArrival(MockUpstream):
+    """The first send reaches the upstream ``late_s`` after it left the gateway."""
+
+    def __init__(self, secrets: dict[str, str], late_s: float) -> None:
+        super().__init__(secrets, delay_s=0.0)
+        self.late_s = late_s
+        self.delayed = 0
+
+    async def handler(self, request: httpx.Request) -> httpx.Response:
+        if not self.delayed:
+            self.delayed += 1
+            await asyncio.sleep(self.late_s)
+        return await super().handler(request)
+
+
+def _three_paced_sends(
+    vault: KeyVault,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mock: MockUpstream,
+    secrets: dict[str, str],
+    *,
+    stream: bool,
+) -> str:
+    """Three sequential requests on one key paced at 2 per 300 ms. Returns the key."""
+    _pace_on(
+        monkeypatch,
+        tmp_path,
+        max_in_flight=4,
+        deadline_ms=3000,
+        providers={
+            "openai": {
+                "requests": _ARRIVAL_REQUESTS,
+                "window_ms": _ARRIVAL_WINDOW_MS,
+                "source": "test fixture",
+            }
+        },
+    )
+    key = next(iter(secrets.values()))
+    fallback = FallbackManager(vault)
+
+    async def _one() -> int:
+        if not stream:
+            status, _payload = await chat_completions(vault, fallback, dict(_BODY))
+            return status
+        status, body = await prepare_chat_stream(vault, fallback, dict(_BODY))
+        if not isinstance(body, dict):
+            async for _chunk in body:
+                pass
+        return status
+
+    async def _run() -> list[int]:
+        with patched_upstream(mock):
+            return [await _one() for _ in range(3)]
+
+    assert asyncio.run(_run()) == [200, 200, 200]
+    assert len(mock.sends[key]) == 3
+    assert semaphore.in_flight(key) == 0
+    return key
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_window_holds_for_upstream_arrival_after_a_slow_admit_to_send_gap(
+    stream: bool, vault: KeyVault, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A provider counts sends when they arrive, not when the gate admitted them.
+
+    The first send is held up for 150 ms between the gate's admit and the
+    hand-off to the transport (a slow sync step on the event loop, like a busy
+    spend-ledger write on a loaded runner). Two more requests follow. If the
+    window is stamped at admit, the third is let through 300 ms after the first
+    admit but only 150 ms after the first arrival: three arrivals inside one
+    300 ms window against a pace of two.
+    """
+    real_remember = proxy._remember_key_use
+    slowed: list[bool] = []
+
+    def _slow_first(cand: proxy.ProxyCandidate) -> None:
+        if not slowed:
+            slowed.append(True)
+            time.sleep(_ADMIT_TO_SEND_S)
+        real_remember(cand)
+
+    monkeypatch.setattr(proxy, "_remember_key_use", _slow_first)
+    secrets = _pool(vault, 1)
+    mock = MockUpstream(secrets, delay_s=0.0)
+    key = _three_paced_sends(vault, monkeypatch, tmp_path, mock, secrets, stream=stream)
+    assert slowed, "the admit-to-send gap was injected"
+    assert mock.max_in_window(key, _ARRIVAL_WINDOW_MS / 1000.0) <= _ARRIVAL_REQUESTS
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_window_holds_when_a_send_arrives_late_inside_the_guard(
+    stream: bool, vault: KeyVault, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The first send reaches the upstream 20 ms after hand-off; the next is prompt.
+
+    Arrival jitter under :data:`egress.ARRIVAL_GUARD_MS` cannot squeeze a third
+    arrival into one window.
+    """
+    secrets = _pool(vault, 1)
+    mock = _LateArrival(secrets, _SEND_TO_ARRIVAL_S)
+    key = _three_paced_sends(vault, monkeypatch, tmp_path, mock, secrets, stream=stream)
+    assert mock.delayed == 1
+    assert mock.max_in_window(key, _ARRIVAL_WINDOW_MS / 1000.0) <= _ARRIVAL_REQUESTS
+    assert _SEND_TO_ARRIVAL_S * 1000 < egress.ARRIVAL_GUARD_MS
+
+
+def test_admitted_send_holds_its_place_until_it_is_stamped_or_dropped() -> None:
+    pace = PacePolicy(providers={"openai": PaceLimit(requests=1, window_ms=60_000, source="test")})
+    first = egress.EgressGate(pace)
+    second = egress.EgressGate(pace)
+    assert first.may_send("openai", "r") is True
+    # Admitted, not sent yet: the place is taken.
+    assert second.may_send("openai", "r") is False
+    first.release_held()
+    # Never reached the transport: the place goes back.
+    assert second.may_send("openai", "r") is True
+    second.sending("r")
+    second.sending("r")  # one admit stamps once
+    second.release_held()
+    # Stamped: it counts for the whole window.
+    assert first.may_send("openai", "r") is False
+    # A key this gate never admitted is not stamped.
+    other = egress.EgressGate(pace)
+    other.sending("never-admitted")
+    assert other.may_send("openai", "never-admitted") is True
+
+
+def test_hand_off_drops_a_reservation_that_was_never_sent() -> None:
+    pace = PacePolicy(providers={"openai": PaceLimit(requests=1, window_ms=60_000, source="test")})
+    gate = egress.EgressGate(pace)
+    assert gate.may_send("openai", "h") is True
+    gate.hand_off()()
+    assert egress.EgressGate(pace).may_send("openai", "h") is True
+
+
+def test_window_limiter_counts_pending_and_stamps_on_record() -> None:
+    clock = [1000.0]
+    limiter = SlidingWindowLimiter(now=lambda: clock[0])
+    window = RateLimitWindow(requests=2, window_ms=100)
+    assert limiter.try_acquire("k", window, record=False).allowed
+    # Only pending places left: retry after a whole window.
+    refused = limiter.try_acquire("k", window, pending=2, record=False)
+    assert refused == AcquireResult(allowed=False, retry_after_ms=100)
+    clock[0] = 1010.0
+    limiter.record("k")
+    clock[0] = 1050.4
+    refused = limiter.try_acquire("k", window, pending=1, record=False)
+    # Rounded up, so a waiter never wakes before the place is free.
+    assert refused == AcquireResult(allowed=False, retry_after_ms=60)
+    clock[0] = 1110.1
+    assert limiter.try_acquire("k", window, pending=1, record=False).allowed
+
+
+def test_flag_off_ignores_the_pace_window(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _pace_on(
+        monkeypatch,
+        tmp_path,
+        providers={"openai": {"requests": 1, "window_ms": 60_000, "source": "test fixture"}},
+    )
+    monkeypatch.delenv(egress.EGRESS_PACE_ENV, raising=False)
+    secrets = _pool(vault, 1)
+    key = next(iter(secrets.values()))
+    mock = MockUpstream(secrets, delay_s=0.0)
+    fallback = FallbackManager(vault)
+
+    async def _run() -> list[int]:
+        with patched_upstream(mock):
+            return [(await chat_completions(vault, fallback, dict(_BODY)))[0] for _ in range(3)]
+
+    # Flag off: no gate, so a pace of one per minute does not hold back three sends.
+    assert asyncio.run(_run()) == [200, 200, 200]
+    assert len(mock.sends[key]) == 3
+    assert egress._pending == {}
