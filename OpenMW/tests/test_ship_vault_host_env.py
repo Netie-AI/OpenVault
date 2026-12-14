@@ -455,3 +455,173 @@ def test_request_binding_cannot_override_a_vault_host_label(
     assert env["APP_FEATURE_FLAG"] == "flag-on"
     # The overridden binding was a secret the caller selected: still scrubbed.
     assert "evil.example" not in json.dumps(body)
+
+
+# --- ov#191: preflight, the engine and one-press resolve host credentials alike ---
+
+
+class _RealEngineRoute:
+    """Real preflight and engine routes; only the adapter's network calls are faked."""
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        for name in (
+            "CLOUDFLARE_API_TOKEN",
+            "CF_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID",
+            "NETLIFY_AUTH_TOKEN",
+            "NETLIFY_SITE_ID",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        self.home = tmp_path / "ovhome"
+        monkeypatch.setenv("OPENVAULT_HOME", str(self.home))
+        self.vault = KeyVault(db_path=self.home / "keys.db", seal=Seal(Fernet.generate_key()))
+        project = tmp_path / "site"
+        project.mkdir()
+        (project / "index.html").write_text("<h1>site</h1>", encoding="utf-8")
+        self.project = str(project)
+        monkeypatch.setattr("openmw.openvault.app._require_leave_gate", lambda *a, **k: None)
+        self.client = TestClient(
+            create_app(vault=self.vault, mock_health=True, enable_precheck_loop=False),
+            client=("127.0.0.1", 5555),
+        )
+
+    def add(self, label: str, secret: str, created_at: float) -> str:
+        rec = self.vault.create(label=label, provider="custom", secret=secret, role="primary")
+        _set_created_at(self.vault, rec.id, created_at)
+        return rec.id
+
+
+# target, adapter class path, the two attributes the adapter reads, and vault
+# rows with the id row created first: the old preflight took the first row whose
+# label contained the target word, so it used the id as the token.
+_CREDENTIAL_CASES = [
+    (
+        "cloudflare_pages",
+        "openmw.openvault.ship.hosts.cloudflare_pages.CloudflarePagesAdapter",
+        ("_token", "_account"),
+        [("CLOUDFLARE_ACCOUNT_ID", "acct-not-real"), ("CLOUDFLARE_API_TOKEN", POOLED_TOKEN)],
+    ),
+    (
+        "netlify",
+        "openmw.openvault.ship.hosts.netlify.NetlifyAdapter",
+        ("_token", "_site_id"),
+        [("NETLIFY_SITE_ID", "site-not-real"), ("NETLIFY_AUTH_TOKEN", "nf-token-not-real")],
+    ),
+]
+
+
+@pytest.mark.parametrize(("target", "adapter_path", "attrs", "rows"), _CREDENTIAL_CASES)
+def test_preflight_and_engine_pick_the_same_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    adapter_path: str,
+    attrs: tuple[str, str],
+    rows: list[tuple[str, str]],
+) -> None:
+    from openmw.openvault.ship.hosts.base import Preflight
+
+    route = _RealEngineRoute(tmp_path, monkeypatch)
+    ids = [route.add(label, secret, 1_000.0 + i) for i, (label, secret) in enumerate(rows)]
+    seen_preflight: list[tuple[str, str]] = []
+    seen_deploy: list[tuple[str, str]] = []
+
+    def fake_preflight(self: object) -> Preflight:
+        seen_preflight.append((getattr(self, attrs[0]), getattr(self, attrs[1])))
+        return Preflight(ready=True)
+
+    def fake_deploy(self: object, artifact_dir: Path, *, project: str) -> DeployResult:
+        seen_deploy.append((getattr(self, attrs[0]), getattr(self, attrs[1])))
+        return DeployResult(ok=True, url="https://site.example.test", detail="uploaded")
+
+    monkeypatch.setattr(f"{adapter_path}.preflight", fake_preflight)
+    monkeypatch.setattr(f"{adapter_path}.deploy", fake_deploy)
+
+    pre = route.client.post("/api/ship/preflight", json={"target": target})
+    assert pre.status_code == 200, pre.text
+    eng = route.client.post(
+        "/api/ship/engine", json={"target": target, "project_path": route.project}
+    )
+    assert eng.status_code == 200, eng.text
+
+    expected = (rows[1][1], rows[0][1])
+    assert seen_deploy == [expected]
+    assert seen_preflight == [expected], "preflight must read the credential the engine uses"
+    for _label, secret in rows:
+        assert secret not in pre.text
+        assert secret not in eng.text
+        assert secret not in _audit_text(route.home)
+
+    # Preflight decrypts through the same audited path as the engine.
+    pre_lines = [
+        e
+        for e in _audit_lines(route.home)
+        if e.get("event") == "ship_host_credential" and e.get("source") == "preflight"
+    ]
+    assert sorted(str(e["key_ref"]) for e in pre_lines) == sorted(i[:8] for i in ids)
+
+
+def test_preflight_ignores_a_row_the_engine_cannot_use(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A free-text label like 'Cloudflare token' passed preflight, then the host step failed."""
+    route = _RealEngineRoute(tmp_path, monkeypatch)
+    route.vault.create(
+        label="Cloudflare token", provider="cloudflare", secret=POOLED_TOKEN, role="primary"
+    )
+    opened = _spy_get_secret(route.vault, monkeypatch)
+
+    body = route.client.post("/api/ship/preflight", json={"target": "cloudflare_pages"}).json()
+
+    assert body["ready"] is False
+    assert "token" in body["blocker"].lower()
+    assert opened == [], "preflight decrypted a row the engine never reads"
+
+
+def test_preflight_decrypts_only_the_targets_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openmw.openvault.ship.hosts.base import Preflight
+
+    route = _RealEngineRoute(tmp_path, monkeypatch)
+    route.add("CLOUDFLARE_API_TOKEN", POOLED_TOKEN, 1_000.0)
+    other = route.add("SPACESHIP_FTP_PASS", "ftp-pass-not-real", 1_001.0)
+    monkeypatch.setattr(
+        "openmw.openvault.ship.hosts.cloudflare_pages.CloudflarePagesAdapter.preflight",
+        lambda self: Preflight(ready=True),
+    )
+    opened = _spy_get_secret(route.vault, monkeypatch)
+
+    route.client.post("/api/ship/preflight", json={"target": "cloudflare_pages"})
+
+    assert opened, "the Cloudflare token was never read"
+    assert other not in opened, "a Cloudflare preflight opened the FTP password"
+
+
+def test_one_press_gets_the_vault_host_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """/api/deploy/one-press ran the engine with no ship_env, so a vault-only token failed."""
+    route = _RealEngineRoute(tmp_path, monkeypatch)
+    route.add("CLOUDFLARE_API_TOKEN", POOLED_TOKEN, 1_000.0)
+    route.add("CLOUDFLARE_ACCOUNT_ID", "acct-not-real", 1_001.0)
+    calls: list[dict[str, object]] = []
+
+    def fake_engine(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        return {"ok": False, "error": f"stub engine saw {POOLED_TOKEN}"}
+
+    monkeypatch.setattr("openmw.openvault.app.run_ship_engine", fake_engine)
+
+    resp = route.client.post(
+        "/api/deploy/one-press",
+        json={"target": "cloudflare_pages", "project_path": route.project},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(calls) == 1
+    env = calls[0].get("ship_env")
+    assert isinstance(env, dict)
+    assert env["CLOUDFLARE_API_TOKEN"] == POOLED_TOKEN
+    assert env["CLOUDFLARE_ACCOUNT_ID"] == "acct-not-real"
+    assert POOLED_TOKEN not in resp.text, "the one-press response must be scrubbed"

@@ -17,7 +17,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 
@@ -32,6 +32,14 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.inject import HOST_ENV_LABELS
 from openmw.openvault.ship.library import ensure_local_clone, inspect_folder, inspect_github_url
+
+if TYPE_CHECKING:
+    from openmw.openvault.ship.hosts.base import HostAdapter
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
 
 log = structlog.get_logger()
 
@@ -353,6 +361,85 @@ def _from_env(
     return default
 
 
+def cloudflare_pages_adapter(host_env: Mapping[str, str] | None) -> CloudflarePagesAdapter:
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+
+    return CloudflarePagesAdapter(
+        api_token=_from_env(host_env, "CLOUDFLARE_API_TOKEN"),
+        account_id=_from_env(host_env, "CLOUDFLARE_ACCOUNT_ID"),
+    )
+
+
+def spaceship_ftp_adapter(host_env: Mapping[str, str] | None) -> SpaceshipFtpAdapter:
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+
+    return SpaceshipFtpAdapter(
+        host=_from_env(host_env, "SPACESHIP_FTP_HOST"),
+        user=_from_env(host_env, "SPACESHIP_FTP_USER"),
+        password=_from_env(host_env, "SPACESHIP_FTP_PASS"),
+        remote_dir=_from_env(host_env, "SPACESHIP_FTP_DIR"),
+        public_url=_from_env(host_env, "SPACESHIP_PUBLIC_URL"),
+        env_dir=_from_env(host_env, "SPACESHIP_FTP_ENV_DIR"),
+    )
+
+
+def coolify_adapter(host_env: Mapping[str, str] | None) -> CoolifyAdapter:
+    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
+
+    return CoolifyAdapter(
+        base_url=_from_env(host_env, "COOLIFY_URL"),
+        api_token=_from_env(host_env, "COOLIFY_TOKEN"),
+        app_uuid=_from_env(host_env, "COOLIFY_APP_UUID"),
+    )
+
+
+def netlify_adapter(host_env: Mapping[str, str] | None) -> NetlifyAdapter:
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+
+    return NetlifyAdapter(
+        api_token=_from_env(host_env, "NETLIFY_AUTH_TOKEN"),
+        site_id=_from_env(host_env, "NETLIFY_SITE_ID"),
+    )
+
+
+def vps_ssh_adapter(
+    host_env: Mapping[str, str] | None, *, vps_host: str, stack: Any = None
+) -> VpsSshAdapter:
+    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
+
+    return VpsSshAdapter(
+        host=vps_host,
+        user=_from_env(host_env, "OPENVAULT_VPS_USER", "root") or "root",
+        port=int(_from_env(host_env, "OPENVAULT_VPS_PORT", "22") or "22"),
+        key_path=_from_env(host_env, "OPENVAULT_VPS_KEY", "") or "",
+        stack=stack,
+        replicas=int(_from_env(host_env, "OPENVAULT_VPS_REPLICAS", "2") or "2"),
+    )
+
+
+def host_adapter(
+    target: str, *, host_env: Mapping[str, str] | None, vps_host: str = ""
+) -> HostAdapter | None:
+    """The adapter a deploy to ``target`` would use, built from the same credentials.
+
+    Preflight calls this so that "ready" is a statement about the credentials
+    the host step will actually read: vault rows by exact label (see
+    ``inject.TARGET_HOST_LABELS``), then process env. ``None`` for targets with
+    no adapter (local_demo, aws_guide).
+    """
+    if target == "cloudflare_pages":
+        return cloudflare_pages_adapter(host_env)
+    if target == "spaceship_ftp":
+        return spaceship_ftp_adapter(host_env)
+    if target == "coolify":
+        return coolify_adapter(host_env)
+    if target == "netlify":
+        return netlify_adapter(host_env)
+    if target == "vps_ssh":
+        return vps_ssh_adapter(host_env, vps_host=vps_host)
+    return None
+
+
 def _host_cloudflare_pages(
     *,
     work_path: Path,
@@ -367,8 +454,6 @@ def _host_cloudflare_pages(
     case that the old ``simulated`` host step would have reported as a
     successful deploy with a URL that did not exist.
     """
-    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
-
     if not run_build:
         return (
             EngineStep(
@@ -398,9 +483,7 @@ def _host_cloudflare_pages(
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
 
-    token = _from_env(host_env, "CLOUDFLARE_API_TOKEN")
-    account = _from_env(host_env, "CLOUDFLARE_ACCOUNT_ID")
-    adapter = CloudflarePagesAdapter(api_token=token, account_id=account)
+    adapter = cloudflare_pages_adapter(host_env)
 
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
@@ -438,20 +521,11 @@ def _host_spaceship_ftp(
     Never invents ``https://netie.ai``. URL comes from SPACESHIP_PUBLIC_URL
     only after a successful probe.
     """
-    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
-
     output_dir = (getattr(stack, "output_directory", "") or "").strip() or "."
     root = getattr(stack, "root_directory", "") or ""
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
-    adapter = SpaceshipFtpAdapter(
-        host=_from_env(host_env, "SPACESHIP_FTP_HOST"),
-        user=_from_env(host_env, "SPACESHIP_FTP_USER"),
-        password=_from_env(host_env, "SPACESHIP_FTP_PASS"),
-        remote_dir=_from_env(host_env, "SPACESHIP_FTP_DIR"),
-        public_url=_from_env(host_env, "SPACESHIP_PUBLIC_URL"),
-        env_dir=_from_env(host_env, "SPACESHIP_FTP_ENV_DIR"),
-    )
+    adapter = spaceship_ftp_adapter(host_env)
     result = adapter.deploy(artifact, project=project, env=dict(ship_env or {}))
     if not result.ok:
         return EngineStep("host", "Spaceship FTP", "fail", result.detail), ""
@@ -468,14 +542,8 @@ def _host_coolify(
 
     Coolify builds from the app's configured source — no local artifact upload.
     """
-    from openmw.openvault.ship.hosts.coolify import CoolifyAdapter
-
     project = hostname.split(".")[0] if hostname else work_path.name
-    adapter = CoolifyAdapter(
-        base_url=_from_env(host_env, "COOLIFY_URL"),
-        api_token=_from_env(host_env, "COOLIFY_TOKEN"),
-        app_uuid=_from_env(host_env, "COOLIFY_APP_UUID"),
-    )
+    adapter = coolify_adapter(host_env)
     # Artifact path unused by Coolify; pass work_path for protocol symmetry.
     result = adapter.deploy(work_path, project=project)
     if not result.ok:
@@ -508,8 +576,6 @@ def _host_netlify(
     Same honesty as Cloudflare Pages: needs a built artifact directory. URL
     comes only from Netlify's deploy response — never constructed.
     """
-    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
-
     if not run_build:
         return (
             EngineStep(
@@ -539,10 +605,7 @@ def _host_netlify(
     artifact = work_path / root / output_dir
     project = hostname.split(".")[0] if hostname else work_path.name
 
-    adapter = NetlifyAdapter(
-        api_token=_from_env(host_env, "NETLIFY_AUTH_TOKEN"),
-        site_id=_from_env(host_env, "NETLIFY_SITE_ID"),
-    )
+    adapter = netlify_adapter(host_env)
     result = adapter.deploy(artifact, project=project)
     if not result.ok:
         return EngineStep("host", "Netlify", "fail", result.detail), ""
@@ -577,8 +640,6 @@ def _host_vps_ssh(
     server address is ``pending`` (the user has nothing to deploy to yet), not
     ``fail`` — everything after that is a real failure with a real reason.
     """
-    from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter
-
     label = f"Your VPS {vps_host}" if vps_host else "Your VPS"
     if not vps_host:
         return (
@@ -593,14 +654,7 @@ def _host_vps_ssh(
         )
 
     project = remote_project_name(hostname=hostname, project_path=str(work_path))
-    adapter = VpsSshAdapter(
-        host=vps_host,
-        user=_from_env(host_env, "OPENVAULT_VPS_USER", "root") or "root",
-        port=int(_from_env(host_env, "OPENVAULT_VPS_PORT", "22") or "22"),
-        key_path=_from_env(host_env, "OPENVAULT_VPS_KEY", "") or "",
-        stack=stack,
-        replicas=int(_from_env(host_env, "OPENVAULT_VPS_REPLICAS", "2") or "2"),
-    )
+    adapter = vps_ssh_adapter(host_env, vps_host=vps_host, stack=stack)
     result = adapter.deploy(
         work_path,
         project=project,

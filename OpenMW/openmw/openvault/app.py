@@ -83,6 +83,7 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.engine import (
     DeployInProgressError,
+    host_adapter,
     load_deployment,
     run_ship_engine,
 )
@@ -96,6 +97,7 @@ from openmw.openvault.ship.github_auth import (
     start_gh_login,
 )
 from openmw.openvault.ship.inject import (
+    TARGET_HOST_LABELS,
     InjectError,
     ShipEnvRef,
     resolve_ship_env,
@@ -630,8 +632,14 @@ def _merge_ship_host_env(
     *,
     vault: KeyVault,
     request: Request,
+    source: str | None = None,
 ) -> dict[str, str]:
     """Ship env for the engine: request bindings, then vault host credentials on top.
+
+    The one host-credential resolver: /api/ship/engine, /api/deploy/one-press
+    and /api/ship/preflight all call it, so preflight's "ready" is about the
+    same rows the host step reads. Only ``TARGET_HOST_LABELS[target]`` rows are
+    decrypted. ``source`` tags the audit line when the caller is not a deploy.
 
     Vault host rows are decrypted only for a target that leaves the machine
     (``_mutates_remote_host``). ``local_demo`` and ``aws_guide`` never use a host
@@ -649,15 +657,23 @@ def _merge_ship_host_env(
         return merged
 
     def _audit_host_credential(label: str, key_ref: str) -> None:
+        extra = {"source": source} if source else {}
         _audit_custody(
             "ship_host_credential",
             request,
             target=target,
             label=label,
             key_ref=key_ref,
+            **extra,
         )
 
-    merged.update(vault_host_env(vault, on_decrypt=_audit_host_credential))
+    merged.update(
+        vault_host_env(
+            vault,
+            on_decrypt=_audit_host_credential,
+            labels=TARGET_HOST_LABELS.get(target, frozenset()),
+        )
+    )
     return merged
 
 
@@ -2802,6 +2818,9 @@ def create_app(
                 request=request,
             )
         st = await cortex.status()
+        # Same host-credential resolver as /api/ship/engine and preflight; empty
+        # (and nothing decrypted) for targets that never leave the machine.
+        host_env = _merge_ship_host_env(body.target, {}, vault=state_vault, request=request)
         try:
             # run_ship_engine builds, SSHes and waits on docker for up to 30
             # minutes. Calling it directly from an async def pins the event loop
@@ -2821,6 +2840,7 @@ def create_app(
                 # the adapter whether this machine has to build.
                 run_build=False,
                 prefer_remote_openship=False,
+                ship_env=host_env or None,
             )
         except DeployInProgressError as exc:
             raise HTTPException(
@@ -2832,6 +2852,8 @@ def create_app(
                     "since": exc.since,
                 },
             ) from exc
+        if host_env:
+            engine = scrub_mapping(engine, list(host_env.values()))
         if not engine.get("ok") and engine.get("error"):
             return {**engine, "open_console": body.open_console, "cortex_online": st.online}
 
@@ -2917,186 +2939,32 @@ def create_app(
         return scan_upload_session(session_id)
 
     @app.post("/api/ship/preflight")
-    def ship_preflight(body: ShipPreflightBody) -> dict[str, Any]:
-        """Refuse before build when token/CLI missing — costs a second, not five minutes."""
-        if body.target == "cloudflare_pages":
-            from openmw.openvault.ship.hosts.cloudflare_pages import (
-                CloudflarePagesAdapter,
-                from_vault,
+    def ship_preflight(body: ShipPreflightBody, request: Request) -> dict[str, Any]:
+        """Refuse before build when token/CLI missing — costs a second, not five minutes.
+
+        Credentials come from the engine's own resolver: vault rows by exact
+        host label (audited as ``ship_host_credential`` with source=preflight),
+        then process env. A row the host step would not read cannot make
+        preflight say ready (ov#191).
+        """
+        host = (body.vps_host or "").strip()
+        if body.target == "vps_ssh" and not host:
+            host = os.environ.get("OPENVAULT_VPS_HOST", "").strip()
+        if _mutates_remote_host(body.target):
+            host_env = _merge_ship_host_env(
+                body.target, {}, vault=state_vault, request=request, source="preflight"
             )
-
-            def _secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "cloudflare" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_secret)
-            except Exception:
-                adapter = CloudflarePagesAdapter(
-                    api_token=os.environ.get("CLOUDFLARE_API_TOKEN"),
-                    account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "coolify":
-            from openmw.openvault.ship.hosts.coolify import CoolifyAdapter, from_vault
-
-            def _coolify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "coolify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_coolify_secret)
-            except Exception:
-                adapter = CoolifyAdapter(
-                    base_url=os.environ.get("COOLIFY_URL"),
-                    api_token=os.environ.get("COOLIFY_TOKEN"),
-                    app_uuid=os.environ.get("COOLIFY_APP_UUID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "netlify":
-            from openmw.openvault.ship.hosts.netlify import NetlifyAdapter, from_vault
-
-            def _netlify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "netlify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_netlify_secret)
-            except Exception:
-                adapter = NetlifyAdapter(
-                    api_token=os.environ.get("NETLIFY_AUTH_TOKEN"),
-                    site_id=os.environ.get("NETLIFY_SITE_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "spaceship_ftp":
-            from openmw.openvault.ship.hosts.spaceship_ftp import (
-                SpaceshipFtpAdapter,
-                from_vault,
-            )
-
-            def _ss_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "spaceship" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_ss_secret)
-            except Exception:
-                adapter = SpaceshipFtpAdapter(
-                    host=os.environ.get("SPACESHIP_FTP_HOST"),
-                    user=os.environ.get("SPACESHIP_FTP_USER"),
-                    password=os.environ.get("SPACESHIP_FTP_PASS"),
-                    remote_dir=os.environ.get("SPACESHIP_FTP_DIR"),
-                    public_url=os.environ.get("SPACESHIP_PUBLIC_URL"),
-                    env_dir=os.environ.get("SPACESHIP_FTP_ENV_DIR"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "vps_ssh":
-            from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter, from_vault
-
-            def _vps_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "vps" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            host = (body.vps_host or "").strip() or os.environ.get("OPENVAULT_VPS_HOST", "")
-            try:
-                adapter = from_vault(_vps_secret, host=host)
-            except Exception:
-                adapter = VpsSshAdapter(
-                    host=host,
-                    user=os.environ.get("OPENVAULT_VPS_USER", "root"),
-                    key_path=os.environ.get("OPENVAULT_VPS_KEY", ""),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
+            adapter = host_adapter(body.target, host_env=host_env, vps_host=host)
+            if adapter is not None:
+                pre = adapter.preflight()
+                return {
+                    "ok": pre.ready,
+                    "ready": pre.ready,
+                    "target": body.target,
+                    "blocker": pre.blocker,
+                    "facts": pre.facts,
+                    "real_publish": True,
+                }
         if body.target == "local_demo":
             return {
                 "ok": True,
