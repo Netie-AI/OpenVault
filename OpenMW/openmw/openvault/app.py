@@ -216,9 +216,11 @@ from openmw.openvault.vault.route_policy import (
     RoutePolicyError,
     SpendGuard,
     ask_budget_enabled,
+    ask_invalid_body,
     bind_ask,
     empty_stamps,
     load_route_policy,
+    parse_ask_id,
     parse_route_role,
     policy_invalid_body,
     release_escalation,
@@ -3969,17 +3971,38 @@ def create_app(
         request: Request, since: float | None = None, limit: int = 500
     ) -> dict[str, Any]:
         """USD per ask (COST-ROUTER-01). A key holder sees only its own asks."""
+        scoped = _ask_ledger_scope(request)
+        start = since if since is not None else time.time() - 86_400.0
+        return {"ok": True, **state_usage.ask_summary(since=start, service_id=scoped, limit=limit)}
+
+    @app.get("/api/usage/asks/{ask_id}", response_model=None)
+    def usage_ask_hops(
+        request: Request, ask_id: str, service_id: str | None = None, limit: int = 1000
+    ) -> dict[str, Any] | JSONResponse:
+        """One ledger row per hop of an ask: role, tier, model, tokens, USD (#195).
+
+        A key holder sees only its own hops. Loopback may name ``service_id``.
+        """
+        scoped = _ask_ledger_scope(request)
+        try:
+            ask = parse_ask_id(ask_id)
+        except ValueError:
+            ask = None
+        if ask is None:
+            return JSONResponse(status_code=422, content=ask_invalid_body("ask_id"))
+        if scoped is None:
+            scoped = (service_id or "").strip() or None
+        return {"ok": True, **state_usage.ask_hops(ask_id=ask, service_id=scoped, limit=limit)}
+
+    def _ask_ledger_scope(request: Request) -> str | None:
+        """The issued key's id, or None for a loopback operator (else 403)."""
         caller = None
         with suppress(AuthRefusedError):
             caller = resolve_caller(request, api_keys=state_api_keys)
-        scoped: str | None
         if caller is not None and caller.api_key_id:
-            scoped = caller.api_key_id
-        else:
-            _require_loopback(request, "read the ask ledger")
-            scoped = None
-        start = since if since is not None else time.time() - 86_400.0
-        return {"ok": True, **state_usage.ask_summary(since=start, service_id=scoped, limit=limit)}
+            return caller.api_key_id
+        _require_loopback(request, "read the ask ledger")
+        return None
 
     @app.get("/api/usage")
     def usage_events(

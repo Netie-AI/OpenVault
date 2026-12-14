@@ -281,7 +281,7 @@ An ask budget does not count as the USD cap a paid hop needs. Ask ids are minted
 
 Light tiers: `sql_light -> sql`, `reason_light -> reason`. The caller asks for the light role first. When its own checker rejects the answer, it repeats the request once with `X-OV-Escalate: retry_heavier`. A second escalation in the same ask is 409 `openvault_escalation_used`. The policy file names every model; the caller never does.
 
-Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`.
+Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. Each `route_spend` row also carries `provider`, `model_served`, `prompt_tokens` and `completion_tokens` (added through the store's `_add_column` migration; older rows read as `""` / `0`). One row per hop then holds ask_id, role, tier, model, tokens and est USD, and never a key value. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`. `GET /api/usage/asks/<ask_id>` returns that ask's hops, oldest first: `role`, `tier`, `provider`, `model`, `prompt_tokens`, `completion_tokens`, `est_usd`, `usage_estimated` (no usage frame: the reserved estimate was billed) and `status` (refused hops included at 0 USD). An issued key sees only its own hops. A loopback operator may add `?service_id=`. Anyone else gets the same refusal as `/api/usage/asks`.
 
 ## Cap rules
 

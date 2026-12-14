@@ -654,8 +654,16 @@ def test_old_route_spend_table_gains_ask_columns(tmp_path: Path) -> None:
     with sqlite3.connect(db) as conn:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(route_spend)")}
     assert {"ask_id", "route_tier"} <= cols
+    assert {"provider", "model_served", "prompt_tokens", "completion_tokens"} <= cols
     assert store.ask_spend_usd(service_id="dms", ask_id="") == 0.0
     assert store.ask_summary(since=0.0)["count"] == 0
+    # A spend row with no usage_events twin (legacy) reads with status None.
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE route_spend SET ask_id='old' WHERE event_id='e1'")
+    hops = store.ask_hops(ask_id="old")["hops"]
+    assert [(h["model"], h["prompt_tokens"], h["status"], h["est_usd"]) for h in hops] == [
+        ("", 0, None, 0.5)
+    ]
 
 
 # --- #195 follow-up: body budget, refusal shape, caps, bounded state ---------------
@@ -901,3 +909,101 @@ def test_in_process_escalation_state_has_a_ttl_and_a_size_cap(
     now[0] += rp.ESCALATION_TTL_S + 1
     assert _bind("t-new") is None
     assert list(rp._ESCALATING) == [(_CALLER, "t-new", "sql")]
+
+
+# --- ledger row per hop ------------------------------------------------------------
+
+
+def test_each_hop_of_an_ask_is_one_ledger_row_with_role_tier_model_tokens_usd(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    _key(vault, "openai")
+    _tiered(tmp_path, monkeypatch)
+    client = _client(vault)
+    ask = {"X-OV-Ask-Id": "h-1"}
+    assert _post(client, _Recorder(_ok(_PAID, 1000, 100)), "sql_light", ask).status_code == 200
+    heavier = {**ask, "X-OV-Escalate": "retry_heavier"}
+    assert _post(client, _Recorder(_ok(_HEAVY, 2000, 200)), "sql_light", heavier).status_code == 200
+    refused = _post(client, _Recorder(), "sql", {**ask, "X-OV-Ask-Budget-Usd": "0.0000001"})
+    assert refused.status_code == 402
+    _post(client, _Recorder(_ok(_PAID)), "sql_light", {"X-OV-Ask-Id": "h-other"})
+
+    data = client.get("/api/usage/asks/h-1").json()
+    assert data["ok"] is True
+    assert data["count"] == 3
+    hops = data["hops"]
+    picked = [
+        (
+            h["ask_id"],
+            h["role"],
+            h["tier"],
+            h["model"],
+            h["provider"],
+            h["prompt_tokens"],
+            h["completion_tokens"],
+            h["status"],
+        )
+        for h in hops
+    ]
+    assert picked == [
+        ("h-1", "sql_light", "light", _PAID, "openai", 1000, 100, 200),
+        ("h-1", "sql", "escalated", _HEAVY, "openai", 2000, 200, 200),
+        ("h-1", "sql", "", "", "", 0, 0, 402),
+    ]
+    assert hops[0]["est_usd"] == pytest.approx((1000 * 0.15 + 100 * 0.6) / 1e6)
+    assert hops[1]["est_usd"] == pytest.approx((2000 * 2.5 + 200 * 10.0) / 1e6)
+    assert hops[2]["est_usd"] == 0.0
+    assert data["usd"] == pytest.approx(hops[0]["est_usd"] + hops[1]["est_usd"])
+    assert all(h["service_id"] == _CALLER for h in hops)
+    # The row itself carries model and tokens; no join is needed to read it.
+    row = next(r for r in _spend_rows() if r["ask_id"] == "h-1")
+    assert (row["provider"], row["model_served"]) == ("openai", _PAID)
+    assert (row["prompt_tokens"], row["completion_tokens"]) == (1000, 100)
+
+
+def test_ask_hops_are_loopback_only_for_an_anonymous_caller(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_on: None
+) -> None:
+    app = create_app(
+        vault=vault, mock_health=True, enable_precheck_loop=False, cortex_url="http://127.0.0.1:9"
+    )
+    remote = TestClient(app, client=("10.1.2.3", 5555))
+    summary = remote.get("/api/usage/asks")
+    hops = remote.get("/api/usage/asks/h-1")
+    assert summary.status_code in (401, 403)
+    assert hops.status_code == summary.status_code
+    assert "hops" not in hops.text
+    bad = _client(vault).get("/api/usage/asks/not%20valid")
+    assert bad.status_code == 422
+    assert bad.json()["error"]["type"] == ASK_INVALID_TYPE
+
+
+def test_no_key_value_in_any_ledger_row_log_or_response(
+    vault: KeyVault,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_on: None,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    record = _key(vault, "openai")
+    secret = vault.get_secret(record.id)
+    assert secret == "placeholder-openai-not-a-key"
+    _tiered(tmp_path, monkeypatch, ask_usd=0.0001)
+    client = _client(vault)
+    texts: list[str] = []
+    for headers, role in (
+        ({"X-OV-Ask-Id": "k-1"}, "sql_light"),
+        ({"X-OV-Ask-Id": "k-1", "X-OV-Escalate": "retry_heavier"}, "sql_light"),
+        ({"X-OV-Ask-Id": "k-1", "X-OV-Ask-Budget-Usd": "0.0000001"}, "sql"),
+    ):
+        resp = _post(client, _Recorder(_ok(_PAID)), role, headers)
+        texts.append(resp.text + json.dumps(dict(resp.headers)))
+    texts.append(client.get("/api/usage/asks/k-1").text)
+    texts.append(client.get("/api/usage/asks", params={"since": 0}).text)
+    with sqlite3.connect(UsageStore()._db_path) as conn:
+        for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            texts.extend(repr(r) for r in conn.execute(f"SELECT * FROM {table}"))
+    captured = capsys.readouterr()
+    texts.extend([captured.out, captured.err, caplog.text])
+    assert not [t for t in texts if secret in t]
