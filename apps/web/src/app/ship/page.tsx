@@ -4,13 +4,8 @@ import { useCallback, useEffect, useRef, useState, type HTMLAttributes, type Rea
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ExternalLink, FolderOpen, Loader2, Rocket, Upload } from "lucide-react";
-import {
-  LONG_TIMEOUT_MS,
-  apiGet,
-  apiPost,
-  isApiError,
-  ovUrl,
-} from "@/lib/api/client";
+import { apiGet, apiPost, isApiError, ovUrl } from "@/lib/api/client";
+import { startDeploy } from "@/lib/ship/deploy";
 import { AdminRequiredNotice } from "@/components/shared/AdminRequiredNotice";
 import { TechnicalDetails } from "@/components/shared/TechnicalDetails";
 import { Button } from "@/components/ui/button";
@@ -483,34 +478,21 @@ export default function ShipPage() {
     setDeployErr("");
     setDeployNeedsAdmin(false);
     setDeployOut(null);
-    setPhase({ step: 3, task: "deploy", text: "This can take a few minutes." });
+    setPhase({ step: 3, task: "deploy", text: "Starting the deploy..." });
     try {
-      const out = await apiPost<Record<string, unknown>>(
-        "/api/ship/engine",
-        {
-          target,
-          project_path: path.trim(),
-          hostname: hostname.trim(),
-          vps_host: vpsHost.trim(),
-          // The engine asks the adapter whether this machine has to build.
-          // This used to be `target === "cloudflare_pages"`, which left Netlify
-          // -- which also uploads a built directory -- permanently unable to
-          // publish from here.
-          run_build: false,
-        },
-        { timeoutMs: LONG_TIMEOUT_MS },
+      // The backend answers with the deployment id at once and keeps
+      // working; the detail page follows its log live.
+      const started = await startDeploy(
+        (p, body, options) => apiPost<Record<string, unknown>>(p, body, options),
+        { target, project_path: path, hostname, vps_host: vpsHost },
       );
-      const dep = out.deployment as { deployment_id?: string } | undefined;
-      const depId =
-        (typeof dep?.deployment_id === "string" && dep.deployment_id) ||
-        (typeof out.deployment_id === "string" ? out.deployment_id : "");
-      if (depId) {
-        // The detail page shows the result, failed or not, step by step.
-        router.push(`/ship/deploy/${encodeURIComponent(depId)}`);
+      if (started.kind === "started") {
+        router.push(`/ship/deploy/${encodeURIComponent(started.deploymentId)}`);
         return;
       }
+      const out = started.out;
       setDeployOut(out);
-      const reason = String(out.error || "");
+      const reason = started.reason;
       setDeployErr(
         reason === "monthly bill cap exceeded"
           ? "Your monthly hosting spend limit is reached, so the deploy didn't start."

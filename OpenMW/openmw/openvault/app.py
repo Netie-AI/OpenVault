@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import threading
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 import structlog
@@ -83,9 +84,12 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.engine import (
     DeployInProgressError,
+    ShipRun,
     host_adapter,
+    list_deployments,
     load_deployment,
     run_ship_engine,
+    start_ship_engine,
 )
 from openmw.openvault.ship.gate import GateAction, check_gate
 from openmw.openvault.ship.github_auth import (
@@ -665,6 +669,29 @@ def _delivered_env_names(payload: Mapping[str, Any]) -> list[str]:
         if isinstance(step, Mapping) and step.get("id") == "host":
             names.extend(str(n) for n in step.get("env_delivered") or [])
     return names
+
+
+@dataclass
+class _ShipPrepared:
+    """What a ship request resolved to before the engine runs."""
+
+    ship_env: dict[str, str]
+    request_env: dict[str, str]
+    inject_summary: dict[str, Any]
+    app_names: list[str]
+
+
+def _start_ship_thread(run: ShipRun, target: Callable[[], None]) -> None:
+    """Run a started deploy on its own thread; release its slot if that fails.
+
+    Daemon: a deploy cut short by shutdown reads as ``interrupted`` afterwards.
+    """
+    thread = threading.Thread(target=target, name=f"ship-deploy-{run.deployment_id}", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        run.abandon()
+        raise
 
 
 def _merge_ship_host_env(
@@ -3085,14 +3112,11 @@ def create_app(
     def ship_github_branches(owner: str, repo: str) -> dict[str, Any]:
         return list_branches(owner, repo)
 
-    @app.post("/api/ship/engine")
-    def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
-        """Run the ship engine. Gated whenever the target really leaves the machine.
+    def _prepare_ship_engine(body: ShipEngineBody, request: Request) -> _ShipPrepared:
+        """Refuse, gate, decrypt and merge host credentials. Shared by both routes.
 
-        Selected secrets are reported (``secrets_injected``) and audited
-        (``ship_inject``) from what the host step says it delivered, never from
-        what was resolved. A binding the target can never deliver is refused
-        before anything is decrypted (ov#191).
+        A binding the target can never deliver is refused before anything is
+        decrypted (ov#191).
         """
         undeliverable = _undeliverable_ship_bindings(body.target, body.secrets)
         if undeliverable:
@@ -3119,46 +3143,81 @@ def create_app(
                 destination=body.hostname,
                 request=request,
             )
-        ship_env, inject_summary = _resolve_ship_inject(
+        request_env, inject_summary = _resolve_ship_inject(
             body.secrets,
             vault=state_vault,
             secrets=state_secrets,
             request=request,
             audit=False,
         )
-        request_env = ship_env
         ship_env = _merge_ship_host_env(
             body.target,
             request_env,
             vault=state_vault,
             request=request,
         )
-        app_names = [n for n in inject_summary["names"] if n not in HOST_ENV_LABELS]
+        return _ShipPrepared(
+            ship_env=ship_env,
+            request_env=request_env,
+            inject_summary=inject_summary,
+            app_names=[n for n in inject_summary["names"] if n not in HOST_ENV_LABELS],
+        )
+
+    def _deploy_in_progress(exc: DeployInProgressError) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    "a deploy for this project is already running; wait for it to "
+                    "finish rather than racing it onto the same host"
+                ),
+                "type": "deploy_in_progress",
+                "project": exc.project_key,
+                "since": exc.since,
+            },
+        )
+
+    def _report_ship_inject(
+        payload_fn: Callable[[], dict[str, Any]],
+        prepared: _ShipPrepared,
+        body: ShipEngineBody,
+        request: Request,
+        *,
+        deployment_id: str = "",
+    ) -> dict[str, Any]:
+        """Run the engine, then report and audit only what the host delivered.
+
+        ``secrets_injected`` and the ``ship_inject`` custody line come from the
+        host step's ``env_delivered``, never from what was resolved. The line is
+        written even when the engine raised: the values were decrypted.
+        """
         delivered: list[str] = []
+        summary = prepared.inject_summary
         try:
-            payload = _ship_engine_payload(body, ship_env, request_env)
-            delivered = [n for n in _delivered_env_names(payload) if n in app_names]
+            payload = payload_fn()
+            delivered = [n for n in _delivered_env_names(payload) if n in prepared.app_names]
         finally:
-            if inject_summary.get("count"):
-                # Written even when the engine raised: the values were decrypted.
+            if summary.get("count"):
+                extra = {"deployment_id": deployment_id} if deployment_id else {}
                 _audit_custody(
                     "ship_inject",
                     request,
                     target=body.target,
                     count=len(delivered),
                     names=delivered,
-                    sources=[s for s in inject_summary["sources"] if s["env_name"] in delivered],
-                    not_delivered=[n for n in app_names if n not in delivered],
-                    host_credentials=[n for n in inject_summary["names"] if n in HOST_ENV_LABELS],
+                    sources=[s for s in summary["sources"] if s["env_name"] in delivered],
+                    not_delivered=[n for n in prepared.app_names if n not in delivered],
+                    host_credentials=[n for n in summary["names"] if n in HOST_ENV_LABELS],
+                    **extra,
                 )
                 log.info("ship_inject", count=len(delivered), names=delivered)
         if delivered:
             payload["secrets_injected"] = {
                 "count": len(delivered),
                 "names": delivered,
-                "sources": [s for s in inject_summary["sources"] if s["env_name"] in delivered],
+                "sources": [s for s in summary["sources"] if s["env_name"] in delivered],
             }
-        missing = [n for n in app_names if n not in delivered]
+        missing = [n for n in prepared.app_names if n not in delivered]
         if missing:
             payload["secrets_not_delivered"] = {
                 "names": missing,
@@ -3166,11 +3225,28 @@ def create_app(
             }
         return payload
 
-    def _ship_engine_payload(
-        body: ShipEngineBody,
-        ship_env: dict[str, str],
-        request_env: dict[str, str],
-    ) -> dict[str, Any]:
+    def _scrub_ship_payload(payload: dict[str, Any], prepared: _ShipPrepared) -> dict[str, Any]:
+        if prepared.ship_env or prepared.request_env:
+            # Scrub the request bindings too: a binding the vault overrode is
+            # not sent to the host but is still a secret the caller selected.
+            return scrub_mapping(  # type: ignore[no-any-return]
+                payload, [*prepared.ship_env.values(), *prepared.request_env.values()]
+            )
+        return payload
+
+    @app.post("/api/ship/engine")
+    def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
+        """Run the ship engine and answer when it is done.
+
+        Gated whenever the target really leaves the machine. A long deploy held
+        this request for minutes; the console uses ``/api/ship/engine/start``.
+        """
+        prepared = _prepare_ship_engine(body, request)
+        return _report_ship_inject(
+            lambda: _ship_engine_payload(body, prepared), prepared, body, request
+        )
+
+    def _ship_engine_payload(body: ShipEngineBody, prepared: _ShipPrepared) -> dict[str, Any]:
         """Run the engine and scrub every selected or vault-held value from its output."""
         try:
             payload = run_ship_engine(
@@ -3183,26 +3259,77 @@ def create_app(
                 monthly_cap_usd=body.monthly_cap_usd,
                 run_build=body.run_build,
                 prefer_remote_openship=body.prefer_remote_openship,
-                ship_env=ship_env or None,
+                ship_env=prepared.ship_env or None,
             )
         except DeployInProgressError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": (
-                        "a deploy for this project is already running; wait for it to "
-                        "finish rather than racing it onto the same host"
-                    ),
-                    "type": "deploy_in_progress",
-                    "project": exc.project_key,
-                    "since": exc.since,
-                },
-            ) from exc
-        if ship_env or request_env:
-            # Scrub the request bindings too: a binding the vault overrode is
-            # not sent to the host but is still a secret the caller selected.
-            payload = scrub_mapping(payload, [*ship_env.values(), *request_env.values()])
-        return payload
+            raise _deploy_in_progress(exc) from exc
+        return _scrub_ship_payload(payload, prepared)
+
+    @app.post("/api/ship/engine/start", response_model=None)
+    def ship_engine_start(body: ShipEngineBody, request: Request) -> JSONResponse:
+        """Start the ship engine and answer at once: 202 with the deployment id.
+
+        Same refusal, leave gate, decrypt and custody audit as
+        ``POST /api/ship/engine``. The record exists with status ``running``
+        before this returns; follow it with ``GET /api/ship/engine/{id}/stream``.
+        No request is held for the length of a build, so the console's rewrite
+        proxy (30 s) cannot cut it (ov#191). A second start for the same project
+        is 409 while the first runs.
+        """
+        prepared = _prepare_ship_engine(body, request)
+        try:
+            run = start_ship_engine(
+                target=body.target,
+                project_path=body.project_path,
+                github_url=body.github_url,
+                hostname=body.hostname,
+                vps_host=body.vps_host,
+                cloud_tier=body.cloud_tier,
+                monthly_cap_usd=body.monthly_cap_usd,
+                run_build=body.run_build,
+                prefer_remote_openship=body.prefer_remote_openship,
+                ship_env=prepared.ship_env or None,
+            )
+        except DeployInProgressError as exc:
+            if prepared.inject_summary.get("count"):
+                _report_ship_inject(dict, prepared, body, request)
+            raise _deploy_in_progress(exc) from exc
+        if not run.deployment_id:
+            # Nothing started (monthly bill cap): same answer as the sync route.
+            refused = _report_ship_inject(
+                lambda: _scrub_ship_payload(run.run(), prepared), prepared, body, request
+            )
+            return JSONResponse(status_code=200, content=refused)
+
+        def background() -> None:
+            try:
+                _report_ship_inject(
+                    lambda: _scrub_ship_payload(run.run(), prepared),
+                    prepared,
+                    body,
+                    request,
+                    deployment_id=run.deployment_id,
+                )
+            except Exception:
+                # The record already says failed (ShipRun marks it); keep the
+                # thread's death quiet apart from this line.
+                log.exception("ship_engine_background_failed", deployment_id=run.deployment_id)
+
+        _start_ship_thread(run, background)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "ok": True,
+                "deployment_id": run.deployment_id,
+                "status": "running",
+                "stream": f"/api/ship/engine/{run.deployment_id}/stream",
+            },
+        )
+
+    @app.get("/api/ship/engine")
+    def ship_engine_list(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
+        """Recent deployments, newest first, including any still running."""
+        return {"deployments": list_deployments(limit=limit)}
 
     @app.get("/api/ship/engine/{deployment_id}")
     def ship_engine_get(deployment_id: str) -> dict[str, Any]:
@@ -3217,7 +3344,10 @@ def create_app(
         request: Request,
         last_event_id: int = Query(0, alias="lastEventId"),
     ) -> StreamingResponse:
-        """SSE replay of a saved deployment — contract: apps/web/src/lib/sse/frames.ts."""
+        """SSE log of a deployment — contract: apps/web/src/lib/sse/frames.ts.
+
+        Replays what is recorded, then follows a running deploy until it ends.
+        """
         from openmw.openvault.ship.stream import stream_deployment
 
         header_last = 0
