@@ -94,6 +94,10 @@ class SecretValidationError(ValueError):
     """Raised when a caller's secret payload is malformed or PCI-forbidden."""
 
 
+class SecretChangedError(SecretValidationError):
+    """The row was replaced or deleted between reading it and replacing it."""
+
+
 def luhn_valid(pan: str) -> bool:
     """Standard mod-10 check. Catches typos, not fraud."""
     digits = [int(c) for c in pan if c.isdigit()]
@@ -1037,12 +1041,16 @@ class SecretStore:
             )
 
         with contextlib.closing(self._connect()) as conn, conn:
-            conn.execute(
+            won = conn.execute(
                 """
                 UPDATE secrets SET lifecycle = 'rotated', replaced_by = ?, updated_at = ?
-                WHERE id = ?
+                WHERE id = ? AND replaced_by IS NULL
                 """,
                 (replacement.id, time.time(), secret_id),
-            )
+            ).rowcount
+            if not won:  # someone else replaced or deleted it meanwhile: no second live copy
+                conn.execute("DELETE FROM secrets WHERE id = ?", (replacement.id,))
             conn.commit()
+        if not won:
+            raise SecretChangedError("this was changed by someone else just now")
         return replacement

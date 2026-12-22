@@ -15,6 +15,7 @@ withholds it unless asked, and only ``start_grant`` asks.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -58,6 +59,8 @@ class AppGrant:
     #: ``model`` asks for an ``ov_`` key (the default, as before). ``vault`` asks to be let
     #: in as an app that may keep and use secrets; only the signed-in person can say yes.
     scope: str = "model"
+    #: Hash of the proof that only the asking app holds. The id is no proof: it can be listed.
+    poll_sha256: str = ""
 
     def to_public(self, *, include_code: bool = False) -> dict[str, Any]:
         """Public view. ``include_code`` is for the asking app's own reply only.
@@ -116,6 +119,7 @@ def _row(raw: dict[str, Any]) -> AppGrant:
         api_key_id=str(raw.get("api_key_id") or ""),
         attempts=int(raw.get("attempts") or 0),
         scope=str(raw.get("scope") or "model"),
+        poll_sha256=str(raw.get("poll_sha256") or ""),
     )
 
 
@@ -151,6 +155,7 @@ def start_grant(*, client_name: str, label: str = "", scope: str = "model") -> d
     # An empty label falls back to the client name, which then has to pass too.
     clean_label = validate_label((label or "").strip() or name)
     now = time.time()
+    poll_secret = secrets.token_urlsafe(32)
     grant = AppGrant(
         grant_id=uuid.uuid4().hex[:12],
         client_name=name[:80],
@@ -160,11 +165,16 @@ def start_grant(*, client_name: str, label: str = "", scope: str = "model") -> d
         created_at=now,
         expires_at=now + TTL_S,
         scope=scope,
+        poll_sha256=_hashed(poll_secret),
     )
     _put(grant)
     # The only response that carries the code. The asking app shows it; the
     # human reads it off that screen and types it into OpenVault.
-    return grant.to_public(include_code=True)
+    return {**grant.to_public(include_code=True), "poll_secret": poll_secret}
+
+
+def _hashed(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def public_grant(grant_id: str) -> dict[str, Any] | None:
@@ -250,11 +260,20 @@ def decide_grant(
     return grant.to_public()
 
 
-def poll_grant(grant_id: str) -> dict[str, Any]:
-    """Return the token at most once. Later polls say delivered, never the secret."""
+def poll_grant(grant_id: str, poll_secret: str = "") -> dict[str, Any]:
+    """Return the token at most once. Later polls say delivered, never the secret.
+
+    A vault grant is collected with the proof its asker was given, so another program that
+    read the id off the list gets nothing and does not use the token up. A ``model`` grant
+    still answers an old client that sends none; one that is sent must be right.
+    """
     grant = _get(grant_id)
     if grant is None:
         return {"status": "missing", "token": None}
+    if (grant.scope == "vault" or poll_secret) and not hmac.compare_digest(
+        _hashed(poll_secret), grant.poll_sha256
+    ):
+        raise GrantRefusedError("only the app that asked can collect this")
     if grant.status == "pending":
         return {"status": "pending", "token": None}
     if grant.status in ("denied", "expired", "delivered"):

@@ -251,8 +251,10 @@ def _try_mail(fields: Mapping[str, object], open_imap: ImapOpen) -> Tried:
     host, port = pick(fields, "host"), pick(fields, "port") or "993"
     if _HOST.fullmatch(host) is None:
         return Tried(False, "The mail server name does not look right.")
-    if not port.isdigit() or not 0 < int(port) < 65536:
+    if re.fullmatch(r"[0-9]{1,5}", port) is None or not 0 < int(port) < 65536:
         return Tried(False, "The port does not look right.")
+    if re.search(r"[\x00-\x1f\x7f]", pick(fields, "user") + pick(fields, "password")):
+        return Tried(False, "The address or password has a line break in it. Type it again.")
     try:
         box = open_imap(host, int(port))
     except ssl.SSLCertVerificationError:
@@ -273,7 +275,7 @@ def _try_mail(fields: Mapping[str, object], open_imap: ImapOpen) -> Tried:
 
 
 def _try_http(name: str, url: str, headers: dict[str, str], client: httpx.Client | None) -> Tried:
-    http = client or httpx.Client(timeout=TIMEOUT_S, follow_redirects=False)
+    http = client or httpx.Client(timeout=TIMEOUT_S, follow_redirects=False, trust_env=False)
     try:
         # Status only. The body is never read into a message or a log line.
         code = http.get(url, headers=headers).status_code
@@ -316,7 +318,9 @@ def try_service(
         spec = get_provider("anthropic")
         assert spec is not None
         headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
-        tried = _try_http(service.name, f"{spec.base_url}/v1/models", headers, client)
+        # ``gateway`` is the saved row's own address. A form cannot set it.
+        base = (pick(fields, "gateway") or spec.base_url).rstrip("/")
+        tried = _try_http(service.name, f"{base}/v1/models", headers, client)
     elif service.url:
         if re.fullmatch(r"[\x21-\x7e]{8,500}", key) is None:
             return Tried(False, "Key does not look right.")

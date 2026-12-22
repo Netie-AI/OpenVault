@@ -2,6 +2,13 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-23 - The easy vault, after an independent attack on it (Refs #247)
+
+- A saved password or key is not sent to a changed address, and a test uses the address saved with the key.
+- A vault grant is collected only with the `poll_secret` its asker was given once.
+- Audit line before a secret is tried. Failed adds keep nothing. Parallel replaces leave one live copy.
+- `SecretStore.rotate` refuses a row that was replaced already. Two apps of one name get different names.
+
 ## 2026-12-22 - The easy vault: one list, add with a test, who may use it, one use at a time
 
 - `/vault` is one list with one Add button: choose a service, paste, tested, last 4, who may use it,

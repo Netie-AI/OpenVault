@@ -327,7 +327,7 @@ export default function GrantDecidePage() {
             {row.scope === "vault" && pending ? (
               <p className="mt-4 text-sm text-foreground">
                 This app wants to use your vault. It can add keys and sign-ins, and its helpers can use the ones you
-                allow. Of the rest it sees only the names of your AI keys, never a key and never a card.
+                allow. Of the rest it sees only the names of your AI keys, their last 4 characters and when they were tested, never a key and never a card.
               </p>
             ) : null}
             {pending && (

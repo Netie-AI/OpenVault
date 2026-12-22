@@ -1305,6 +1305,11 @@ class GrantDecision(BaseModel):
     user_code: str = ""
 
 
+class GrantPollBody(BaseModel):
+    #: Given once to the app that asked. A vault grant is not collected without it.
+    poll_secret: str = Field(default="", max_length=200)
+
+
 class OpenIdeInvoke(BaseModel):
     action: str
     username: str = ""
@@ -1864,9 +1869,15 @@ def create_app(
         return {"ok": True, **row}
 
     @app.post("/api/local/grants/{grant_id}/poll")
-    def local_grants_poll(grant_id: str, request: Request) -> JSONResponse:
+    def local_grants_poll(
+        grant_id: str, request: Request, body: GrantPollBody | None = None
+    ) -> JSONResponse:
         _require_loopback(request, "poll app grant")
-        row = poll_grant(grant_id)
+        try:
+            row = poll_grant(grant_id, body.poll_secret if body else "")
+        except GrantRefusedError as exc:
+            _audit_custody("app_grant_poll_refused", request, grant_id=grant_id)
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
         status = str(row.get("status") or "missing")
         if status == "missing":
             raise HTTPException(status_code=404, detail="grant not found")

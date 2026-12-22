@@ -422,6 +422,17 @@ Rules, each with a test in `tests/test_vault_items.py`:
 - **Replace** keeps the id. The old `secrets` row is kept as `rotated`, as before. **Take away** deletes the row and
   every row it replaced; the log of uses stays.
 
-What this does not do: the helper name is what the app says. OpenVault knows which app is asking by its
+Added after an independent attack on this page (each with a test):
+
+- **A saved secret never follows a new address.** Changing host, port, site or shop needs the secret typed again. A
+  test or a replace of an AI key goes to the address saved with that key, not to the catalog's.
+- **Written down before it is sent.** Add, replace and test write their audit line first. No line, no call.
+- **Only the asker collects its token.** `POST /api/local/grants` returns `poll_secret` once; a vault grant is not
+  polled without it. The id is on a list and proves nothing. (A `model` grant still answers an old client without one.)
+- **One live copy.** Of several replaces at one moment one wins, the others get 409. An add that fails keeps nothing.
+- **What the person stopped stays stopped.** The app cannot allow that helper again; the person can.
+
+What this does not do: an app that added a secret knew it already, and could use it under another helper name. To end
+that, take the item away or shut the app out. The helper name is what the app says. OpenVault knows which app is asking by its
 token; it cannot see inside that app. And section 4.1 still holds: a hostile process running as the
 same user can read `master.key` and `keys.db` when no passphrase is set.

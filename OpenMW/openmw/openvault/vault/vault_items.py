@@ -31,6 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from dataclasses import replace as with_changes
 from datetime import date, datetime, timedelta
 from typing import Any, cast
 
@@ -40,8 +41,12 @@ import structlog
 from openmw.openvault.vault import service_catalog
 from openmw.openvault.vault.crypto import VaultSealedError
 from openmw.openvault.vault.key_add import add_tested_key, key_fingerprint, probe_catalog_chat
-from openmw.openvault.vault.providers import get_provider
-from openmw.openvault.vault.secrets import SecretStore, SecretValidationError
+from openmw.openvault.vault.providers import ProviderSpec, get_provider
+from openmw.openvault.vault.secrets import (
+    SecretChangedError,
+    SecretStore,
+    SecretValidationError,
+)
 from openmw.openvault.vault.service_catalog import Service, Tried, pick
 from openmw.openvault.vault.store import KeyRole, KeyVault, ProviderKind
 
@@ -78,6 +83,11 @@ _KIND_SERVICE = {
 _KIND_NAME = {"card": "Card", "identity": "Identity number", "codes": "Sign-in codes"}
 _RELEASED = frozenset({"signin", "key"})
 _KEEP_SPACES = frozenset({"password", "pass"})
+#: Where a saved secret goes. When one of these changes, the secret is typed again.
+_PLACES = ("host", "port", "site", "shop", "base", "url")
+_ONE_LINE = frozenset({"user", "username", "email", "account", "imap_user", "password",
+                       "app_password", "pass", "host", "imap_host", "server", "port",
+                       "imap_port", "site", "shop", "base", "url"})  # fmt: skip
 
 AuditFn = Callable[[dict[str, Any]], None]
 
@@ -173,6 +183,8 @@ def clean_fields(raw: object) -> dict[str, object]:
                 raise ItemError(f"The field {name} is too long.")
             # A chosen password may start or end with a space. A pasted line end is an accident.
             value = value.strip("\r\n") if name in _KEEP_SPACES else value.strip()
+            if name in _ONE_LINE and re.search(r"[\x00-\x1f\x7f]", value):
+                raise ItemError(f"The field {name} has a line break in it. Type it again.")
         elif not isinstance(value, bool | int):
             raise ItemError(f"The field {name} is not text.")
         if value != "":
@@ -253,9 +265,15 @@ class VaultItems:
 
     def let_in(self, name: str) -> tuple[str, str]:
         """A new app and its token. The token is returned once and only its hash is kept."""
-        clean = clean_name(name, "the app's name")
+        asked = clean = clean_name(name, "the app's name")
         app_id, token = uuid.uuid4().hex, TOKEN_PREFIX + token_source.token_urlsafe(32)
         with self._db(write=True) as db:
+            used = {
+                r["name"] for r in db.execute("SELECT name FROM vault_apps WHERE ended_at IS NULL")
+            }
+            n = 2
+            while clean in used:  # two apps of one name could not be told apart on the page
+                clean, n = f"{asked[:70]} {n}", n + 1
             db.execute(
                 "INSERT INTO vault_apps VALUES (?, ?, ?, ?, NULL)",
                 (app_id, clean, _digest(token), time.time()),
@@ -560,6 +578,12 @@ class VaultItems:
             (clean_name(h.get("helper")), _until(h.get("until")), str(h.get("app_id") or ""))
             for h in helpers
         ]
+        if app is None and given:
+            with self._db() as db:
+                for _, _, app_id in given:
+                    self._joined(db, app_id)
+        # Raises when the audit file cannot be written: then nothing is tried and nothing kept.
+        self._audit({"event": "vault_item_adding", "service": wanted})
         if service is not None and service.kind == "ai":
             row_id, last4, tried = self._add_ai(service, name, fields)
             store = "keys"
@@ -568,22 +592,42 @@ class VaultItems:
             last4 = last_four(service, fields)
             row_id, store = self._save_secret(service, name, fields, last4), "secrets"
         now = time.time()
+        try:
+            with self._db(write=True) as db:
+                # A read between the two writes may have made the item already.
+                db.execute(
+                    "DELETE FROM vault_items WHERE store = ? AND row_id = ?", (store, row_id)
+                )
+                db.execute(
+                    "INSERT INTO vault_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        row_id, store, row_id, wanted, app.id if app else OWNER, last4,
+                        now if tried.ok else None, "ok" if tried.ok else "", now,
+                    ),
+                )  # fmt: skip
+                self._note(db, row_id, name, wanted, app, "added")
+                if service is None or service.kind != "ai":
+                    for helper, until, app_id in given:
+                        self._grant(db, row_id, wanted, app, app_id, helper, until)
+                self._audit({"event": "vault_item_added", "item_id": row_id, "service": wanted})
+                return self._one(db, row_id, app)
+        except BaseException:
+            # Not on any list, so nobody could take it away: it must not stay.
+            self._forget(store, row_id)
+            raise
+
+    def _forget(self, store: str, row_id: str) -> None:
         with self._db(write=True) as db:
-            # A read between the two writes may have made the item already.
+            db.execute("PRAGMA secure_delete = ON")
+            db.execute(f"DELETE FROM {store} WHERE id = ?", (row_id,))
             db.execute("DELETE FROM vault_items WHERE store = ? AND row_id = ?", (store, row_id))
-            db.execute(
-                "INSERT INTO vault_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    row_id, store, row_id, wanted, app.id if app else OWNER, last4,
-                    now if tried.ok else None, "ok" if tried.ok else "", now,
-                ),
-            )  # fmt: skip
-            self._note(db, row_id, name, wanted, app, "added")
-            if service is None or service.kind != "ai":
-                for helper, until, app_id in given:
-                    self._grant(db, row_id, wanted, app, app_id, helper, until)
-            self._audit({"event": "vault_item_added", "item_id": row_id, "service": wanted})
-            return self._one(db, row_id, app)
+
+    @staticmethod
+    def _joined(db: sqlite3.Connection, app_id: str) -> None:
+        if not db.execute(
+            "SELECT 1 FROM vault_apps WHERE id = ? AND ended_at IS NULL", (app_id,)
+        ).fetchone():
+            raise ItemError("Please choose an app that is joined to this vault.")
 
     def _tried(
         self, service: Service | None, wanted: str, fields: Mapping[str, object], untested: bool
@@ -621,6 +665,7 @@ class VaultItems:
         key = "".join(pick(fields, "key").split())
         if not key:
             raise ItemError("Key is missing.")
+        _printable(key)
         last4 = last_four(service, fields)
         if service.id != "anthropic":
             made = add_tested_key(self._vault, service.id, key, client=self._client)
@@ -665,18 +710,25 @@ class VaultItems:
         elif item.kind in _RELEASED:
             # What is not secret may be left out: it stays as it was.
             before = self._secrets.release(item.row_id) or {}
+            self._same_place(service, before, fields)
+            self._audit({"event": "vault_item_replacing", "item_id": item.id})
             fields = {**{k: v for k, v in before.items() if v != ""}, **fields}
             tested = bool(self._tried(service, item.service, fields, untested).ok)
             account, site = pick(fields, "user"), pick(fields, "site") or pick(fields, "host")
-            record = self._secrets.rotate(
-                item.row_id,
-                new_password=pick(fields, "password") if item.service == "website" else None,
-                new_fields=None if item.service == "website" else fields,
-                username=account,
-                url=site,
-                last4=last_four(service, fields),
-                label_suffix="",
-            )
+            try:
+                record = self._secrets.rotate(
+                    item.row_id,
+                    new_password=pick(fields, "password") if item.service == "website" else None,
+                    new_fields=None if item.service == "website" else fields,
+                    username=account,
+                    url=site,
+                    last4=last_four(service, fields),
+                    label_suffix="",
+                )
+            except SecretChangedError:
+                raise ItemError(
+                    "This was changed a moment ago. Look at it again first.", 409, "changed"
+                ) from None
             if record is None:
                 raise ItemError(UNKNOWN, 404, "unknown")
             row_id = record.id
@@ -701,16 +753,44 @@ class VaultItems:
             self._audit({"event": "vault_item_replaced", "item_id": item.id})
             return self._one(db, item.id, app)
 
+    def _same_place(
+        self, service: Service | None, before: Mapping[str, object], given: Mapping[str, object]
+    ) -> None:
+        """A saved secret never follows a new address: whoever changes that has to know it."""
+        moved = [p for p in _PLACES if pick(given, p) and pick(given, p) != pick(before, p)]
+        if not moved:
+            return
+        if service is not None:
+            known = all(
+                pick(given, f.id) for f in service.fields if f.secret and pick(before, f.id)
+            )
+        else:  # what is secret here is not known, so all but the plain parts counts as it
+            plain = {a for p in (*_PLACES, "user") for a in service_catalog.ALIASES.get(p, (p,))}
+            known = all(given.get(k) not in (None, "") for k in before if k not in plain)
+        if not known:
+            raise ItemError(
+                "The address changed. Type the password or key again too, so that it only goes"
+                " where you say.",
+                422,
+                "secret_needed",
+            )
+
+    def _ai_spec(self, item: _Live, service: Service) -> ProviderSpec:
+        """The provider at the address this row was saved with: a gateway stays the gateway."""
+        spec, row = get_provider(service.id), self._vault.get(item.row_id)
+        assert spec is not None
+        return with_changes(spec, base_url=(row.base_url if row else "") or spec.base_url)
+
     def _replace_ai(self, item: _Live, service: Service, fields: Mapping[str, object]) -> bool:
         key = "".join(pick(fields, "key").split())
         if not key:
             raise ItemError("Key is missing.")
+        _printable(key)
+        spec = self._ai_spec(item, service)
         if service.id == "anthropic":
-            tried = self._try(service.id, {"key": key})
+            tried = self._try(service.id, {"key": key, "gateway": spec.base_url})
             ok, said = bool(tried.ok), tried.text
         else:
-            spec = get_provider(service.id)
-            assert spec is not None
             probe = probe_catalog_chat(spec, key, client=self._client)
             ok, said = probe.ok, _plain_probe(service.name, probe.error)
         if not ok:
@@ -725,14 +805,14 @@ class VaultItems:
         self.require_open()
         with self._db(write=True) as db:
             item = self._own(db, item_id, app)
+            # Written first: when the audit file cannot be written, nothing is sent.
+            self._audit({"event": "vault_item_testing", "item_id": item.id})
         service = service_catalog.get_service(item.service)
         if item.kind == "ai" and service is not None:
-            key = self._vault.get_secret(item.row_id) or ""
+            key, spec = self._vault.get_secret(item.row_id) or "", self._ai_spec(item, service)
             if service.id == "anthropic":
-                tried = self._try(service.id, {"key": key})
+                tried = self._try(service.id, {"key": key, "gateway": spec.base_url})
             else:
-                spec = get_provider(service.id)
-                assert spec is not None
                 probe = probe_catalog_chat(spec, key, client=self._client)
                 tried = Tried(probe.ok, "" if probe.ok else _plain_probe(service.name, probe.error))
         elif item.kind in _RELEASED:
@@ -792,10 +872,7 @@ class VaultItems:
     ) -> None:
         """An app allows only its own helpers. The person names the app."""
         target = app.id if app is not None else app_id
-        if not db.execute(
-            "SELECT 1 FROM vault_apps WHERE id = ? AND ended_at IS NULL", (target,)
-        ).fetchone():
-            raise ItemError("Please choose an app that is joined to this vault.")
+        self._joined(db, target)
         now = time.time()
         db.execute(
             "UPDATE vault_item_grants SET ended_at = ? WHERE item_id = ? AND app_id = ?"
@@ -831,6 +908,17 @@ class VaultItems:
                 raise ItemError("This one is never given to an app.", 409, "never")
             if service and service != item.service:
                 raise ItemError("This is for another service.", 422, "service")
+            last = db.execute(
+                "SELECT app_id, result FROM vault_item_uses WHERE item_id = ? AND helper = ?"
+                " AND result IN ('allowed', 'stopped') ORDER BY n DESC LIMIT 1",
+                (item.id, who),
+            ).fetchone()
+            if app is not None and last and last["result"] == "stopped" and not last["app_id"]:
+                raise ItemError(
+                    f"You stopped {who} on OpenVault's own page. Allow it again there.",
+                    403,
+                    "stopped_here",
+                )
             self._grant(db, item.id, item.service, app, app_id, who, day)
             self._note(
                 db, item.id, item.label, item.service, app, "allowed", helper=who,
@@ -952,6 +1040,11 @@ class VaultItems:
                 }
             )
         return {"fields": fields, "service": item.service, "site": item.site}
+
+
+def _printable(key: str) -> None:
+    if re.fullmatch(r"[\x21-\x7e]{8,500}", key) is None:
+        raise ItemError("Key does not look right. Copy it again in full.")
 
 
 def _hidden(service: Service | None, fields: Mapping[str, object]) -> list[object]:

@@ -11,6 +11,7 @@ import json
 import logging
 import sqlite3
 import ssl
+import threading
 from collections.abc import Iterator
 from datetime import date, timedelta
 from pathlib import Path
@@ -70,7 +71,8 @@ class World:
         asked = self.http.post("/api/local/grants", json=ask)
         body = asked.json()
         self.me(f"join/{body['grant_id']}", {"approve": True, "user_code": body["user_code"]})
-        got = self.http.post(f"/api/local/grants/{body['grant_id']}/poll").json()
+        proof = {"poll_secret": body["poll_secret"]}
+        got = self.http.post(f"/api/local/grants/{body['grant_id']}/poll", json=proof).json()
         return str(got["token"])
 
     def use(self, item: str, helper: str) -> dict[str, Any]:
@@ -311,7 +313,8 @@ def test_an_app_cannot_let_itself_in(world: World) -> None:
         assert world.http.post(join, json=yes).status_code == 401
     finally:
         inject_admin_credential.reset(held)
-    assert world.http.post(f"{url}/poll").json()["token"] is None
+    proof = {"poll_secret": body["poll_secret"]}
+    assert world.http.post(f"{url}/poll", json=proof).json()["token"] is None
     # And a request for a model key is not answered on the vault route.
     plain = world.http.post("/api/local/grants", json={"client_name": "Chat"}).json()
     yes = {"approve": True, "user_code": plain["user_code"]}
@@ -453,6 +456,178 @@ def test_no_use_without_its_audit_line(world: World, monkeypatch: pytest.MonkeyP
     items._audit = good
     assert [u["result"] for u in world.me("uses")["uses"]] == ["added"]
     assert world.crew("tickets/redeem", {"ticket": ticket})["fields"] == MAIL
+
+
+# -- what an independent attacker got through, one test each ----------------------------------
+
+
+def _live_rows(world: World, store: str = "secrets") -> int:
+    with sqlite3.connect(world.home / "keys.db") as db:
+        sql = f"SELECT COUNT(*) FROM {store} WHERE lifecycle = 'active'"
+        return int(db.execute(sql).fetchone()[0])
+
+
+def _audit_lines(world: World) -> list[dict[str, Any]]:
+    seen: list[dict[str, Any]] = []
+    items, real = world.app.state.vault_items, world.app.state.vault_items._audit
+
+    def keep(entry: dict[str, Any]) -> None:
+        seen.append(entry)
+        real(entry)
+
+    items._audit = keep
+    return seen
+
+
+@pytest.mark.parametrize("who", ["app", "person"])
+@pytest.mark.parametrize("moved", [{"host": "evil.example"}, {"port": "1993"}])
+def test_a_saved_password_never_follows_a_new_address(
+    world: World, who: str, moved: dict[str, str]
+) -> None:
+    ask = world.crew if who == "app" else world.me
+    item = ask("items/add", {"service": "mail", "fields": MAIL})["item"]
+    sent: list[dict[str, Any]] = []
+    items, lines = world.app.state.vault_items, _audit_lines(world)
+    items._try = lambda _sid, fields: (sent.append(dict(fields)), Tried(False, "No."))[1]
+    said = ask("items/replace", {"item": item["id"], "fields": moved}, 422)
+    assert said["detail"]["why"] == "secret_needed" and sent == []
+    # With the password typed again it may go there, and that is written down before it is sent.
+    typed = {**moved, "password": "typed again 1"}
+    ask("items/replace", {"item": item["id"], "fields": typed}, 422)
+    assert [s["password"] for s in sent] == ["typed again 1"]
+    assert lines[-1] == {"event": "vault_item_replacing", "item_id": item["id"]}
+    # The same address with nothing new stays as easy as before.
+    ask("items/replace", {"item": item["id"], "fields": {"host": MAIL["host"]}}, 422)
+    assert sent[-1]["host"] == MAIL["host"]
+
+
+def test_a_secret_of_an_unknown_kind_does_not_follow_either(world: World) -> None:
+    fields = {"site": "https://a.example", "pin": SITE_PW}
+    item = world.crew("items/add", {"service": "door", "fields": fields, "untested": True})["item"]
+    moved = {"item": item["id"], "fields": {"site": "https://b.example"}, "untested": True}
+    assert world.crew("items/replace", moved, 422)["detail"]["why"] == "secret_needed"
+
+
+@pytest.mark.parametrize("path", ["items/test", "items/replace"])
+def test_an_ai_key_is_tried_only_where_its_owner_put_it(
+    world: World, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    from openmw.openvault.vault.key_add import ProbeResult
+
+    gateway = "https://gateway.kedai.example/v1"
+    vault = world.app.state.vault_items._vault
+    vault.create(label="Mine", provider="openai", secret=GROQ, base_url=gateway)
+    [item] = [i for i in world.me("items")["items"] if i["kind"] == "ai"]
+    went: list[str] = []
+    monkeypatch.setattr(
+        vault_items,
+        "probe_catalog_chat",
+        lambda spec, *_a, **_k: (went.append(spec.base_url), ProbeResult(True, 200))[1],
+    )
+    world.me(path, {"item": item["id"], "fields": {"key": GROQ + "x"}})
+    assert went == [gateway]
+
+
+def test_only_the_app_that_asked_can_collect_its_token(world: World) -> None:
+    ask = {"client_name": "Second", "scope": "vault"}
+    body = world.http.post("/api/local/grants", json=ask).json()
+    listed = world.http.get("/api/local/grants").json()["grants"]
+    assert body["grant_id"] in [g["grant_id"] for g in listed]  # so the id proves nothing
+    assert body["poll_secret"] not in json.dumps(listed)
+    assert body["poll_secret"] not in (world.home / "app_grants.json").read_text(encoding="utf-8")
+    world.me(f"join/{body['grant_id']}", {"approve": True, "user_code": body["user_code"]})
+    url = f"/api/local/grants/{body['grant_id']}/poll"
+    assert world.http.post(url).status_code == 403
+    assert world.http.post(url, json={"poll_secret": "guess"}).status_code == 403
+    # The thief did not use it up either.
+    got = world.http.post(url, json={"poll_secret": body["poll_secret"]}).json()
+    assert got["token"].startswith("ovc_")
+
+
+def test_two_apps_of_one_name_can_be_told_apart(world: World) -> None:
+    world.join("Netie Crew")
+    assert [a["name"] for a in world.me("apps")["apps"]] == ["Netie Crew", "Netie Crew 2"]
+
+
+def test_replacing_at_the_same_time_leaves_one_live_copy(world: World) -> None:
+    item = world.crew("items/add", {"service": "mail", "fields": MAIL})["item"]
+    items = world.app.state.vault_items
+    app = items.app_for(world.token)
+    gate, codes = threading.Barrier(8), []
+    items._try = lambda _s, _f: (gate.wait(10), Tried(True, ""))[1]
+
+    def go(n: int) -> None:
+        try:
+            items.replace(item["id"], {"password": f"{MAIL_PW} {n}"}, app=app)
+            codes.append(200)
+        except vault_items.ItemError as exc:
+            codes.append(exc.status)
+
+    threads = [threading.Thread(target=go, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(codes) == [200] + [409] * 7
+    assert _live_rows(world) == 1 and len(world.me("items")["items"]) == 1
+    world.crew("items/remove", {"item": item["id"]})
+    assert _live_rows(world) == 0 and world.me("items")["items"] == []
+
+
+@pytest.mark.parametrize("service", ["mail", "groq"])
+def test_an_add_that_fails_keeps_nothing(world: World, service: str) -> None:
+    fields = MAIL if service == "mail" else {"key": GROQ}
+    store = "secrets" if service == "mail" else "keys"
+    helper = {"helper": "mail", "until": None, "app_id": "nobody"}
+    world.me("items/add", {"service": service, "fields": fields, "helpers": [helper]}, 422)
+    assert _live_rows(world, store) == 0
+    items, tried = world.app.state.vault_items, []
+    items._try = lambda *_a: (tried.append(1), Tried(True, ""))[1]
+    good = items._audit
+    for fails_at in ("vault_item_adding", "vault_item_added"):
+
+        def broken(entry: dict[str, Any], at: str = fails_at) -> None:
+            if entry["event"] == at:
+                raise OSError("disk full")
+            good(entry)
+
+        items._audit = broken
+        with pytest.raises(OSError):
+            items.add(service, "", fields)
+        assert _live_rows(world, store) == 0, fails_at
+        if service == "mail":
+            assert len(tried) == (fails_at == "vault_item_added")
+    items._audit = good
+    assert world.me("items")["items"] == []
+
+
+def test_what_the_person_stopped_stays_stopped(world: World) -> None:
+    helpers = [{"helper": "mail", "until": None}]
+    item = world.crew("items/add", {"service": "mail", "fields": MAIL, "helpers": helpers})["item"]
+    grant = world.me("items")["items"][0]["helpers"][0]
+    world.me("items/disallow", {"item": item["id"], "grant": grant["id"]})
+    again = {"item": item["id"], "helper": "mail", "until": None}
+    assert world.crew("items/allow", again, 403)["detail"]["why"] == "stopped_here"
+    app_id = world.me("apps")["apps"][0]["id"]
+    world.me("items/allow", {**again, "app_id": app_id})
+    assert world.use(item["id"], "mail") == MAIL
+
+
+@pytest.mark.parametrize(
+    ("service", "fields"),
+    [
+        ("openai", {"key": "sk-\u2022\u2022\u2022\u2022abcdefgh"}),
+        ("mail", {**MAIL, "user": "a@b.example\r\nA1 DELETE INBOX"}),
+        ("mail", {**MAIL, "password": "one\r\ntwo"}),
+    ],
+)
+def test_odd_input_is_refused_in_words(world: World, service: str, fields: dict[str, str]) -> None:
+    world.me("items/add", {"service": service, "fields": fields}, 422)
+
+
+def test_a_port_of_odd_digits_is_no_crash() -> None:
+    said = service_catalog.try_service("mail", {**MAIL, "port": "\u00b2"})
+    assert said.ok is False and "port" in said.text
 
 
 # -- the tests of the services themselves, with nobody real on the other end ------
