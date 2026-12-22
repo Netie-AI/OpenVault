@@ -66,7 +66,8 @@ class World:
         return dict(resp.json())
 
     def join(self, name: str = "Netie Crew") -> str:
-        asked = self.http.post("/api/local/grants", json={"client_name": name, "scope": "vault"})
+        ask = {"client_name": name, "label": "a-key-label", "scope": "vault"}
+        asked = self.http.post("/api/local/grants", json=ask)
         body = asked.json()
         self.me(f"join/{body['grant_id']}", {"approve": True, "user_code": body["user_code"]})
         got = self.http.post(f"/api/local/grants/{body['grant_id']}/poll").json()

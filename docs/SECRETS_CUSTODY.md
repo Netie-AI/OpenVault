@@ -386,3 +386,42 @@ secret — PRODUCT_ROLES ownership lock 3.
 
 Run: `cd OpenMW && .venv/Scripts/python -m pytest tests/test_secrets_custody.py
 tests/test_netie_thin_client_sync.py tests/test_secret_reveal_gate.py -q`
+
+---
+
+## 7. The simple Vault page, and one use at a time (`vault/vault_items.py`)
+
+One list over the same two tables. A provider key stays in `keys`, a sign-in stays in `secrets`
+(new kind `service` for a sign-in with several fields, such as a mailbox). Same `keys.db`, same
+master key. The new tables (`vault_items`, `vault_apps`, `vault_item_grants`, `vault_tickets`,
+`vault_item_uses`) hold no value.
+
+| Route (all `POST`) | Who | What |
+|--------------------|-----|------|
+| `/api/vault/box/{services,items,items/get,uses,apps}` | admin token, loopback | list. No route returns a value |
+| `/api/vault/box/items/{add,replace,test,remove,allow,disallow}` | admin token, loopback, unsealed (`disallow` works while sealed) | change |
+| `/api/vault/box/join/{grant_id}` | admin token, loopback, pairing code | let an app in |
+| `/api/consumer/*` (the same names, plus `state`) | the app's own `ovc_` token, loopback, unsealed, no browser header | the app's own items, and what it was given |
+| `/api/consumer/tickets`, `/api/consumer/tickets/redeem` | same | leave to read one item once, then the one read |
+
+Rules, each with a test in `tests/test_vault_items.py`:
+
+- **One place a value leaves:** `tickets/redeem`. A ticket is random, kept as a hash, for one item,
+  one app and one helper, works once and for 60 seconds. The use is written to `vault_item_uses`
+  and to `secret_audit.jsonl` before the value goes out. No audit line, no value.
+- **Never to a browser page.** A request with `Origin`, `Referer`, `Cookie` or any `Sec-Fetch-*` header is
+  refused before the token is looked at.
+- **Never released, with or without a grant:** cards, identity numbers, recovery codes, TOTP seeds, and AI
+  keys. An AI key is a pooled `keys` row that FreeRoute spends. Order, caps and prices are unchanged.
+- **An app cannot let itself in.** The asking app holds the pairing code, so loopback and the code are
+  not enough here: a `scope: "vault"` request is refused by `/api/local/grants/{id}/decide` and needs
+  the admin token. An `ovc_` token opens nothing else, and an `ov_` key or the admin token does not
+  open `/api/consumer/*`.
+- **Add and replace are tested first** (`vault/service_catalog.py`). A service that says no saves nothing. A
+  service that does not answer is saved only when the caller says so, and shows as not tested.
+- **Replace** keeps the id. The old `secrets` row is kept as `rotated`, as before. **Take away** deletes the row and
+  every row it replaced; the log of uses stays.
+
+What this does not do: the helper name is what the app says. OpenVault knows which app is asking by its
+token; it cannot see inside that app. And section 4.1 still holds: a hostile process running as the
+same user can read `master.key` and `keys.db` when no passphrase is set.

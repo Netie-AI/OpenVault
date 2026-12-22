@@ -241,7 +241,8 @@ def decide_grant(
         grant.status = "denied"
         _put(grant)
         return grant.to_public()
-    key_id, token = issue(grant.label)
+    # The vault page lists apps by the name the person just read, not by a key label.
+    key_id, token = issue(grant.client_name if scope == "vault" else grant.label)
     grant.status = "ready"
     grant.api_key_id = key_id
     _READY_TOKENS[grant.grant_id] = token
