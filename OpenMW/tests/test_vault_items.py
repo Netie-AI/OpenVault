@@ -6,6 +6,7 @@ and database file. ``test_the_search_can_fail`` proves that the search finds one
 
 from __future__ import annotations
 
+import contextlib
 import imaplib
 import json
 import logging
@@ -565,6 +566,52 @@ def test_an_app_cannot_take_off_the_last_day(world: World) -> None:
     later = (day + timedelta(days=1)).isoformat()
     world.crew("items/allow", {**ask, "until": later}, 403)
     world.crew("items/allow", {**ask, "until": (day - timedelta(days=1)).isoformat()})
+
+
+def test_the_last_day_holds_after_the_app_shortened_or_stopped_it(world: World) -> None:
+    item = world.crew("items/add", {"service": "mail", "fields": MAIL})["item"]
+    app_id = world.me("apps")["apps"][0]["id"]
+    day = date.today() + timedelta(days=3)
+    ask = {"item": item["id"], "helper": "mail"}
+    world.me("items/allow", {**ask, "app_id": app_id, "until": day.isoformat()})
+    world.crew("items/allow", {**ask, "until": date.today().isoformat()})
+    world.crew("items/allow", {**ask, "until": None}, 403)
+    grant = world.crew("items")["items"][0]["helpers"][0]["id"]
+    world.crew("items/disallow", {"item": item["id"], "grant": grant})
+    world.crew("items/allow", {**ask, "until": None}, 403)
+    world.crew("items/allow", {**ask, "until": day.isoformat()})
+    world.me("items/allow", {**ask, "app_id": app_id, "until": None})  # the person may
+    world.crew("items/allow", {**ask, "until": None})
+
+
+@pytest.mark.parametrize(
+    ("service", "fields", "to"),
+    [
+        ("website", {"site": f"https://u:{SITE_PW}@x.example/a", "password": "n3w"}, "x.example"),
+        ("website", {"site": SITE_PW, "password": "n3w"}, ""),
+        ("mail", {"host": STRIPE, "password": "n3w"}, ""),
+        ("mail", {"host": "mail.x.example", "password": "n3w"}, "mail.x.example"),
+    ],
+)
+def test_the_audit_names_a_host_and_nothing_else(
+    world: World, service: str, fields: dict[str, str], to: str
+) -> None:
+    old = (
+        MAIL if service == "mail" else {"user": "a", "password": "old", "site": "https://a.example"}
+    )
+    item = world.crew("items/add", {"service": service, "fields": old})["item"]
+    items, lines = world.app.state.vault_items, _audit_lines(world)
+    with contextlib.suppress(vault_items.ItemError):
+        items.replace(item["id"], fields, untested=True, app=items.app_for(world.token))
+    [line] = [x for x in lines if x["event"] == "vault_item_replacing"]
+    assert line["to"] == to and SITE_PW not in json.dumps(lines) and STRIPE not in json.dumps(lines)
+
+
+def test_a_name_in_two_alphabets_is_refused(world: World) -> None:
+    items = world.app.state.vault_items
+    with pytest.raises(vault_items.ItemError):
+        items.let_in("N\u0435tie Crew")
+    items.let_in("\u5efa\u5b8f Crew")
 
 
 def test_no_new_key_is_tried_without_its_audit_line(world: World) -> None:

@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from dataclasses import replace as with_changes
 from datetime import date, datetime, timedelta
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -169,6 +170,9 @@ def clean_name(value: object, what: str = "the helper's name") -> str:
     text = " ".join(str(value or "").split())
     if _NAME.fullmatch(text) is None:
         raise ItemError(f"Please give {what}, in plain letters and numbers.")
+    scripts = {unicodedata.name(c, "").split(" ")[0] for c in text if c.isalpha()}
+    if len(scripts & {"LATIN", "CYRILLIC", "GREEK"}) > 1:  # letters that only look like others
+        raise ItemError(f"Please give {what} in the letters of one alphabet.")
     return text
 
 
@@ -232,8 +236,21 @@ def _until(day: object) -> tuple[str | None, float | None]:
         raise ItemError("That day has already passed.")
     if when > today + timedelta(days=MAX_DAYS):
         raise ItemError("That day is too far away.")
-    end = datetime.combine(when + timedelta(days=1), datetime.min.time())
-    return when.isoformat(), end.timestamp()
+    return when.isoformat(), _day_end(when)
+
+
+def _day_end(day: date) -> float:
+    return datetime.combine(day + timedelta(days=1), datetime.min.time()).timestamp()
+
+
+def _place(fields: Mapping[str, object]) -> str:
+    """The host name only, and only when it is one: people paste secrets into the wrong box."""
+    site = pick(fields, "site")
+    with contextlib.suppress(ValueError):
+        name = pick(fields, "host") or (urlsplit(site).hostname if "://" in site else "") or ""
+        if "." in name and service_catalog.is_host(name):
+            return name
+    return ""
 
 
 class VaultItems:
@@ -726,13 +743,12 @@ class VaultItems:
         if before:
             self._same_place(service, before, fields)
         # Written first: when the audit file cannot be written, nothing is sent and nothing kept.
-        place = pick(fields, "host") or pick(fields, "site") or pick(fields, "shop")
         self._audit(
             {
                 "event": "vault_item_replacing",
                 "item_id": item.id,
                 "app": app.name if app else "",
-                "to": place[:120],
+                "to": _place(fields),
             }
         )
         if item.kind == "ai" and service is not None:
@@ -951,13 +967,17 @@ class VaultItems:
     def _person_first(
         self, db: sqlite3.Connection, item_id: str, app_id: str, helper: str, until: float | None
     ) -> None:
-        """What the person said on OpenVault's own page about this helper, the app cannot widen."""
+        """What the person last said on OpenVault's own page about this helper holds for the app.
+
+        The app's own rows in between change nothing: it may give less, never more.
+        """
         last = db.execute(
-            "SELECT app_id, result FROM vault_item_uses WHERE item_id = ? AND helper = ?"
-            " AND for_app = ? AND result IN ('allowed', 'stopped') ORDER BY n DESC LIMIT 1",
-            (item_id, helper, app_id),
+            "SELECT result, why FROM vault_item_uses WHERE item_id = ? AND helper = ?"
+            " AND for_app = ? AND app_id = ? AND result IN ('allowed', 'stopped')"
+            " ORDER BY n DESC LIMIT 1",
+            (item_id, helper, app_id, OWNER),
         ).fetchone()
-        if last is None or last["app_id"] != OWNER:
+        if last is None:
             return
         if last["result"] == "stopped":
             raise ItemError(
@@ -965,12 +985,8 @@ class VaultItems:
                 403,
                 "stopped_here",
             )
-        held = db.execute(
-            "SELECT until_at FROM vault_item_grants WHERE item_id = ? AND helper = ?"
-            " AND app_id = ? AND ended_at IS NULL",
-            (item_id, helper, app_id),
-        ).fetchone()
-        if held and held["until_at"] is not None and (until is None or until > held["until_at"]):
+        day = re.fullmatch(r"until (\d{4}-\d\d-\d\d)", last["why"])
+        if day and (until is None or until > _day_end(date.fromisoformat(day[1]))):
             raise ItemError(
                 f"The last day for {helper} was set on OpenVault's own page. Change it there.",
                 403,

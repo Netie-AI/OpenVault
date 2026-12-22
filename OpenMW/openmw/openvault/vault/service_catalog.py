@@ -38,6 +38,10 @@ ALIASES: dict[str, tuple[str, ...]] = {
 _HOST = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9-]+)*")
 
 
+def is_host(name: str) -> bool:
+    return _HOST.fullmatch(name) is not None
+
+
 @dataclass(frozen=True)
 class Field:
     id: str
