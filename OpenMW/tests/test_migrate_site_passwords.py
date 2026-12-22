@@ -635,9 +635,10 @@ def test_password_shaped_labels_still_migrate(
 
 
 def test_vault_page_never_moves_passwords_on_load() -> None:
-    page = (
-        Path(__file__).resolve().parents[2] / "apps" / "web" / "src" / "app" / "vault" / "page.tsx"
-    ).read_text(encoding="utf-8")
+    vault = Path(__file__).resolve().parents[2] / "apps" / "web" / "src" / "app" / "vault"
+    # The page that moves them is All details. The easy page does not know about it.
+    assert "migrateSitePasswords" not in (vault / "page.tsx").read_text(encoding="utf-8")
+    page = (vault / "all" / "page.tsx").read_text(encoding="utf-8")
     effect_start = page.index("useEffect(() => {")
     effect_end = page.index("}, [", effect_start)
     assert "migrateSitePasswords(" not in page[effect_start:effect_end]

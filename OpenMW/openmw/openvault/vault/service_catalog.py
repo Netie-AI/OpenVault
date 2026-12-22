@@ -238,6 +238,10 @@ ImapOpen = Callable[[str, int], imaplib.IMAP4]
 
 
 def _imap(host: str, port: int) -> imaplib.IMAP4:
+    if port == 143:  # begins in the open, so the lock goes on before anything is sent
+        box = imaplib.IMAP4(host, port, timeout=TIMEOUT_S)
+        box.starttls(ssl_context=ssl.create_default_context())
+        return box
     return imaplib.IMAP4_SSL(
         host, port, ssl_context=ssl.create_default_context(), timeout=TIMEOUT_S
     )

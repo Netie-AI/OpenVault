@@ -57,7 +57,7 @@ OWNER = ""  # the person on OpenVault's own page
 
 SEALED = "The vault is locked. Unlock it, then try again."
 UNKNOWN = "That is not in the vault any more."
-_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:@-]{0,79}")
+_NAME = re.compile(r"\w[\w ._:@-]{0,79}")
 _SERVICE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 _FIELD = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _SECRET_KINDS = {
