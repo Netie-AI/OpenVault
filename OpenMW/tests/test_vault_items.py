@@ -495,10 +495,90 @@ def test_a_saved_password_never_follows_a_new_address(
     typed = {**moved, "password": "typed again 1"}
     ask("items/replace", {"item": item["id"], "fields": typed}, 422)
     assert [s["password"] for s in sent] == ["typed again 1"]
-    assert lines[-1] == {"event": "vault_item_replacing", "item_id": item["id"]}
+    assert lines[-1]["event"] == "vault_item_replacing" and lines[-1]["item_id"] == item["id"]
+    assert lines[-1]["to"] == moved.get("host", "")
     # The same address with nothing new stays as easy as before.
     ask("items/replace", {"item": item["id"], "fields": {"host": MAIL["host"]}}, 422)
     assert sent[-1]["host"] == MAIL["host"]
+
+
+_SAME = [(a, b) for names in service_catalog.ALIASES.values() for a in names for b in names]
+
+
+@pytest.mark.parametrize(("saved", "dummy"), [p for p in _SAME if p[0] != p[1]])
+def test_a_dummy_under_another_name_opens_no_door(world: World, saved: str, dummy: str) -> None:
+    """Every pair of names for one thing. The secret that goes out is the one just typed."""
+    mail = {"user": "a@b.example", "password": MAIL_PW, "host": "imap.kedai.example"}
+    group = next(n for n, names in service_catalog.ALIASES.items() if saved in names)
+    mail = {(saved if k == group else k): v for k, v in mail.items()}
+    if group == "key":
+        service, fields, move = "shopify", {"shop": "good", saved: STRIPE}, {"shop": "evil"}
+    else:
+        service, fields = "mail", {**mail, **({saved: "993"} if group == "port" else {})}
+        move = {"host" if group != "host" else dummy: "evil.example"}
+    item = world.crew("items/add", {"service": service, "fields": fields})["item"]
+    sent: list[dict[str, Any]] = []
+    items = world.app.state.vault_items
+    items._try = lambda _sid, given: (sent.append(dict(given)), Tried(True, ""))[1]
+    extra = {} if group == "host" else {dummy: "1993" if group == "port" else "dummy"}
+    body = {"item": item["id"], "fields": {**move, **extra}}
+    secret = STRIPE if group == "key" else MAIL_PW
+    code = 200 if group in ("password", "key") else 422
+    world.crew("items/replace", body, code)
+    assert all(secret not in given.values() for given in sent)
+    if code == 200:  # typed again, so it may move, and only what was typed is there now
+        assert sent and saved not in sent[-1] and sent[-1][dummy] == "dummy"
+    # Both names at once is refused, on add as well.
+    both = {**fields, saved: "x1", dummy: "x2"}
+    world.crew("items/add", {"service": service, "fields": both}, 422)
+
+
+def test_a_helper_of_one_app_does_not_decide_for_another(world: World) -> None:
+    item = world.me("items/add", {"service": "mail", "fields": MAIL})["item"]
+    first, crew = world.me("apps")["apps"][0]["id"], world.token
+    world.token = world.join("Second")
+    second = next(a["id"] for a in world.me("apps")["apps"] if a["id"] != first)
+    for app_id in (first, second):
+        world.me("items/allow", {"item": item["id"], "helper": "mail", "app_id": app_id})
+    items = world.app.state.vault_items
+    with items._db() as db:
+        grant = db.execute(
+            "SELECT id FROM vault_item_grants WHERE app_id = ? AND ended_at IS NULL", (first,)
+        ).fetchone()["id"]
+    world.me("items/disallow", {"item": item["id"], "grant": grant})
+    world.me("items/allow", {"item": item["id"], "helper": "mail", "app_id": second})
+    with items._db(write=True) as db:
+        with pytest.raises(vault_items.ItemError) as told:
+            items._person_first(db, item["id"], first, "mail", None)
+        assert told.value.why == "stopped_here"
+        items._person_first(db, item["id"], second, "mail", None)
+    world.token = crew
+
+
+def test_an_app_cannot_take_off_the_last_day(world: World) -> None:
+    item = world.crew("items/add", {"service": "mail", "fields": MAIL})["item"]
+    app_id = world.me("apps")["apps"][0]["id"]
+    day = date.today() + timedelta(days=3)
+    ask = {"item": item["id"], "helper": "mail"}
+    world.me("items/allow", {**ask, "app_id": app_id, "until": day.isoformat()})
+    assert world.crew("items/allow", {**ask, "until": None}, 403)["detail"]["why"] == "set_here"
+    later = (day + timedelta(days=1)).isoformat()
+    world.crew("items/allow", {**ask, "until": later}, 403)
+    world.crew("items/allow", {**ask, "until": (day - timedelta(days=1)).isoformat()})
+
+
+def test_no_new_key_is_tried_without_its_audit_line(world: World) -> None:
+    item = world.me("items/add", {"service": "groq", "fields": {"key": GROQ}})["item"]
+    items, tried = world.app.state.vault_items, []
+
+    def broken(_entry: dict[str, Any]) -> None:
+        raise OSError("disk full")
+
+    items._replace_ai = lambda *_a: tried.append(1)
+    items._audit = broken
+    with pytest.raises(OSError):
+        items.replace(item["id"], {"key": GROQ + "z"})
+    assert tried == []
 
 
 def test_a_secret_of_an_unknown_kind_does_not_follow_either(world: World) -> None:
@@ -547,6 +627,8 @@ def test_only_the_app_that_asked_can_collect_its_token(world: World) -> None:
 def test_two_apps_of_one_name_can_be_told_apart(world: World) -> None:
     world.join("Netie Crew")
     assert [a["name"] for a in world.me("apps")["apps"]] == ["Netie Crew", "Netie Crew 2"]
+    world.join("netie  crew")
+    assert world.me("apps")["apps"][-1]["name"] == "netie crew 3"
 
 
 def test_replacing_at_the_same_time_leaves_one_live_copy(world: World) -> None:

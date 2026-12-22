@@ -28,6 +28,7 @@ import re
 import secrets as token_source
 import sqlite3
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -147,7 +148,8 @@ CREATE TABLE IF NOT EXISTS vault_tickets (
 CREATE TABLE IF NOT EXISTS vault_item_uses (
   n INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, item_id TEXT NOT NULL,
   label TEXT NOT NULL, service TEXT NOT NULL, app_id TEXT NOT NULL, app TEXT NOT NULL,
-  helper TEXT NOT NULL, why TEXT NOT NULL, result TEXT NOT NULL);
+  helper TEXT NOT NULL, why TEXT NOT NULL, result TEXT NOT NULL,
+  for_app TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS idx_vault_uses_item ON vault_item_uses(item_id, n);
 """
 
@@ -164,7 +166,7 @@ def _text(value: object, what: str, limit: int) -> str:
 
 
 def clean_name(value: object, what: str = "the helper's name") -> str:
-    text = str(value or "").strip()
+    text = " ".join(str(value or "").split())
     if _NAME.fullmatch(text) is None:
         raise ItemError(f"Please give {what}, in plain letters and numbers.")
     return text
@@ -193,7 +195,16 @@ def clean_fields(raw: object) -> dict[str, object]:
         raise ItemError("A card is added on OpenVault's own page, and its CVV is never kept.")
     if not out:
         raise ItemError("There is nothing to save.")
+    if len({_one_name(k) for k in out}) != len(out):
+        # Which of the two would be used is not something to guess about a secret.
+        raise ItemError("One thing was given under two names. Give it once.")
     return out
+
+
+def _one_name(field: str) -> str:
+    """``pass``, ``app_password`` and ``password`` are one thing, and so are the other aliases."""
+    known = service_catalog.ALIASES
+    return next((name for name, aliases in known.items() if field in aliases), field)
 
 
 def last_four(service: Service | None, fields: Mapping[str, object]) -> str:
@@ -203,6 +214,10 @@ def last_four(service: Service | None, fields: Mapping[str, object]) -> str:
     made = pick(fields, "key") or pick(fields, "password")
     made = "".join(made.split())
     return made[-4:] if len(made) >= 16 else ""
+
+
+def _look(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).casefold()
 
 
 def _until(day: object) -> tuple[str | None, float | None]:
@@ -269,10 +284,11 @@ class VaultItems:
         app_id, token = uuid.uuid4().hex, TOKEN_PREFIX + token_source.token_urlsafe(32)
         with self._db(write=True) as db:
             used = {
-                r["name"] for r in db.execute("SELECT name FROM vault_apps WHERE ended_at IS NULL")
+                _look(r["name"])
+                for r in db.execute("SELECT name FROM vault_apps WHERE ended_at IS NULL")
             }
             n = 2
-            while clean in used:  # two apps of one name could not be told apart on the page
+            while _look(clean) in used:  # two apps of one name could not be told apart on the page
                 clean, n = f"{asked[:70]} {n}", n + 1
             db.execute(
                 "INSERT INTO vault_apps VALUES (?, ?, ?, ?, NULL)",
@@ -541,13 +557,14 @@ class VaultItems:
         *,
         helper: str = "",
         why: str = "",
+        for_app: str = "",
     ) -> None:
         db.execute(
             "INSERT INTO vault_item_uses (at, item_id, label, service, app_id, app, helper, why,"
-            " result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " result, for_app) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 time.time(), item_id, label, service, app.id if app else OWNER,
-                app.name if app else "You", helper, why, result,
+                app.name if app else "You", helper, why, result, for_app,
             ),
         )  # fmt: skip
 
@@ -612,7 +629,8 @@ class VaultItems:
                 self._audit({"event": "vault_item_added", "item_id": row_id, "service": wanted})
                 return self._one(db, row_id, app)
         except BaseException:
-            # Not on any list, so nobody could take it away: it must not stay.
+            # The person was told that it failed. If this fails too, the page lists it as
+            # "Something else", where it can be taken away.
             self._forget(store, row_id)
             raise
 
@@ -704,15 +722,28 @@ class VaultItems:
         with self._db(write=True) as db:
             item = self._own(db, item_id, app)
         service, fields = service_catalog.get_service(item.service), clean_fields(raw_fields)
+        before = self._secrets.release(item.row_id) or {} if item.kind in _RELEASED else {}
+        if before:
+            self._same_place(service, before, fields)
+        # Written first: when the audit file cannot be written, nothing is sent and nothing kept.
+        place = pick(fields, "host") or pick(fields, "site") or pick(fields, "shop")
+        self._audit(
+            {
+                "event": "vault_item_replacing",
+                "item_id": item.id,
+                "app": app.name if app else "",
+                "to": place[:120],
+            }
+        )
         if item.kind == "ai" and service is not None:
             tested = self._replace_ai(item, service, fields)
             row_id = item.row_id
         elif item.kind in _RELEASED:
             # What is not secret may be left out: it stays as it was.
-            before = self._secrets.release(item.row_id) or {}
-            self._same_place(service, before, fields)
-            self._audit({"event": "vault_item_replacing", "item_id": item.id})
-            fields = {**{k: v for k, v in before.items() if v != ""}, **fields}
+            # By meaning, not by spelling: a typed ``pass`` takes the place of a saved ``password``.
+            typed = {_one_name(k) for k in fields}
+            kept = {k: v for k, v in before.items() if v != "" and _one_name(k) not in typed}
+            fields = {**kept, **fields}
             tested = bool(self._tried(service, item.service, fields, untested).ok)
             account, site = pick(fields, "user"), pick(fields, "site") or pick(fields, "host")
             try:
@@ -757,17 +788,15 @@ class VaultItems:
         self, service: Service | None, before: Mapping[str, object], given: Mapping[str, object]
     ) -> None:
         """A saved secret never follows a new address: whoever changes that has to know it."""
-        moved = [p for p in _PLACES if pick(given, p) and pick(given, p) != pick(before, p)]
-        if not moved:
+        if not any(pick(given, p) and pick(given, p) != pick(before, p) for p in _PLACES):
             return
-        if service is not None:
-            known = all(
-                pick(given, f.id) for f in service.fields if f.secret and pick(before, f.id)
-            )
-        else:  # what is secret here is not known, so all but the plain parts counts as it
-            plain = {a for p in (*_PLACES, "user") for a in service_catalog.ALIASES.get(p, (p,))}
-            known = all(given.get(k) not in (None, "") for k in before if k not in plain)
-        if not known:
+        plain = (
+            {*_PLACES, "user", *(f.id for f in service.fields if not f.secret)}
+            if (service)
+            else {*_PLACES, "user"}
+        )
+        typed = {_one_name(k) for k in given}
+        if any(_one_name(k) not in plain | typed for k, v in before.items() if v != ""):
             raise ItemError(
                 "The address changed. Type the password or key again too, so that it only goes"
                 " where you say.",
@@ -908,24 +937,45 @@ class VaultItems:
                 raise ItemError("This one is never given to an app.", 409, "never")
             if service and service != item.service:
                 raise ItemError("This is for another service.", 422, "service")
-            last = db.execute(
-                "SELECT app_id, result FROM vault_item_uses WHERE item_id = ? AND helper = ?"
-                " AND result IN ('allowed', 'stopped') ORDER BY n DESC LIMIT 1",
-                (item.id, who),
-            ).fetchone()
-            if app is not None and last and last["result"] == "stopped" and not last["app_id"]:
-                raise ItemError(
-                    f"You stopped {who} on OpenVault's own page. Allow it again there.",
-                    403,
-                    "stopped_here",
-                )
+            target = app.id if app else app_id
+            if app is not None:
+                self._person_first(db, item.id, target, who, day[1])
             self._grant(db, item.id, item.service, app, app_id, who, day)
             self._note(
-                db, item.id, item.label, item.service, app, "allowed", helper=who,
+                db, item.id, item.label, item.service, app, "allowed", helper=who, for_app=target,
                 why=f"until {day[0]}" if day[0] else "until taken away",
             )  # fmt: skip
             self._audit({"event": "vault_item_allowed", "item_id": item.id, "helper": who})
             return self._one(db, item.id, app)
+
+    def _person_first(
+        self, db: sqlite3.Connection, item_id: str, app_id: str, helper: str, until: float | None
+    ) -> None:
+        """What the person said on OpenVault's own page about this helper, the app cannot widen."""
+        last = db.execute(
+            "SELECT app_id, result FROM vault_item_uses WHERE item_id = ? AND helper = ?"
+            " AND for_app = ? AND result IN ('allowed', 'stopped') ORDER BY n DESC LIMIT 1",
+            (item_id, helper, app_id),
+        ).fetchone()
+        if last is None or last["app_id"] != OWNER:
+            return
+        if last["result"] == "stopped":
+            raise ItemError(
+                f"You stopped {helper} on OpenVault's own page. Allow it again there.",
+                403,
+                "stopped_here",
+            )
+        held = db.execute(
+            "SELECT until_at FROM vault_item_grants WHERE item_id = ? AND helper = ?"
+            " AND app_id = ? AND ended_at IS NULL",
+            (item_id, helper, app_id),
+        ).fetchone()
+        if held and held["until_at"] is not None and (until is None or until > held["until_at"]):
+            raise ItemError(
+                f"The last day for {helper} was set on OpenVault's own page. Change it there.",
+                403,
+                "set_here",
+            )
 
     def disallow(
         self, item_id: object, grant_id: object, *, app: App | None = None
@@ -936,11 +986,19 @@ class VaultItems:
             held = next((g for g in row["helpers"] if g["id"] == str(grant_id)), None)
             if held is None:
                 raise ItemError("That is not on the list any more.", 404, "unknown")
-            db.execute(
-                "UPDATE vault_item_grants SET ended_at = ? WHERE id = ?", (time.time(), held["id"])
-            )
+            ended = db.execute(
+                "UPDATE vault_item_grants SET ended_at = ? WHERE id = ? RETURNING app_id",
+                (time.time(), held["id"]),
+            ).fetchone()
             self._note(
-                db, row["id"], row["label"], row["service"], app, "stopped", helper=held["helper"]
+                db,
+                row["id"],
+                row["label"],
+                row["service"],
+                app,
+                "stopped",
+                helper=held["helper"],
+                for_app=ended["app_id"],
             )
             self._audit(
                 {"event": "vault_item_stopped", "item_id": row["id"], "helper": held["helper"]}
