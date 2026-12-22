@@ -748,7 +748,6 @@ class VaultItems:
                 "event": "vault_item_replacing",
                 "item_id": item.id,
                 "app": app.name if app else "",
-                "to": _place(fields),
             }
         )
         if item.kind == "ai" and service is not None:
@@ -797,7 +796,10 @@ class VaultItems:
             # A ticket for the old secret must not open the new one.
             db.execute("DELETE FROM vault_tickets WHERE item_id = ?", (item.id,))
             self._note(db, item.id, item.label, item.service, app, "replaced")
-            self._audit({"event": "vault_item_replaced", "item_id": item.id})
+            # The host only now: what was typed there has been tried, so it is a host and not a
+            # secret that went into the wrong box.
+            to = _place(fields) if tested else ""
+            self._audit({"event": "vault_item_replaced", "item_id": item.id, "to": to})
             return self._one(db, item.id, app)
 
     def _same_place(

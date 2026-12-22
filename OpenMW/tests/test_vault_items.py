@@ -497,7 +497,7 @@ def test_a_saved_password_never_follows_a_new_address(
     ask("items/replace", {"item": item["id"], "fields": typed}, 422)
     assert [s["password"] for s in sent] == ["typed again 1"]
     assert lines[-1]["event"] == "vault_item_replacing" and lines[-1]["item_id"] == item["id"]
-    assert lines[-1]["to"] == moved.get("host", "")
+    assert "to" not in lines[-1]
     # The same address with nothing new stays as easy as before.
     ask("items/replace", {"item": item["id"], "fields": {"host": MAIL["host"]}}, 422)
     assert sent[-1]["host"] == MAIL["host"]
@@ -589,22 +589,26 @@ def test_the_last_day_holds_after_the_app_shortened_or_stopped_it(world: World) 
     [
         ("website", {"site": f"https://u:{SITE_PW}@x.example/a", "password": "n3w"}, "x.example"),
         ("website", {"site": SITE_PW, "password": "n3w"}, ""),
-        ("mail", {"host": STRIPE, "password": "n3w"}, ""),
+        ("mail", {"host": STRIPE, "password": "n3w"}, None),
+        ("mail", {"host": "SG.x1.y2", "password": "n3w"}, None),
         ("mail", {"host": "mail.x.example", "password": "n3w"}, "mail.x.example"),
     ],
 )
 def test_the_audit_names_a_host_and_nothing_else(
-    world: World, service: str, fields: dict[str, str], to: str
+    world: World, service: str, fields: dict[str, str], to: str | None
 ) -> None:
     old = (
         MAIL if service == "mail" else {"user": "a", "password": "old", "site": "https://a.example"}
     )
     item = world.crew("items/add", {"service": service, "fields": old})["item"]
     items, lines = world.app.state.vault_items, _audit_lines(world)
+    items._try = lambda _s, f: Tried("example" in str(f.get("host", "example")), "No.")
     with contextlib.suppress(vault_items.ItemError):
         items.replace(item["id"], fields, untested=True, app=items.app_for(world.token))
-    [line] = [x for x in lines if x["event"] == "vault_item_replacing"]
-    assert line["to"] == to and SITE_PW not in json.dumps(lines) and STRIPE not in json.dumps(lines)
+    done = [x["to"] for x in lines if x["event"] == "vault_item_replaced"]
+    assert done == ([] if to is None else [to])
+    kept = json.dumps(lines)
+    assert SITE_PW not in kept and STRIPE not in kept and "SG.x1" not in kept
 
 
 def test_a_name_in_two_alphabets_is_refused(world: World) -> None:
