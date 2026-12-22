@@ -22,8 +22,10 @@ PCI posture, stated plainly because it constrains the whole module:
   there.
 * No public record type carries plaintext. ``SecretRecord`` holds a mask only,
   so ``asdict()`` into a JSON response, a log line, or a traceback cannot leak a
-  PAN or a password by accident. Plaintext leaves this module through exactly
-  one function, ``reveal``.
+  PAN or a password by accident. Plaintext leaves this module through two
+  functions: ``reveal`` (a person, behind the reveal gate) and ``release`` (a
+  named app, behind a single-use ticket; never a card, an identity number, a
+  code or a TOTP seed).
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ from urllib.parse import parse_qs, urlparse
 from openmw.openvault.paths import keys_db_path
 from openmw.openvault.vault.crypto import Seal
 
-SecretKind = Literal["password", "payment_card", "recovery_codes", "identity", "totp"]
+SecretKind = Literal["password", "payment_card", "recovery_codes", "identity", "totp", "service"]
 SecretLifecycle = Literal["active", "revoked", "rotated", "compromised"]
 
 # Government and institutional identifiers. Deliberately not "PII" as a blanket:
@@ -485,11 +487,37 @@ class SecretStore:
                 raise SecretValidationError(
                     "TOTP seed cannot be revealed - use GET /api/secrets/{id}/current-code"
                 )
+            if row["kind"] == "service":
+                raise SecretValidationError(
+                    "a saved service is never shown - replace it, or let an app use it"
+                )
             conn.execute(
                 "UPDATE secrets SET last_revealed_at = ? WHERE id = ?", (time.time(), secret_id)
             )
             conn.commit()
         return self._seal.decrypt(row["secret_blob"])
+
+    def release(self, secret_id: str) -> dict[str, object] | None:
+        """The fields of one active sign-in or service, for a ticket that was just spent.
+
+        Only ``vault_items`` calls this, inside the transaction that burns the
+        ticket and writes the use down. Cards, identity numbers, recovery codes
+        and TOTP seeds are refused here as well as there, so no grant can reach
+        them.
+        """
+        with contextlib.closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT * FROM secrets WHERE id = ?", (secret_id,)).fetchone()
+        if row is None or row["lifecycle"] != "active":
+            return None
+        if row["kind"] == "service":
+            return cast(dict[str, object], json.loads(self._seal.decrypt(row["secret_blob"])))
+        if row["kind"] == "password":
+            return {
+                "user": row["username"],
+                "password": self._seal.decrypt(row["secret_blob"]),
+                "site": row["url"],
+            }
+        raise SecretValidationError("this kind of secret is never handed to an app")
 
     def active_password_matches(
         self, label: str, candidate: str, *, account_id: str | None = None
@@ -548,6 +576,47 @@ class SecretStore:
                     account_id,
                     username,
                     url,
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+        record = self.get(secret_id)
+        assert record is not None
+        return record
+
+    def create_service(
+        self,
+        *,
+        label: str,
+        fields: dict[str, object],
+        username: str = "",
+        url: str = "",
+        last4: str = "",
+        account_id: str | None = None,
+    ) -> SecretRecord:
+        """Several fields of one service (a mailbox, a shop) sealed as one blob."""
+        if not fields:
+            raise SecretValidationError("there is nothing to save")
+        secret_id = uuid.uuid4().hex
+        now = time.time()
+        with contextlib.closing(self._connect()) as conn, conn:
+            conn.execute(
+                """
+                INSERT INTO secrets (
+                  id, kind, label, secret_blob, masked, account_id, lifecycle,
+                  username, url, last4, created_at, updated_at
+                ) VALUES (?, 'service', ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                """,
+                (
+                    secret_id,
+                    label,
+                    self._seal.encrypt(json.dumps(fields)),
+                    "\u2022" * 4 + f" {last4}" if last4 else "\u2022" * 8,
+                    account_id,
+                    username,
+                    url,
+                    last4,
                     now,
                     now,
                 ),
@@ -918,6 +987,10 @@ class SecretStore:
         exp_month: int | None = None,
         exp_year: int | None = None,
         label_suffix: str = "rotated",
+        new_fields: dict[str, object] | None = None,
+        username: str | None = None,
+        url: str | None = None,
+        last4: str = "",
     ) -> SecretRecord | None:
         """Mint a replacement and chain the old record to it via ``replaced_by``."""
         current = self.get(secret_id)
@@ -928,14 +1001,25 @@ class SecretStore:
             if not new_password:
                 raise SecretValidationError("rotating a password requires new_password")
             replacement = self.create_password(
-                label=f"{current.label} ({label_suffix})",
+                label=f"{current.label} ({label_suffix})" if label_suffix else current.label,
                 password=new_password,
-                username=current.username,
-                url=current.url,
+                username=username if username is not None else current.username,
+                url=url if url is not None else current.url,
                 account_id=current.account_id,
             )
         elif current.kind == "totp":
             raise SecretValidationError("rotate a TOTP seed with POST /api/secrets/totp instead")
+        elif current.kind == "service":
+            if not new_fields:
+                raise SecretValidationError("replacing a service requires its new fields")
+            replacement = self.create_service(
+                label=current.label,
+                fields=new_fields,
+                username=username if username is not None else current.username,
+                url=url if url is not None else current.url,
+                last4=last4,
+                account_id=current.account_id,
+            )
         else:
             if not new_pan:
                 raise SecretValidationError("rotating a card requires new_pan")

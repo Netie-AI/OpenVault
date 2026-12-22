@@ -1293,6 +1293,8 @@ class HandshakeDecision(BaseModel):
 class GrantStartBody(BaseModel):
     client_name: str
     label: str = ""
+    #: ``vault`` asks to keep and use secrets here. Answered on the signed-in Vault page only.
+    scope: str = "model"
 
 
 class GrantDecision(BaseModel):
@@ -1599,6 +1601,8 @@ def create_app(
     from openmw.openvault.routers.sentinel import router as sentinel_router
     from openmw.openvault.routers.ship import router as ship_router
     from openmw.openvault.routers.system import build_system_router
+    from openmw.openvault.routers.vault_items import build_vault_items_router
+    from openmw.openvault.vault.vault_items import VaultItems
 
     app.include_router(ship_router)
     app.include_router(sentinel_router)
@@ -1629,6 +1633,9 @@ def create_app(
         build_key_ui_router(state_vault, state_accounts, guard=_key_ui_guard, audit=_key_ui_audit)
     )
 
+    def _box_guard(request: Request, action: str) -> None:
+        _require_loopback(request, action)
+
     def _system_guard(request: Request, action: str) -> None:
         _require_loopback(request, action)
 
@@ -1651,6 +1658,18 @@ def create_app(
             state_usage,
             require_loopback=_system_guard,
         )
+    )
+
+    # The simple Vault page and the door for an app that was let in. A use that
+    # cannot be audited does not happen, so this audit line is a required write.
+    state_items = VaultItems(
+        state_vault,
+        state_secrets,
+        audit=lambda entry: _write_secret_audit(entry, required=True),
+    )
+    app.state.vault_items = state_items
+    app.include_router(
+        build_vault_items_router(state_items, guard=_box_guard, audit=_audit_custody)
     )
 
     @app.get("/api/healthz")
@@ -1786,7 +1805,8 @@ def create_app(
         """Another loopback app asks for an ov_ key. Human still has to Grant."""
         _require_loopback(request, "start app grant")
         try:
-            return {"ok": True, **start_grant(client_name=body.client_name, label=body.label)}
+            started = start_grant(client_name=body.client_name, label=body.label, scope=body.scope)
+            return {"ok": True, **started}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

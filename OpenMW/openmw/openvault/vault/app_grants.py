@@ -33,6 +33,7 @@ TTL_S = 900
 #: A 4-hex-char code is 65536 guesses, and loopback has no rate limit of its
 #: own. Burn the grant after this many wrong ones so the window cannot be walked.
 MAX_CODE_ATTEMPTS = 5
+SCOPES = frozenset({"model", "vault"})
 IssueFn = Callable[[str], tuple[str, str]]
 
 #: Tokens wait here until one poll. Never written to app_grants.json.
@@ -54,6 +55,9 @@ class AppGrant:
     expires_at: float
     api_key_id: str = ""
     attempts: int = 0
+    #: ``model`` asks for an ``ov_`` key (the default, as before). ``vault`` asks to be let
+    #: in as an app that may keep and use secrets; only the signed-in person can say yes.
+    scope: str = "model"
 
     def to_public(self, *, include_code: bool = False) -> dict[str, Any]:
         """Public view. ``include_code`` is for the asking app's own reply only.
@@ -67,6 +71,7 @@ class AppGrant:
             "client_name": self.client_name,
             "label": self.label,
             "status": self.status,
+            "scope": self.scope,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "approve_url": f"http://127.0.0.1:{web}/grant/{self.grant_id}",
@@ -110,6 +115,7 @@ def _row(raw: dict[str, Any]) -> AppGrant:
         expires_at=float(raw.get("expires_at") or 0.0),
         api_key_id=str(raw.get("api_key_id") or ""),
         attempts=int(raw.get("attempts") or 0),
+        scope=str(raw.get("scope") or "model"),
     )
 
 
@@ -133,10 +139,12 @@ def _get(grant_id: str) -> AppGrant | None:
     return grant
 
 
-def start_grant(*, client_name: str, label: str = "") -> dict[str, Any]:
+def start_grant(*, client_name: str, label: str = "", scope: str = "model") -> dict[str, Any]:
     name = (client_name or "").strip()
     if not name:
         raise ValueError("client_name is required")
+    if scope not in SCOPES:
+        raise ValueError("scope must be model or vault")
     # The label is what ``api_keys.issue`` will mint on Grant, so it must pass
     # the same rule now. Refusing here (ApiKeyError is a ValueError, so the
     # route answers 400) beats a pending grant the human can never approve.
@@ -151,6 +159,7 @@ def start_grant(*, client_name: str, label: str = "") -> dict[str, Any]:
         status="pending",
         created_at=now,
         expires_at=now + TTL_S,
+        scope=scope,
     )
     _put(grant)
     # The only response that carries the code. The asking app shows it; the
@@ -199,6 +208,7 @@ def decide_grant(
     approve: bool,
     user_code: str,
     issue: IssueFn,
+    scope: str = "model",
 ) -> dict[str, Any]:
     """Approve or deny a pending grant. Requires the code the asking app holds.
 
@@ -209,6 +219,10 @@ def decide_grant(
     grant = _get(grant_id)
     if grant is None:
         raise KeyError("grant not found")
+    if grant.scope != scope:
+        # Each scope has its own route with its own gate. The loopback route
+        # that hands out model keys must not let an app into the vault.
+        raise GrantRefusedError("this request is answered on another page")
     if grant.status != "pending":
         raise ValueError(f"grant is {grant.status}")
     if grant.expires_at < time.time():

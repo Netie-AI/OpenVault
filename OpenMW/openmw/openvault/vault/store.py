@@ -383,6 +383,7 @@ class KeyVault:
         enabled: bool | None = None,
         provider: ProviderKind | None = None,
         account_id: str | None = None,
+        key_fp: str | None = None,
     ) -> KeyRecord | None:
         current = self.get(key_id)
         if current is None:
@@ -417,6 +418,10 @@ class KeyVault:
             values.append(mask_secret(secret))
             fields.append("precheck_status = ?")
             values.append("unknown")
+            # The old fingerprint belongs to the old secret. Without a new one
+            # the duplicate check would refuse the key that was just taken out.
+            fields.append("key_fp = ?")
+            values.append(key_fp)
         fields.append("updated_at = ?")
         values.append(time.time())
         values.append(key_id)
