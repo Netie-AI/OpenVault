@@ -265,6 +265,7 @@ def test_no_deepseek_chat_model_outside_deepseek_provider() -> None:
     """Founder hide: deepseek ids stay on the deepseek provider only."""
     deepseek = _spec("deepseek")
     assert deepseek.chat_models == (
+        "deepseek-flash",
         "deepseek-v4-pro",
         "deepseek-v4-flash",
     )

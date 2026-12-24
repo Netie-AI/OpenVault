@@ -40,7 +40,7 @@ from typing import Any
 
 import structlog
 
-from openmw.openvault.vault.providers import budget_for, get_provider
+from openmw.openvault.vault.providers import budget_for, get_provider, models_for
 
 log = structlog.get_logger()
 
@@ -221,6 +221,38 @@ def resolve_requested_budget(body: dict[str, Any]) -> tuple[int | None, list[str
     return (min(values) if values else None), present, invalid
 
 
+def _fit_thinking(hop: dict[str, Any], *, provider: str, asked_model: str) -> None:
+    """Make DeepSeek's ``thinking`` switch fit the hop it is sent to. Edits ``hop``.
+
+    DeepSeek thinks by default. With ``tools`` it then wants the
+    ``reasoning_content`` of every earlier turn back and answers 400 without it
+    (https://api-docs.deepseek.com/guides/thinking_mode/). An OpenAI-style caller
+    does not know that field, so its tool loop would die on the second step. For
+    such a caller thinking is turned off. A caller that says what it wants
+    (``thinking``, ``reasoning_effort``) or already sends reasoning back is left alone.
+
+    The other way round, both fields belong to DeepSeek. When a caller asked for
+    a DeepSeek model and the walk moved on to another provider, they stay behind:
+    an unknown field is a 400 there.
+    """
+    messages = hop.get("messages")
+    turns = [m for m in messages if isinstance(m, dict)] if isinstance(messages, list) else []
+    reasoned = any("reasoning_content" in m for m in turns)
+    if provider == "deepseek":
+        said = "thinking" in hop or "reasoning_effort" in hop or reasoned
+        if hop.get("tools") and not said:
+            hop["thinking"] = {"type": "disabled"}
+        return
+    if asked_model not in models_for("deepseek"):
+        return
+    hop.pop("thinking", None)
+    if reasoned and isinstance(messages, list):
+        hop["messages"] = [
+            {k: v for k, v in m.items() if k != "reasoning_content"} if isinstance(m, dict) else m
+            for m in messages
+        ]
+
+
 def prepare_hop_body(
     body: dict[str, Any],
     *,
@@ -242,6 +274,7 @@ def prepare_hop_body(
     sending more than the cap allows.
     """
     hop = {**body, "model": model}
+    _fit_thinking(hop, provider=provider, asked_model=str(body.get("model") or "").strip())
     estimate = prompt_tokens if prompt_tokens is not None else estimate_tokens_for_body(body)
     window = context_window_for(provider, model)
 
