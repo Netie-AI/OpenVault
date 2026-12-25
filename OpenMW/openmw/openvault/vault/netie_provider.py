@@ -115,7 +115,9 @@ def identity_mismatch(provider: str, headers: Any) -> str | None:
     return None
 
 
-def provider_refusal(message: str, *, kind: str = NETIE_PROVIDER_INVALID) -> tuple[int, dict[str, Any]]:
+def provider_refusal(
+    message: str, *, kind: str = NETIE_PROVIDER_INVALID
+) -> tuple[int, dict[str, Any]]:
     """Typed refusal for a provider setting or identity problem. Ends the walk."""
     status = 500 if kind == NETIE_PROVIDER_INVALID else 502
     return status, {"error": {"message": message, "type": kind, "provider": "anthropic"}}

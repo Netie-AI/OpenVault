@@ -237,6 +237,20 @@ class CircuitBreaker:
             return True
         return self.state in (STATE_CLOSED, STATE_DEGRADED)
 
+    def release_probe_slot(self) -> None:
+        """Give back a HALF_OPEN slot whose probe ended with no verdict.
+
+        A 429, a dead-model or caller 4xx, a skip before send, or a cancelled
+        send records neither success nor failure, so the breaker would stay
+        HALF_OPEN with no slot until a restart (OpenVault#190). A verdict
+        moves the state off HALF_OPEN, which makes this a no-op.
+        """
+        if (
+            self.state == STATE_HALF_OPEN
+            and self.half_open_allowed < self.profile.half_open_requests
+        ):
+            self.half_open_allowed += 1
+
 
 _registry: dict[str, CircuitBreaker] = {}
 _registry_lock = threading.Lock()

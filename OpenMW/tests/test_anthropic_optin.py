@@ -523,3 +523,309 @@ def test_stream_falls_through_to_the_next_hop(
     assert all("anthropic.com" not in url for url in urls)
     assert urls[0].startswith(_GROQ)
     assert "hi" in resp.text
+
+
+# --- OpenVault#230: tools on an Anthropic-first role, and gone models ---------
+
+_GROQ_SQL = "qwen/qwen3.8-27b"
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_sql",
+            "description": "Run one read-only SQL query.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    }
+]
+
+
+def _sql_claude_first(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shipped route_policy.claude.json shape for ``sql``: Sonnet, then a free hop."""
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {
+                "sql": [
+                    {"provider": "anthropic", "model": _MODEL},
+                    {"provider": "groq", "model": _GROQ_SQL},
+                ]
+            },
+            "models": {
+                f"anthropic/{_MODEL}": {
+                    "free": False,
+                    "usd_per_1m_in": _IN_USD,
+                    "usd_per_1m_out": _OUT_USD,
+                }
+            },
+            "caps": {"callers": {"dms": {"daily_usd": 10}}},
+        },
+    )
+
+
+class _Upstream:
+    """Records every upstream call; answers per host."""
+
+    def __init__(self, anthropic: httpx.Response, groq: httpx.Response | None = None) -> None:
+        self.anthropic = anthropic
+        self.groq = groq if groq is not None else httpx.Response(200, json=_groq_ok())
+        self.urls: list[str] = []
+        self.bodies: list[dict[str, Any]] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.urls.append(str(request.url))
+        self.bodies.append(json.loads(request.content or b"{}"))
+        if "anthropic.com" in str(request.url):
+            return self.anthropic
+        return self.groq
+
+
+def _claude_tool_use() -> dict[str, Any]:
+    return {
+        "id": "msg_tool",
+        "type": "message",
+        "role": "assistant",
+        "model": _MODEL,
+        "content": [
+            {"type": "text", "text": "Querying."},
+            {
+                "type": "tool_use",
+                "id": "toolu_01",
+                "name": "run_sql",
+                "input": {"query": "select 1"},
+            },
+        ],
+        "stop_reason": "tool_use",
+        "usage": {"input_tokens": 100, "output_tokens": 20},
+    }
+
+
+def _served(resp: Any) -> tuple[str | None, str | None]:
+    return (
+        resp.headers.get("x-openvault-served-provider"),
+        resp.headers.get("x-openvault-served-model"),
+    )
+
+
+def test_tools_request_is_translated_and_served_by_claude(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_claude_tool_use()))
+
+    resp = _post(
+        _client(vault),
+        up,
+        {"role": "sql", "service_id": "dms", "tools": _TOOLS, "tool_choice": "auto"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("anthropic", _MODEL)
+    assert up.urls == [_ANTHROPIC]
+    sent = up.bodies[0]
+    assert sent["tools"] == [
+        {
+            "name": "run_sql",
+            "description": "Run one read-only SQL query.",
+            "input_schema": _TOOLS[0]["function"]["parameters"],
+        }
+    ]
+    assert sent["tool_choice"] == {"type": "auto"}
+    choice = resp.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    assert choice["message"]["content"] == "Querying."
+    call = choice["message"]["tool_calls"][0]
+    assert call["id"] == "toolu_01"
+    assert call["type"] == "function"
+    assert call["function"]["name"] == "run_sql"
+    assert json.loads(call["function"]["arguments"]) == {"query": "select 1"}
+    assert _SECRET not in resp.text
+
+
+def test_tool_result_turn_is_translated_both_ways(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_anthropic_ok()))
+    messages = [
+        {"role": "user", "content": "how many rows?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "run_sql", "arguments": '{"query":"select count(*)"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+
+    resp = _post(
+        _client(vault),
+        up,
+        {"role": "sql", "service_id": "dms", "tools": _TOOLS, "messages": messages},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("anthropic", _MODEL)
+    sent = up.bodies[0]["messages"]
+    assert sent[1] == {
+        "role": "assistant",
+        "content": [
+            {
+                "type": "tool_use",
+                "id": "call_1",
+                "name": "run_sql",
+                "input": {"query": "select count(*)"},
+            }
+        ],
+    }
+    assert sent[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "42"}],
+    }
+    assert resp.json()["choices"][0]["message"]["content"] == "hello from claude"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"tools": _TOOLS, "tool_choice": "required"},
+        {"tools": _TOOLS, "tool_choice": {"type": "function", "function": {"name": "run_sql"}}},
+        {"n": 2},
+    ],
+)
+def test_unmappable_shape_skips_claude_and_the_free_hop_serves(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra: dict[str, Any]
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_anthropic_ok()))
+
+    resp = _post(_client(vault), up, {"role": "sql", "service_id": "dms", **extra})
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("groq", _GROQ_SQL)
+    assert len(up.urls) == 1
+    assert up.urls[0].startswith(_GROQ)
+    # The free hop gets the caller's OpenAI tools untouched.
+    if "tools" in extra:
+        assert up.bodies[0]["tools"] == _TOOLS
+
+
+def test_unmappable_shape_is_named_in_details_when_the_walk_fails(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_anthropic_ok()), groq=_err(503))
+
+    resp = _post(
+        _client(vault),
+        up,
+        {"role": "sql", "service_id": "dms", "tools": _TOOLS, "tool_choice": "required"},
+    )
+
+    assert resp.status_code == 502, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_fallback_exhausted"
+    assert "x-openvault-served-provider" not in resp.headers
+    assert any(
+        d.startswith("anthropic: unsupported (") and "forced tool_choice" in d
+        for d in err["details"]
+    ), err["details"]
+    assert any(d.startswith("groq: HTTP 503") for d in err["details"]), err["details"]
+    assert all("anthropic.com" not in url for url in up.urls)
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_gone_claude_model_walks_to_the_free_hop(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    gone = httpx.Response(
+        status, json={"type": "error", "error": {"type": "not_found_error", "message": "gone"}}
+    )
+    up = _Upstream(gone)
+
+    resp = _post(_client(vault), up, {"role": "sql", "service_id": "dms", "tools": _TOOLS})
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("groq", _GROQ_SQL)
+    assert up.urls[0] == _ANTHROPIC
+    assert up.urls[1].startswith(_GROQ)
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_gone_model_is_recorded_against_its_hop_in_details(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    gone = httpx.Response(
+        status, json={"type": "error", "error": {"type": "not_found_error", "message": "gone"}}
+    )
+    up = _Upstream(gone, groq=_err(503))
+
+    resp = _post(_client(vault), up, {"role": "sql", "service_id": "dms"})
+
+    assert resp.status_code == 502, resp.text
+    err = resp.json()["error"]
+    assert err["type"] == "openvault_fallback_exhausted"
+    assert f"anthropic: HTTP {status} (model_unavailable)" in err["details"]
+    assert any(d.startswith("groq: HTTP 503") for d in err["details"]), err["details"]
+    assert len(up.urls) == 2
+
+
+def test_free_hop_410_walks_on_instead_of_non_retryable(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The NAS case: a retired NVIDIA-style model answers 410 on the free hop
+    # ahead of another; the walk must not end with openvault_non_retryable.
+    _key(vault, "groq", label="groq-retired")
+    _key(vault, "anthropic")
+    _policy(
+        tmp_path,
+        monkeypatch,
+        {
+            "roles": {
+                "sql": [
+                    {"provider": "groq", "model": _GROQ_SQL},
+                    {"provider": "anthropic", "model": _MODEL},
+                ]
+            },
+            "models": {
+                f"anthropic/{_MODEL}": {
+                    "free": False,
+                    "usd_per_1m_in": _IN_USD,
+                    "usd_per_1m_out": _OUT_USD,
+                }
+            },
+            "caps": {"callers": {"dms": {"daily_usd": 10}}},
+        },
+    )
+    up = _Upstream(httpx.Response(200, json=_anthropic_ok()), groq=_err(410))
+
+    resp = _post(_client(vault), up, {"role": "sql", "service_id": "dms"})
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("anthropic", _MODEL)
+    assert up.urls[0].startswith(_GROQ)
+    assert up.urls[1] == _ANTHROPIC

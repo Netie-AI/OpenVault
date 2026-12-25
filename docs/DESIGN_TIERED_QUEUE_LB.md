@@ -76,10 +76,15 @@ of traffic until it rate-limits, while #2 and #3 sit idle. Meanwhile
 `RouteTarget` registry that **is never populated from the vault** — `/api/route/targets`
 is a parallel universe with no secrets and no connection to the request path.
 
-Likewise `route/semaphore.py` (per-model concurrency with a bounded FIFO queue
-and `mark_rate_limited`) and `route/window_limiter.py` are fully implemented and
-entirely unwired. Concurrent requests therefore all hit the primary key at once
-and trip it together.
+Likewise `route/semaphore.py` and `route/window_limiter.py` were fully
+implemented and entirely unwired. Concurrent requests therefore all hit the
+primary key at once and trip it together.
+
+Update (OpenVault#201, #155): `route/semaphore.py` is now asyncio and keyed on
+the vault key id (`try_acquire`, `set_rate_limited_until`; there is no
+`mark_rate_limited`). With `OPENVAULT_EGRESS_PACE=1` the proxy walk takes a
+slot before each send and paces it with `SlidingWindowLimiter`, through
+`vault/egress.py`. See `docs/reference/freeroute-role-budget.md`.
 
 ### 1.7 Failure is invisible and unrecoverable
 

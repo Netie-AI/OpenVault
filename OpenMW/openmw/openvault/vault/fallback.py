@@ -21,9 +21,10 @@ from openmw.openvault.vault.parks import (
     save_park,
 )
 from openmw.openvault.vault.quota import (
+    account_of,
+    key_quota_blocks,
+    key_quota_view,
     park_wait_s,
-    quota_blocks,
-    quota_view,
     quota_window,
     tokens_used_by_key,
 )
@@ -291,7 +292,12 @@ class FallbackManager:
         provider = record.provider if record is not None else ""
         return park_wait_s(provider, wait_s, reason)
 
-    def _is_available(self, record: KeyRecord, now: float) -> bool:
+    def _is_available(
+        self,
+        record: KeyRecord,
+        now: float,
+        quota_memo: dict[tuple[str, str], bool] | None = None,
+    ) -> bool:
         # Custody first, before health: a tenant's key is not ours to spend no
         # matter how healthy it looks. This is the chokepoint every selection
         # path runs through, so a future caller that forgets to source from
@@ -309,7 +315,7 @@ class FallbackManager:
         circ = self._circuit(record.id)
         if circ.park_until is not None and now < circ.park_until:
             return False
-        if quota_blocks(record.provider, self._vault.db_path):
+        if self._quota_blocked(record, quota_memo):
             return False
         if circ.state == "open":
             if circ.opened_at is not None and now - circ.opened_at >= self._config.open_seconds:
@@ -317,6 +323,19 @@ class FallbackManager:
                 return True
             return False
         return True
+
+    def _quota_blocked(self, record: KeyRecord, memo: dict[tuple[str, str], bool] | None) -> bool:
+        """The key's daily allowance: its provider account's, else the provider's.
+
+        The memo is one SUM per (provider, account) for one ordering; account
+        "" is the provider-wide view every key without an account shares.
+        """
+        if memo is None:
+            return key_quota_blocks(self._vault, record)
+        scope = (record.provider, account_of(record))
+        if scope not in memo:
+            memo[scope] = key_quota_blocks(self._vault, record)
+        return memo[scope]
 
     def ordered_candidates(self, *, affinity_key: str = "") -> list[KeyRecord]:
         """Healthy hops, best first.
@@ -342,10 +361,13 @@ class FallbackManager:
             else:
                 extras.append(record)
         ordered: list[KeyRecord] = []
+        # The quota is one SUM per (provider, account) for this ordering, not
+        # one per key (19 groq keys were 19 SQLite queries; OpenVault#201).
+        memo: dict[tuple[str, str], bool] = {}
         for role in self._config.role_order:
-            available = [r for r in by_role.get(role, []) if self._is_available(r, now)]
+            available = [r for r in by_role.get(role, []) if self._is_available(r, now, memo)]
             ordered.extend(_rank_band(available, affinity_key, self._vault.db_path))
-        extras_available = [r for r in extras if self._is_available(r, now)]
+        extras_available = [r for r in extras if self._is_available(r, now, memo)]
         ordered.extend(_rank_band(extras_available, affinity_key, self._vault.db_path))
         return ordered
 
@@ -493,12 +515,13 @@ class FallbackManager:
 
         blocked = chat_unusable_ids(self._vault.db_path)
         found: set[str] = set()
+        memo: dict[tuple[str, str], bool] = {}
         for record in self._vault.pooled_ordered():
             if self.key_is_parked(record.id):
                 continue
             if record.id in blocked:
                 continue
-            if quota_blocks(record.provider, self._vault.db_path):
+            if self._quota_blocked(record, memo):
                 continue
             found.add(record.provider)
         return len(found)
@@ -541,7 +564,7 @@ class FallbackManager:
                 park_state = "parked"
             else:
                 park_state = "expired"
-            view = quota_view(record.provider, self._vault.db_path, now=now)
+            view = key_quota_view(self._vault, record, now=now)
             health = record.precheck_status
             if view.status == "quota_exhausted" and health in ("ok", "unknown"):
                 health = "quota_exhausted"

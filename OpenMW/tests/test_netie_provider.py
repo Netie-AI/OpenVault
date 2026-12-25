@@ -123,7 +123,9 @@ def _groq_ok() -> dict[str, Any]:
         "id": "chatcmpl-groq",
         "object": "chat.completion",
         "model": "openai/gpt-oss-20b",
-        "choices": [{"message": {"role": "assistant", "content": "from groq"}, "finish_reason": "stop"}],
+        "choices": [
+            {"message": {"role": "assistant", "content": "from groq"}, "finish_reason": "stop"}
+        ],
         "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6},
     }
 
@@ -154,7 +156,7 @@ def test_an_unknown_setting_fails_loud(monkeypatch: pytest.MonkeyPatch, raw: str
 def test_the_three_providers_resolve_to_their_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NETIE_PROVIDER_URL", raising=False)
     assert np_.messages_url("api") == "https://api.anthropic.com/v1/messages"
-    assert am.ANTHROPIC_MESSAGES_URL == np_.messages_url("api")
+    assert np_.messages_url("api") == am.ANTHROPIC_MESSAGES_URL
     assert np_.messages_url("mock") == "http://127.0.0.1:8790/v1/messages"
     assert np_.messages_url("claude-cli") == "http://127.0.0.1:8791/v1/messages"
     assert np_.served_label("api") == "anthropic"
@@ -162,7 +164,9 @@ def test_the_three_providers_resolve_to_their_endpoints(monkeypatch: pytest.Monk
     assert np_.served_label("claude-cli") == "claude-cli"
 
 
-@pytest.mark.parametrize("url", ["http://127.0.0.1:9999", "http://localhost:9999/", "http://[::1]:9999"])
+@pytest.mark.parametrize(
+    "url", ["http://127.0.0.1:9999", "http://localhost:9999/", "http://[::1]:9999"]
+)
 def test_a_loopback_override_is_used(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
     monkeypatch.setenv("NETIE_PROVIDER_URL", url)
     assert np_.messages_url("mock") == url.rstrip("/") + "/v1/messages"
@@ -255,7 +259,10 @@ def test_an_upstream_error_names_the_provider() -> None:
     def denied(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             401,
-            json={"type": "error", "error": {"type": "authentication_error", "message": "invalid x-api-key"}},
+            json={
+                "type": "error",
+                "error": {"type": "authentication_error", "message": "invalid x-api-key"},
+            },
             headers={"x-netie-provider": "mock"},
         )
 
@@ -403,7 +410,9 @@ def test_key_check_goes_to_the_stand_in(vault: KeyVault, monkeypatch: pytest.Mon
     assert result.status == "ok"
 
 
-def test_key_check_with_a_wrong_key_is_auth_fail(vault: KeyVault, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_key_check_with_a_wrong_key_is_auth_fail(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("NETIE_PROVIDER", "mock")
     record = _key(vault, "anthropic")
 
@@ -430,7 +439,9 @@ def test_key_check_without_a_setting_is_an_error_and_sends_nothing(
     assert urls == []
 
 
-def test_key_check_on_api_keeps_the_stored_base(vault: KeyVault, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_key_check_on_api_keeps_the_stored_base(
+    vault: KeyVault, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("NETIE_PROVIDER", "api")
     record = _key(vault, "anthropic")
     urls: list[str] = []

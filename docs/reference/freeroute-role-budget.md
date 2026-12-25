@@ -14,7 +14,49 @@ Contract for Cortex #303/#304 on `POST /v1/chat/completions`. Code:
 | `role` with `strict` (or `X-OpenVault-Strict`) or `local_only` | - | **422** `openvault_role_conflict`, with `conflicts_with`. |
 | `service_id` | string, max 128 | Budget scope for a loopback caller, e.g. `cortex`. An issued `ov_` key is always its own scope (its key id), and this field is ignored for keyed callers. Default: the loopback host. |
 
-Neither `role` nor `service_id` is forwarded upstream.
+Gateway-owned fields never go upstream. The one list is `GATEWAY_ONLY_FIELDS` in
+`OpenMW/openmw/openvault/vault/proxy.py`: `role`, `service_id`, `schema` (a caller's
+schema name; the real schema travels in `response_format`, forwarded unchanged),
+`reading` (the DMS grain reading number), `local_only` and `strict`. Any other
+undeclared top-level field is forwarded as sent.
+
+## How a walk ends (Refs #190)
+
+| Upstream answer | Effect |
+|---|---|
+| 400/422 naming a top-level field OpenVault wrote into that hop (for example `stream_options` on a capped paid stream) | `gateway_body`: the walk moves on. Key health unchanged. |
+| 400 with Groq `error.code` `tool_use_failed` or `json_validate_failed`, or a `failed_generation` field | `output_failed`: the model's tool call or JSON failed, not the request. The next model or hop is tried. Key health unchanged; the model's text is never matched against the rate-limit or context phrase tables. |
+| Any other 400/422 | The caller's request: **400** `openvault_non_retryable`, the walk ends. |
+
+When a role walk serves nothing:
+
+| Case | Response |
+|---|---|
+| Every ladder step was rate limited (a 429, or the model already parked) | **429** `openvault_all_hops_rate_limited`, `Retry-After` and `error.retry_after_s` from the soonest park. |
+| No ladder provider has a usable key, and at least one ladder key is parked | **503** `openvault_all_hops_parked` with `Retry-After` from the soonest key park. |
+| No ladder provider has a usable key (none in the vault, or quota, auth or circuit) | **503** `openvault_role_no_hops`; the message names the ladder providers. |
+| Ladder steps existed but none could be sent (circuit open, no model, a cap below the reasoning floor, an empty opt-in list) | **503** `openvault_role_no_hops`, reasons in `details`. |
+| At least one hop was sent and failed for another reason | **502** `openvault_fallback_exhausted`, as before. |
+
+With `OPENVAULT_EGRESS_PACE=1`, `openvault_role_no_hops` is one of the outcomes the
+gate waits on when a key was busy.
+
+**Sealed vault.** The seal is checked before the parked and no-keys refusals, so a
+sealed vault answers **403** `openvault_vault_sealed` (no `Retry-After`) instead of
+"all hops parked" or "no keys". The local hop (`OPENVAULT_LOCAL_BASE_URL`) needs no
+decrypt and still serves: `local_only: true`, and local-first on a pool walk when its
+probe is up. If the local hop is not on the walk (a role ladder) or does not serve,
+the answer is the 403. A `local_only` request with no local hop configured keeps its
+own `openvault_local_only_unavailable` refusal.
+
+**Daily token limit per provider account.** A provider's catalog
+`daily_token_limit` (groq: 200,000) is an account allowance. Keys that share a
+non-empty `account_id` share one allowance, summed from their own `usage_events`
+rows; when it is spent, only that account's keys are hidden until the reset. A key
+with an empty `account_id` keeps the provider-wide sum (every row of that provider,
+keyless rows included), exactly as before. The same view drives the walk, strict-pin
+reasons, `GET /api/freeroute/status` health, and `GET /api/keys/{id}/health`. Until
+an operator records `account_id` on pooled keys, routing is unchanged.
 
 ## Response stamps
 
@@ -222,21 +264,24 @@ If anthropic was the only hop, the response is 400
 
 ## Per-ask budget and light-first tiers (COST-ROUTER-01, Refs #195)
 
-Off unless the gateway runs with `OV_ASK_BUDGET=1`. With the flag off these headers are ignored.
+Off unless the gateway runs with `OV_ASK_BUDGET=1` (exactly `1`). With the flag off these headers are ignored, and the `ask_budget_usd` body field is neither read nor stripped, so it goes upstream as it always has. Responses and upstream bodies are byte-identical to a build without the feature (`test_flag_off_is_byte_identical`).
 
-| Header | Meaning |
+| Request part | Meaning |
 |---|---|
-| `X-OV-Ask-Id` | One analyst question, 1-64 of `A-Z a-z 0-9 _ . : -`. Every request that names it shares one budget and one ledger key. Scoped by caller, so two callers cannot collide. |
-| `X-OV-Ask-Budget-Usd` | Optional. Above 0, at most 100. Needs `X-OV-Ask-Id`. |
-| `X-OV-Escalate: retry_heavier` | Only on `sql_light` or `reason_light`, with an ask id. Walks the heavy role's list instead, once per ask. |
+| `X-OV-Ask-Id` header | One analyst question, 1-64 of `A-Z a-z 0-9 _ . : -`. Every request that names it shares one budget and one ledger key. Scoped by caller, so two callers cannot collide. |
+| `X-OV-Ask-Budget-Usd` header | Optional. Above 0, at most 100. Needs `X-OV-Ask-Id`. |
+| `ask_budget_usd` body field | Optional. The same as the header, as a JSON number or numeric string (`true` and lists are 422). With both, the smaller applies. Flag on, it is a gateway-only field and never goes upstream. |
+| `X-OV-Escalate: retry_heavier` header | The one escalation signal. Only on `sql_light` or `reason_light`, with an ask id. Walks the heavy role's list instead, once per ask. Any other value is 422 `openvault_ask_invalid` (`field: escalate_value`). |
 
-The budget that applies is the smallest of the header, `caps.callers.<caller>.ask_usd` and `caps.ask_usd`. The check uses the same worst-case hold as the daily caps (prompt estimate plus the output bound), so an ask never spends past its budget, and concurrent requests of one ask count each other's holds. A hop that would cross it is skipped like any other budget refusal: a later free hop may serve (stamped `served_downgraded`), otherwise the answer is 402 with `type: openvault_ask_budget_exceeded`, `cap: ask.ask_usd` and `cap_detail.id` set to the ask id. Free hops are never refused by an ask budget.
+The budget that applies is the smallest of the header, the body field, `caps.callers.<caller>.ask_usd` and `caps.ask_usd`. A hop's spend is its measured usage priced by the policy. With no usage frame it is the same worst-case hold the daily caps reserve (prompt estimate plus the output bound). The check uses that hold, so an ask never spends past its budget, and concurrent requests of one ask count each other's holds. Daily, monthly and per-request caps are checked first and unchanged. An ask budget can only refuse more. A hop that would cross it is skipped like any other budget refusal: a later free hop may serve (stamped `served_downgraded`), otherwise the answer is 402 with `type: openvault_ask_budget_exceeded`, `reason: budget_exceeded`, `cap: ask.ask_usd`, `cap_detail.id` set to the ask id, and, for the caller's honest partial, `ask_id`, `ask_budget_usd` and `ask_spent_usd`. The rest of the body has the same keys as every other cap 402, including `details`. Free hops are never refused by an ask budget.
+
+Per-ask memory is bounded. Spend is summed from the ledger. In-flight holds leave `_PENDING` when the request's row is written. An admitted escalation stays in process memory only until its ledger row is written or it fails, with a 1 h TTL and 10,000 entries as a backstop. Minting ask ids cannot grow process memory without limit.
 
 An ask budget does not count as the USD cap a paid hop needs. Ask ids are minted by the caller, so a per-ask number alone would let a caller spend without limit across ids.
 
 Light tiers: `sql_light -> sql`, `reason_light -> reason`. The caller asks for the light role first. When its own checker rejects the answer, it repeats the request once with `X-OV-Escalate: retry_heavier`. A second escalation in the same ask is 409 `openvault_escalation_used`. The policy file names every model; the caller never does.
 
-Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`.
+Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two columns on `route_spend`. Each `route_spend` row also carries `provider`, `model_served`, `prompt_tokens` and `completion_tokens` (added through the store's `_add_column` migration; older rows read as `""` / `0`). One row per hop then holds ask_id, role, tier, model, tokens and est USD, and never a key value. `GET /api/usage/asks?since=<epoch>` (default: the last 24 hours) returns one row per `(service_id, ask_id)` with hops, USD, escalations and roles, plus `usd_per_ask`. `GET /api/usage/asks/<ask_id>` returns that ask's hops, oldest first: `role`, `tier`, `provider`, `model`, `prompt_tokens`, `completion_tokens`, `est_usd`, `usage_estimated` (no usage frame: the reserved estimate was billed) and `status` (refused hops included at 0 USD). An issued key sees only its own hops. A loopback operator may add `?service_id=`. Anyone else gets the same refusal as `/api/usage/asks`.
 
 ## Cap rules
 
@@ -249,6 +294,14 @@ Ledger: `usage_events.ask_id`, `usage_events.route_tier`, and the same two colum
   in-flight holds in this process, plus this hop's worst case (prompt estimate
   plus the output budget actually sent, once per completion). Windows are UTC
   day and UTC month.
+- Images: each image part (`image_url`, `input_image`, `image`) adds the model's
+  per-image allowance to that worst case. The allowance is
+  `models[*].image_tokens` (a positive integer) when the policy names one, else
+  `DEFAULT_IMAGE_TOKENS` = 48,169: OpenAI's gpt-4o-mini at high detail, 2,833 base
+  tokens plus 8 tiles of 5,667, the largest published per-image count we know of.
+  A character count of an image part (about 26 tokens for a URL) let concurrent
+  vision requests overshoot a hard cap several times over (Refs #190). Free hops
+  hold nothing, images or not. The ledger still records the measured usage.
 - Completions: a capped paid hop reserves `n` times `best_of` completions
   (each defaults to 1). Each must be a whole number from 1 to 128. Anything
   else (a string, float, bool, zero, negative, over 128) cannot be bounded, so
@@ -286,8 +339,8 @@ the `models` price table, and a cap.
 
 **Shipped default.** No role list names Anthropic, no `anthropic/*` or `claude-*`
 entry is in `route_policy.json`, and `escalate` is an accepted role whose shipped
-list is empty. `role: "escalate"` with the shipped policy returns **502**
-`openvault_fallback_exhausted` with `details` containing `role escalate: the route
+list is empty. `role: "escalate"` with the shipped policy returns **503**
+`openvault_role_no_hops` with `details` containing `role escalate: the route
 policy lists no hops for it (opt-in tier is off)`. No upstream call is made.
 
 **Turning it on takes all four of these.** Remove any one and nothing is sent to
@@ -345,12 +398,22 @@ Behaviour that differs from the OpenAI-compatible hops:
   (`POST https://api.anthropic.com/v1/messages`, `x-api-key`). The URL is fixed: the key
   is never sent to a `base_url` stored on a vault record. Errors are mapped so the
   existing walk classifies them (529 becomes a retryable 503).
-- **Typed 400 `openvault_anthropic_unsupported`** for a non-streaming request with
-  tools or functions, or `n > 1`, when it reaches an anthropic hop. It is returned
-  before a spend hold is taken and before the key is used. An image request skips the
-  hop (no vision model is catalogued) and the walk moves on. `stream: true` also skips
-  the hop and the walk moves on; only a walk with no other hop returns the 400 (see
-  Anthropic opt-in above). `temperature` and `top_p` are not forwarded.
+- **Tools (Refs #230).** OpenAI `tools` (`type: function`) are translated to Anthropic
+  `tools`; `tool_choice` `auto` / `none` and `parallel_tool_calls: false` map; assistant
+  `tool_calls` and `role: tool` results map both ways, and a `tool_use` reply comes back
+  as `message.tool_calls` with `finish_reason: tool_calls`.
+- **Unmappable shapes skip the hop.** A forced `tool_choice` (`required` or a named
+  function), legacy `functions` / `function_call`, a non-function tool type, tool
+  history with no `tools`, or `n > 1` skips the anthropic hop before a spend hold is
+  taken and before the key is used. The hop is named in `details` as
+  `<label>: unsupported (<reason>)` and the walk moves on. An image request skips the
+  hop (no vision model is catalogued), and so does `stream: true`. Only a walk with no
+  other hop returns typed 400 `openvault_anthropic_unsupported` (see Anthropic opt-in
+  above). `temperature` and `top_p` are not forwarded.
+- **Gone models.** A 404 or 410 from any hop (Anthropic included) is
+  `model_unavailable`: that (key, model) is ejected for this request, recorded in
+  `details` as `<label>: HTTP 410 (model_unavailable)`, and the walk moves on. Key
+  health is not touched.
 - **Output floor.** Anthropic hops get at least `max_tokens: 4096` (the adapter's
   `DEFAULT_MAX_TOKENS`), also when the caller named none, so adaptive thinking cannot
   use the whole budget and truncate the reply (`finish_reason: length`). The hold
@@ -367,3 +430,56 @@ Behaviour that differs from the OpenAI-compatible hops:
 - **Catalog.** `anthropic` lists the three models in `chat_models` for display. It
   stays `openai_compatible: false` and `spendable: false`, and is in no default pool.
   A key for it is still added through the existing precheck, not a chat probe.
+
+## Egress pacing, caller in-flight cap, sticky auth_fail (OV-LOAD-20, Refs #201)
+
+`OPENVAULT_EGRESS_PACE=1` turns on the first two. Any other value (unset
+included) leaves the walk as it was. Turn it on after the OV-LOAD-20 proof
+(`OpenMW/tests/test_load_concurrent_clients.py`) and one founder soak on the box.
+
+### `pace` block (per upstream key)
+
+```json
+"pace": {
+  "queue_deadline_ms": 2000,
+  "default": {"max_in_flight": 2, "source": "..."},
+  "providers": {"groq": {"requests": 30, "window_ms": 60000, "source": "<console URL>"}},
+  "keys": {"<vault key id>": {"max_in_flight": 1, "source": "..."}}
+}
+```
+
+- Order: `default`, then `providers.<name>`, then `keys.<vault key id>`. Each field
+  a later layer sets wins. An operator file merges `providers` and `keys` by id.
+- `max_in_flight` caps concurrent sends on one vault key. `requests` per
+  `window_ms` paces sends over a trailing window. The two window fields go together.
+- Every entry that sets a number has a `source`: the provider console or docs page,
+  or the decision that set a gateway default. A number with no source is refused at
+  load, like a paid model with no price. The shipped file sets only a gateway default
+  of 2 in flight per key; no provider rate is shipped.
+- A full, paced, or 429-held key is skipped, not waited on. A walk that served
+  nothing because keys were busy waits for a slot up to `queue_deadline_ms`, then
+  returns 429 `openvault_all_hops_busy` with `Retry-After`.
+- An upstream 429 with `Retry-After` (seconds or a date) or `X-RateLimit-Reset`
+  holds that key for the hint, capped at 1 h. The existing park still applies.
+- The slot is freed when the hop ends, on any error or `CancelledError`, at stream
+  end, on a client disconnect, and when an unread stream is collected.
+
+### Caller in-flight cap
+
+`TierLimits.max_in_flight`: free 2, pro 4, service 4, local none. A caller at the cap
+gets 429 `rate_limited` with `limited_by: "in_flight"` and `Retry-After: 1`, before
+any token budget is reserved. Other callers are not touched.
+
+Ops, no code: give each client its own `ov_` key and set
+`OPENVAULT_REQUIRE_API_KEY=1`. Without that, every keyless loopback client shares one
+uncapped `local` bucket.
+
+### A chat refusal stays out
+
+A chat-path 401/403 (or deactivated account) sets `precheck_status=auth_fail` and
+marks the key unusable in the `chat_probe` table. The 60 s models-list precheck, and
+OpenRouter's `/api/v1/key`, cannot set it back to `ok`; the key keeps `auth_fail`
+with the error "chat refused; only a chat probe 2xx clears it". A chat probe 2xx
+clears it. Quarantined keys are chat-probed on a 15 min, 1 h, then 6 h ladder (the
+ladder is process memory; a restart starts it at 15 min from the stored
+`checked_at`). Low-cap providers keep their 6 h floor. No `keys` column was added.

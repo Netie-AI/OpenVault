@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -26,6 +25,7 @@ import structlog
 
 from openmw.openvault.paths import ensure_home
 from openmw.openvault.ship.detect import DetectedStack, detect_project
+from openmw.openvault.ship.proc import run_tree
 
 log = structlog.get_logger()
 
@@ -417,15 +417,9 @@ def _http_health(url: str) -> tuple[bool, str]:
 
 def _run_checked(command: str, *, timeout: float) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(
-            command,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            shell=True,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = run_tree(command, timeout_s=timeout)
+    except OSError as exc:
         return False, str(exc)
-    detail = (proc.stdout or "") + (proc.stderr or "")
-    return proc.returncode == 0, detail.strip() or f"exit={proc.returncode}"
+    if proc.timed_out:
+        return False, f"Command {command!r} timed out after {timeout} seconds"
+    return proc.code == 0, proc.output.strip() or f"exit={proc.code}"
