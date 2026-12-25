@@ -50,6 +50,7 @@ from openmw.openvault.vault.secrets import (
     SecretValidationError,
 )
 from openmw.openvault.vault.service_catalog import Service, Tried, pick
+from openmw.openvault.vault.site_binding import SITE_MISMATCH, normalize_site, site_matches
 from openmw.openvault.vault.store import KeyRole, KeyVault, ProviderKind
 
 log = structlog.get_logger()
@@ -145,7 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_vault_grants_item ON vault_item_grants(item_id);
 CREATE TABLE IF NOT EXISTS vault_tickets (
   digest TEXT PRIMARY KEY, item_id TEXT NOT NULL, app_id TEXT NOT NULL, grant_id TEXT NOT NULL,
   helper TEXT NOT NULL, service TEXT NOT NULL, why TEXT NOT NULL, expires_at REAL NOT NULL,
-  spent_at REAL);
+  spent_at REAL, site TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS vault_item_uses (
   n INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, item_id TEXT NOT NULL,
   label TEXT NOT NULL, service TEXT NOT NULL, app_id TEXT NOT NULL, app TEXT NOT NULL,
@@ -253,6 +254,18 @@ def _place(fields: Mapping[str, object]) -> str:
     return ""
 
 
+def _bind_site(site: object) -> str:
+    """Empty when none was asked for. A site that was given but does not parse is refused."""
+    if site in (None, ""):
+        return ""
+    normalized = normalize_site(site)
+    if not normalized:
+        raise ItemError(
+            "Please give the site as a plain host name, with no scheme or path.", 422, "site"
+        )
+    return normalized
+
+
 class VaultItems:
     def __init__(
         self,
@@ -270,6 +283,10 @@ class VaultItems:
         self._try = try_service
         with self._db() as db:
             db.executescript(_SCHEMA)
+        with self._db(write=True) as db:
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(vault_tickets)")}
+            if "site" not in cols:
+                db.execute("ALTER TABLE vault_tickets ADD COLUMN site TEXT NOT NULL DEFAULT ''")
 
     @contextlib.contextmanager
     def _db(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
@@ -1040,16 +1057,31 @@ class VaultItems:
         )
 
     def ticket(
-        self, item_id: object, helper: object, *, app: App, service: str = "", why: str = ""
+        self,
+        item_id: object,
+        helper: object,
+        *,
+        app: App,
+        service: str = "",
+        why: str = "",
+        site: object = "",
     ) -> dict[str, Any]:
-        """Leave to read one item once. Refusals are written down too."""
+        """Leave to read one item once. Refusals are written down too.
+
+        ``site``, when given, binds the ticket to one host (section 6,
+        ``/work/context/SECURE_BOX_API.md``): redeem later refuses unless the item's saved site
+        equals it exactly. An item with no saved site cannot be bound, so a page-fill request
+        for one is refused here rather than left to fail at redeem.
+        """
         self.require_open()
         who, reason = clean_name(helper), " ".join(str(why or "").split())[:120]
+        bound = _bind_site(site)
         with self._db(write=True) as db:
             self._visible(db, item_id, app)
             item = self._find(db, item_id)
+            no_site = bool(bound) and not item.site
             grant = None
-            if item.kind in _RELEASED:
+            if item.kind in _RELEASED and not no_site:
                 grant = self._standing(db, item, app, who, service)
             if grant is None:
                 self._note(
@@ -1060,13 +1092,19 @@ class VaultItems:
                 now = time.time()
                 db.execute("DELETE FROM vault_tickets WHERE expires_at < ?", (now - 3600,))
                 db.execute(
-                    "INSERT INTO vault_tickets VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+                    "INSERT INTO vault_tickets VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
                     (
                         _digest(token), item.id, app.id, grant["id"], who, item.service, reason,
-                        now + TICKET_S,
+                        now + TICKET_S, bound,
                     ),
                 )  # fmt: skip
         if grant is None:
+            if no_site:
+                raise ItemError(
+                    "This item has no saved site. It cannot be bound for a page fill.",
+                    422,
+                    "no_site",
+                )
             if item.kind == "ai":
                 raise ItemError(
                     "An AI key is spent by OpenVault. It is never handed out.", 403, "spent_here"
@@ -1077,9 +1115,16 @@ class VaultItems:
         return {"ticket": token, "service": item.service, "expires_in": TICKET_S}
 
     def redeem(self, token: object, *, app: App) -> dict[str, Any]:
-        """The one place a value leaves. Burned, written down, audited, and only then returned."""
+        """The one place a value leaves. Burned, written down, audited, and only then returned.
+
+        A ticket bound to a site (``ticket(..., site=...)``) is burned here too on a mismatch:
+        it is a refusal, not something worth a retry. ``site`` is always the item's own saved
+        host, never the value, so Crew can check again at fill time (section 6).
+        """
         self.require_open()
         dead = ItemError("That was used already, or it is too late. Ask again.", 409, "spent")
+        refusal: ItemError | None = None
+        result: dict[str, Any] | None = None
         with self._db(write=True) as db:
             row = db.execute(
                 "SELECT * FROM vault_tickets WHERE digest = ? AND app_id = ?",
@@ -1092,30 +1137,47 @@ class VaultItems:
             grant = self._standing(db, item, app, row["helper"], row["service"])
             if grant is None or grant["id"] != row["grant_id"]:
                 raise ItemError(f"{row['helper']} may not use this any more.", 403, "not_allowed")
+            # Burned now, win or lose: a site mismatch must not leave a ticket to try again.
             db.execute(
                 "UPDATE vault_tickets SET spent_at = ? WHERE digest = ?", (now, row["digest"])
             )
-            try:
-                fields = self._secrets.release(item.row_id)
-            except SecretValidationError:
-                fields = None
-            if fields is None:
-                raise ItemError(UNKNOWN, 404, "unknown")
-            self._note(
-                db, item.id, item.label, item.service, app, "used", helper=row["helper"],
-                why=row["why"],
-            )  # fmt: skip
-            # Raises when the audit file cannot be written: nothing is spent, nothing leaves.
-            self._audit(
-                {
-                    "event": "vault_item_used",
-                    "item_id": item.id,
-                    "service": item.service,
-                    "app": app.name,
-                    "helper": row["helper"],
-                }
-            )
-        return {"fields": fields, "service": item.service, "site": item.site}
+            bound = row["site"] or ""
+            if bound and not site_matches(item.site, bound):
+                self._note(
+                    db, item.id, item.label, item.service, app, "refused", helper=row["helper"],
+                    why=SITE_MISMATCH,
+                )  # fmt: skip
+                refusal = ItemError(
+                    f"{row['helper']} asked for a different site than this was saved for.",
+                    403,
+                    SITE_MISMATCH,
+                )
+            else:
+                try:
+                    fields = self._secrets.release(item.row_id)
+                except SecretValidationError:
+                    fields = None
+                if fields is None:
+                    raise ItemError(UNKNOWN, 404, "unknown")
+                self._note(
+                    db, item.id, item.label, item.service, app, "used", helper=row["helper"],
+                    why=row["why"],
+                )  # fmt: skip
+                # Raises when the audit file cannot be written: nothing is spent, nothing leaves.
+                self._audit(
+                    {
+                        "event": "vault_item_used",
+                        "item_id": item.id,
+                        "service": item.service,
+                        "app": app.name,
+                        "helper": row["helper"],
+                    }
+                )
+                result = {"fields": fields, "service": item.service, "site": item.site}
+        if refusal is not None:
+            raise refusal
+        assert result is not None
+        return result
 
 
 def _printable(key: str) -> None:

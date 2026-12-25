@@ -169,6 +169,7 @@ def build_vault_items_router(
             app=app,
             service=str(body.get("service") or ""),
             why=str(body.get("why") or ""),
+            site=body.get("site"),
         )
 
     def redeem(body: dict[str, Any], app: App | None) -> dict[str, Any]:

@@ -2,6 +2,17 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-25 - Bind a vault ticket to one site (Secure box, section 6, Refs #247)
+
+- `POST /api/consumer/tickets` takes an optional `"site"`. When given, `tickets/redeem` hands
+  the item's fields back only when the item's own saved host equals it exactly (lower case, no
+  scheme, no port, no path, IDN in punycode); a mismatch burns the ticket and `redeem` refuses
+  with `why: "site_mismatch"`. `redeem` keeps returning `"site"`.
+- An item with no saved site cannot be bound: asking for a ticket with a `site` on one refuses
+  with `why: "no_site"` before any ticket is minted.
+- New `vault/site_binding.py` (host comparison only); `vault_tickets` gets an additive `site`
+  column, migrated in place for an existing `keys.db`.
+
 ## 2026-12-23 - The easy vault, after an independent attack on it (Refs #247)
 
 - A saved password or key is not sent to a changed address, and a test uses the address saved with the key.
