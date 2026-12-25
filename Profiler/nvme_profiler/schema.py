@@ -76,6 +76,9 @@ class CapabilityManifest(BaseModel):
     gpu_vendor: GpuVendor = GpuVendor.NONE
     gpu_class: GpuClass = GpuClass.NONE
     gpu_model: str | None = None
+    gpu_utilization_pct: float | None = None
+    gpu_memory_used_mib: int | None = None
+    gpu_memory_total_mib: int | None = None
     cuda_version: str | None = None
     rocm_version: str | None = None
     nvme_devices: list[NvmeDeviceProbe] = Field(default_factory=list)
