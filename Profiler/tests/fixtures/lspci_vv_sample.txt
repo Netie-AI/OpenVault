@@ -1,0 +1,16 @@
+0000:00:06.0 PCI bridge: Intel Corporation Device 464d (rev 02)
+	Subsystem: Intel Corporation Device 0000
+	Control: I/O- Mem- BusMaster- SpecCycle- MemWINV- VGASnoop- ParErr- Stepping- SERR- FastB2B- DisINTx-
+	Region 0: Memory at 71000000 (32-bit, non-prefetchable) [size=4M]
+		LnkCap: Port #0, Speed 16GT/s, Width x4, ASPM L0s L1, Exit Latency L0s <1us, L1 <2us
+		LnkSta: Speed 16GT/s (ok), Width x4 (ok)
+		LnkCap2: Supported Link Speeds: 2.5-16GT/s, Crosslink- Retimer- 2Retimers-
+		AERCap:	First Error Pointer: 00, ECRCGenCap+ ECRCGenEn- ECRCChkCap+ ECRCChkEn-
+0000:01:00.0 Non-Volatile memory controller: Samsung Electronics Co Ltd NVMe SSD Controller PM9A1/PM9A3/980PRO
+	Subsystem: Samsung Electronics Co Ltd Device a801
+	Control: I/O- Mem+ BusMaster+ SpecCycle- MemWINV- VGASnoop- ParErr- Stepping- SERR- FastB2B- DisINTx+
+	Region 0: Memory at 70200000 (64-bit, non-prefetchable) [size=16K]
+		LnkCap: Port #0, Speed 16GT/s, Width x4, ASPM L1, Exit Latency L1 <64us
+		LnkSta: Speed 8GT/s (downgraded), Width x2 (downgraded)
+		AERCap:	First Error Pointer: 00, ECRCGenCap+ ECRCGenEn- ECRCChkCap+ ECRCChkEn-
+		AERCorrectable: CRCError: 0
