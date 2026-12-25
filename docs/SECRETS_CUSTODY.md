@@ -383,6 +383,7 @@ secret — PRODUCT_ROLES ownership lock 3.
 | `tests/test_agent_secret_retrieve.py` | key+password reveal; payment_card hard-deny; sealed fail-closed; no password cache file |
 | `tests/test_netie_thin_client_sync.py` (6) | Netie's exact sync loop; rotate → re-sync yields only the new secret; revoked stops syncing; masks never carry the full secret; cards/passwords invisible to the key sync; missing header fails closed |
 | `tests/test_secret_reveal_gate.py` (4, pre-existing) | the original three controls on the key reveal route |
+| `tests/test_secure_box_site_ticket.py` | ticket site binding (section 7a): matching site, lookalike host, missing saved site, reused and expired ticket, value never in a response or audit line |
 
 Run: `cd OpenMW && .venv/Scripts/python -m pytest tests/test_secrets_custody.py
 tests/test_netie_thin_client_sync.py tests/test_secret_reveal_gate.py -q`
@@ -436,3 +437,22 @@ What this does not do: an app that added a secret knew it already, and could use
 that, take the item away or shut the app out. The helper name is what the app says. OpenVault knows which app is asking by its
 token; it cannot see inside that app. And section 4.1 still holds: a hostile process running as the
 same user can read `master.key` and `keys.db` when no passphrase is set.
+
+### 7a. Binding a ticket to one site (Secure box, section 6)
+
+`POST /api/consumer/tickets` takes an optional `"site"` — a bare host, lower case, no scheme, no
+port, no path (`vault/site_binding.py`). When given:
+
+- The item must already have a saved site (`item.site`, read from either a bare host or a full
+  URL the item was added with — `site_binding.host_of`). No saved site, no ticket: 422 `no_site`.
+- The ticket is stamped with the requested site (`vault_tickets.site`), not re-checked until
+  redeem. `tickets/redeem` compares the item's *current* saved site against that stamp, exactly
+  (`site_binding.site_matches`) — `example.com` does not match `example.com.evil.test` or
+  `examp1e.com`, and nothing here does a prefix or suffix check.
+- A mismatch burns the ticket (`spent_at` is set in the same write as the check) and `redeem`
+  refuses with `why: "site_mismatch"`. It is a refusal, not a retry: redeeming the same ticket
+  again answers `why: "spent"`.
+- A ticket with no `"site"` behaves exactly as before. `redeem` keeps returning the item's
+  `"site"` either way, so Crew can check again itself at fill time.
+
+Tests: `tests/test_secure_box_site_ticket.py`.
