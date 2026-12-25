@@ -1932,7 +1932,6 @@ async def _chat_completions_pass(
                                 # loud; never credit the answer or walk on.
                                 trace.error_type = netie_provider.NETIE_PROVIDER_MISMATCH
                                 return resp.status_code, resp.json()
-                            trace.netie_provider = netie
                         else:
                             resp = await client.post(url, headers=headers, json=hop_body)
                     except httpx.TimeoutException:
@@ -2042,6 +2041,9 @@ async def _chat_completions_pass(
                             vault_key_id="" if cand.served_local else cand.key_id,
                             served_local=cand.served_local,
                         )
+                        # Set where the answer is credited, not where Claude is tried:
+                        # a walk that ends on a free hop is never labelled as Claude.
+                        trace.netie_provider = netie
                         cap = _output_cap_written(
                             work, before_admit, hop_body, decision, cand.provider
                         )

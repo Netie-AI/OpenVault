@@ -768,6 +768,7 @@ def test_gone_claude_model_walks_to_the_free_hop(
 
     assert resp.status_code == 200, resp.text
     assert _served(resp) == ("groq", _GROQ_SQL)
+    assert "x-netie-provider" not in resp.headers  # Claude was tried, it did not answer
     assert up.urls[0] == _ANTHROPIC
     assert up.urls[1].startswith(_GROQ)
 
