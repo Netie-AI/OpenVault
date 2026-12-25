@@ -8,7 +8,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Query
 
 from openmw.openvault.vault.health_store import HealthStore, parse_window
-from openmw.openvault.vault.quota import quota_view
+from openmw.openvault.vault.quota import key_quota_view
 from openmw.openvault.vault.store import KeyVault
 
 
@@ -40,7 +40,7 @@ def build_health_router(vault: KeyVault) -> APIRouter:
         ):
             payload["current_status"] = record.precheck_status
         if record is not None:
-            view = quota_view(record.provider, vault.db_path)
+            view = key_quota_view(vault, record)
             if view.status == "quota_exhausted" and payload["current_status"] in (
                 None,
                 "ok",

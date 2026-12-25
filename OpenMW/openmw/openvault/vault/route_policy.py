@@ -62,6 +62,11 @@ LIGHT_TIERS: dict[str, str] = {"sql_light": "sql", "reason_light": "reason"}
 ASK_BUDGET_ENV = "OV_ASK_BUDGET"
 ASK_ID_HEADER = "X-OV-Ask-Id"
 ASK_BUDGET_HEADER = "X-OV-Ask-Budget-Usd"
+#: Body twin of ``ASK_BUDGET_HEADER``. Read and stripped only with the flag on;
+#: flag off it passes upstream as any other undeclared field always has.
+ASK_BUDGET_FIELD = "ask_budget_usd"
+#: Body fields the gateway owns only while ``OV_ASK_BUDGET=1``.
+ASK_GATEWAY_FIELDS: tuple[str, ...] = (ASK_BUDGET_FIELD,)
 ESCALATE_HEADER = "X-OV-Escalate"
 RETRY_HEAVIER = "retry_heavier"
 ASK_SCOPE = "ask"
@@ -105,6 +110,16 @@ _SCOPE_CALLER = "caller"
 #: Largest ``n`` or ``best_of`` a capped paid hop will reserve for. OpenAI's own
 #: ``n`` ceiling; anything above it is refused rather than guessed at.
 MAX_COMPLETIONS = 128
+
+#: Input tokens one image part may bill, held on a capped paid hop when the
+#: model's policy entry names no ``image_tokens``. It is the largest published
+#: per-image count we know of: OpenAI's gpt-4o-mini at high detail bills 2,833
+#: base tokens plus 5,667 per 512 px tile, and the largest tiling after its
+#: 2048 px / 768 px scaling is 4 x 2 = 8 tiles, so 2,833 + 8 x 5,667 = 48,169
+#: (OpenAI vision guide, "Calculating costs"). Other OpenAI models, Anthropic
+#: (about 1,600 per image) and Gemini (258 per tile) bill less. An operator who
+#: knows a model's own worst case sets ``models[*].image_tokens``.
+DEFAULT_IMAGE_TOKENS = 2_833 + 8 * 5_667
 _COMPLETION_FIELDS = ("n", "best_of")
 
 
@@ -125,6 +140,13 @@ class ModelPrice:
     usd_per_1m_out: float | None = None
     usd_per_1m_cache_read: float | None = None
     usd_per_1m_cache_write: float | None = None
+    #: Worst-case input tokens for one image part on this model, or None for
+    #: ``DEFAULT_IMAGE_TOKENS``. Used only to size the hold on a capped paid hop.
+    image_tokens: int | None = None
+
+    @property
+    def image_allowance(self) -> int:
+        return self.image_tokens if self.image_tokens is not None else DEFAULT_IMAGE_TOKENS
 
     def cost(
         self,
@@ -177,6 +199,60 @@ class SpendCap:
         return self.daily_usd is not None or self.monthly_usd is not None
 
 
+#: Queue deadline when the policy names none: how long a request waits for a
+#: busy upstream key before 429 ``openvault_all_hops_busy`` (OpenVault#201).
+DEFAULT_PACE_QUEUE_DEADLINE_MS = 2000
+
+
+@dataclass(frozen=True)
+class PaceLimit:
+    """Egress limit for one upstream key (OpenVault#201).
+
+    ``max_in_flight`` caps concurrent sends on the key. ``requests`` per
+    ``window_ms`` paces sends over a trailing window. ``None`` means no limit
+    from this layer. Every entry that sets a number names its ``source``: the
+    provider console or docs page it came from, or the decision that set a
+    gateway default. Same rule as ``ProviderSpec.context_window``.
+    """
+
+    max_in_flight: int | None = None
+    requests: int | None = None
+    window_ms: int | None = None
+    source: str = ""
+
+    def over(self, base: PaceLimit) -> PaceLimit:
+        """This layer on top of ``base``: each field this layer sets wins."""
+        paced = self.requests is not None
+        return PaceLimit(
+            max_in_flight=(
+                self.max_in_flight if self.max_in_flight is not None else base.max_in_flight
+            ),
+            requests=self.requests if paced else base.requests,
+            window_ms=self.window_ms if paced else base.window_ms,
+            source=self.source or base.source,
+        )
+
+
+@dataclass(frozen=True)
+class PacePolicy:
+    """``pace`` block: default, then provider, then key id. Off unless the flag is set."""
+
+    queue_deadline_ms: int = DEFAULT_PACE_QUEUE_DEADLINE_MS
+    default: PaceLimit = field(default_factory=PaceLimit)
+    providers: dict[str, PaceLimit] = field(default_factory=dict)
+    keys: dict[str, PaceLimit] = field(default_factory=dict)
+
+    def limit_for(self, provider: str, key_id: str) -> PaceLimit:
+        limit = self.default
+        by_provider = self.providers.get(provider)
+        if by_provider is not None:
+            limit = by_provider.over(limit)
+        by_key = self.keys.get(key_id)
+        if by_key is not None:
+            limit = by_key.over(limit)
+        return limit
+
+
 @dataclass(frozen=True)
 class RoutePolicy:
     roles: dict[str, tuple[RoleHop, ...]]
@@ -192,6 +268,9 @@ class RoutePolicy:
     #: A provider listed here is closed to every other caller, loopback
     #: services included. A provider not listed is open, as before.
     provider_access: dict[str, frozenset[str]] = field(default_factory=dict)
+    #: ``pace``: per upstream key egress limits (OpenVault#201). Read only
+    #: when ``OPENVAULT_EGRESS_PACE=1``.
+    pace: PacePolicy = field(default_factory=PacePolicy)
 
     def provider_allowed(self, provider: str, api_key_id: str) -> bool:
         """True unless ``provider`` is restricted and this key is not on its list.
@@ -292,6 +371,9 @@ def _parse_models(raw: Any, where: str) -> list[tuple[str, ModelPrice]]:
                         entry.get("usd_per_1m_cache_write"),
                         f"{where}.models.{pattern}.usd_per_1m_cache_write",
                     ),
+                    image_tokens=_positive_int(
+                        entry.get("image_tokens"), f"{where}.models.{pattern}.image_tokens"
+                    ),
                 ),
             )
         )
@@ -333,6 +415,57 @@ def _parse_provider_access(raw: Any, where: str) -> dict[str, frozenset[str]]:
     return out
 
 
+def _parse_pace_limit(raw: Any, where: str) -> PaceLimit:
+    """One pace entry. A number with no ``source`` is refused, not guessed at."""
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    max_in_flight = _positive_int(raw.get("max_in_flight"), f"{where}.max_in_flight")
+    requests = _positive_int(raw.get("requests"), f"{where}.requests")
+    window_ms = _positive_int(raw.get("window_ms"), f"{where}.window_ms")
+    if (requests is None) != (window_ms is None):
+        raise RoutePolicyError(f"{where}: requests and window_ms are set together")
+    source = raw.get("source")
+    if source is not None and not isinstance(source, str):
+        raise RoutePolicyError(f"{where}.source must be a string")
+    source = (source or "").strip()
+    if (max_in_flight is not None or requests is not None) and not source:
+        raise RoutePolicyError(f"{where}.source must name where the limit comes from")
+    return PaceLimit(
+        max_in_flight=max_in_flight, requests=requests, window_ms=window_ms, source=source
+    )
+
+
+def _parse_pace_map(raw: Any, where: str) -> dict[str, PaceLimit]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    return {
+        str(ident).strip(): _parse_pace_limit(entry, f"{where}.{ident}")
+        for ident, entry in raw.items()
+    }
+
+
+def _merge_pace(base: PacePolicy, raw: Any, where: str) -> PacePolicy:
+    """Layer one file's ``pace`` block. ``providers`` and ``keys`` merge by id."""
+    if raw is None:
+        return base
+    if not isinstance(raw, dict):
+        raise RoutePolicyError(f"{where} must be an object")
+    deadline = base.queue_deadline_ms
+    if "queue_deadline_ms" in raw:
+        value = raw.get("queue_deadline_ms")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise RoutePolicyError(f"{where}.queue_deadline_ms must be an integer >= 0")
+        deadline = value
+    default = base.default
+    if raw.get("default") is not None:
+        default = _parse_pace_limit(raw.get("default"), f"{where}.default")
+    providers = {**base.providers, **_parse_pace_map(raw.get("providers"), f"{where}.providers")}
+    keys = {**base.keys, **_parse_pace_map(raw.get("keys"), f"{where}.keys")}
+    return PacePolicy(queue_deadline_ms=deadline, default=default, providers=providers, keys=keys)
+
+
 def _read_layer(path: Path) -> dict[str, Any]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -359,10 +492,12 @@ def load_route_policy() -> RoutePolicy:
     max_tokens: int | None = None
     ask_usd: float | None = None
     provider_access: dict[str, frozenset[str]] = {}
+    pace = PacePolicy()
     for path in paths:
         layer = _read_layer(path)
         where = path.name
         roles.update(_parse_roles(layer.get("roles"), where))
+        pace = _merge_pace(pace, layer.get("pace"), f"{where}.pace")
         provider_access.update(
             _parse_provider_access(layer.get("provider_access"), f"{where}.provider_access")
         )
@@ -389,6 +524,7 @@ def load_route_policy() -> RoutePolicy:
         sources=tuple(str(p) for p in paths),
         ask_usd=ask_usd,
         provider_access=provider_access,
+        pace=pace,
     )
     _refuse_free_paid_providers(policy)
     return policy
@@ -442,6 +578,26 @@ def parse_ask_budget(value: str | None) -> float | None:
     return number
 
 
+def parse_ask_budget_field(value: object) -> float | None:
+    """The ``ask_budget_usd`` body field: a JSON number or a numeric string.
+
+    Same bounds as the header. ``true`` is not 1 USD, and a list is not a number.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        raise ValueError("ask budget")
+    if isinstance(value, str):
+        return parse_ask_budget(value)
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError("ask budget") from exc
+    if not math.isfinite(number) or number <= 0 or number > MAX_ASK_BUDGET_USD:
+        raise ValueError("ask budget")
+    return number
+
+
 @dataclass(frozen=True)
 class AskScope:
     """One analyst question. Every hop that names it shares ``limit_usd``."""
@@ -467,10 +623,13 @@ def ask_invalid_body(what: str) -> dict[str, Any]:
     messages = {
         "ask_id": f"{ASK_ID_HEADER} must be 1-64 characters from A-Z a-z 0-9 _ . : -",
         "ask_budget": (
-            f"{ASK_BUDGET_HEADER} must be a USD amount above 0 and at most {MAX_ASK_BUDGET_USD:g}"
+            f"{ASK_BUDGET_HEADER} and the {ASK_BUDGET_FIELD} body field must be a USD "
+            f"amount above 0 and at most {MAX_ASK_BUDGET_USD:g}"
         ),
         "escalate_value": f"{ESCALATE_HEADER} must be {RETRY_HEAVIER}",
-        "ask_budget_needs_id": f"{ASK_BUDGET_HEADER} needs an {ASK_ID_HEADER}",
+        "ask_budget_needs_id": (
+            f"{ASK_BUDGET_HEADER} or {ASK_BUDGET_FIELD} needs an {ASK_ID_HEADER}"
+        ),
         "escalate_role": (
             f"{RETRY_HEAVIER} needs a light role ({', '.join(LIGHT_TIERS)}) and an {ASK_ID_HEADER}"
         ),
@@ -486,15 +645,35 @@ class EscalationLedger(Protocol):
 
 
 _ESCALATING_LOCK = threading.Lock()
-#: ``(caller, ask_id, heavy_role)`` escalations admitted in this process. The
-#: ledger is the record; this only stops two concurrent requests both passing
-#: the ledger check before either row is written. Bounded, oldest dropped.
-_ESCALATING: dict[tuple[str, str, str], None] = {}
+#: ``(caller, ask_id, heavy_role)`` -> admit time, for escalations admitted in
+#: this process and not yet written to the ledger. The ledger is the record;
+#: this only stops two concurrent requests both passing the ledger check
+#: before either row is written. The entry goes when the request's ledger row
+#: is written (or it did not serve). ``ESCALATION_TTL_S`` and
+#: ``_ESCALATING_MAX`` bound what is left, so no caller can grow it without
+#: limit by minting ask ids.
+_ESCALATING: dict[tuple[str, str, str], float] = {}
 _ESCALATING_MAX = 10_000
+#: Longer than any request may run (the stream idle and total timeouts are
+#: minutes), so an entry is not dropped while its request is still in flight.
+ESCALATION_TTL_S = 3600.0
+_escalation_clock: Callable[[], float] = time.monotonic
+
+
+def _prune_escalations(now: float) -> None:
+    """Drop expired entries, then the oldest past the size cap. Lock held."""
+    for key in [k for k, at in _ESCALATING.items() if now - at > ESCALATION_TTL_S]:
+        del _ESCALATING[key]
+    while len(_ESCALATING) > _ESCALATING_MAX:
+        _ESCALATING.pop(next(iter(_ESCALATING)))
 
 
 def release_escalation(caller_id: str, ask_id: str, role: str) -> None:
-    """Give the escalation back: the escalated request did not serve."""
+    """Forget the in-flight escalation.
+
+    Call when the request did not serve (the escalation stays unused) or when
+    its ledger row is written (the ledger now counts it).
+    """
     with _ESCALATING_LOCK:
         _ESCALATING.pop((caller_id, ask_id, role), None)
 
@@ -505,21 +684,34 @@ def reset_escalations() -> None:
 
 
 def bind_ask(
-    headers: Mapping[str, str], spend: SpendGuard, ledger: EscalationLedger
+    headers: Mapping[str, str],
+    spend: SpendGuard,
+    ledger: EscalationLedger,
+    body_budget: object = None,
 ) -> tuple[int, dict[str, Any]] | None:
     """Read the COST-ROUTER-01 headers onto ``spend``. Call only with the flag on.
 
-    Returns a refusal ``(status, body)``, or None when the request may go on.
-    ``retry_heavier`` swaps a light role for its heavy role once per ask.
+    ``body_budget`` is the request's ``ask_budget_usd`` field. With both it and
+    the header, the smaller applies. Returns a refusal ``(status, body)``, or
+    None when the request may go on. ``retry_heavier`` swaps a light role for
+    its heavy role once per ask.
     """
     try:
         ask_id = parse_ask_id(headers.get(ASK_ID_HEADER))
     except ValueError:
         return 422, ask_invalid_body("ask_id")
     try:
-        budget = parse_ask_budget(headers.get(ASK_BUDGET_HEADER))
+        named = [
+            b
+            for b in (
+                parse_ask_budget(headers.get(ASK_BUDGET_HEADER)),
+                parse_ask_budget_field(body_budget),
+            )
+            if b is not None
+        ]
     except ValueError:
         return 422, ask_invalid_body("ask_budget")
+    budget = min(named) if named else None
     if budget is not None and ask_id is None:
         return 422, ask_invalid_body("ask_budget_needs_id")
     escalate = (headers.get(ESCALATE_HEADER) or "").strip()
@@ -532,14 +724,15 @@ def bind_ask(
         heavy = LIGHT_TIERS[role]
         key = (spend.caller_id, ask_id, heavy)
         with _ESCALATING_LOCK:
+            now = _escalation_clock()
+            _prune_escalations(now)
             used = key in _ESCALATING or (
                 ledger.ask_escalations(service_id=spend.caller_id, ask_id=ask_id, role=heavy) > 0
             )
             if used:
                 return 409, escalation_used_body(ask_id, heavy)
-            _ESCALATING[key] = None
-            while len(_ESCALATING) > _ESCALATING_MAX:
-                _ESCALATING.pop(next(iter(_ESCALATING)))
+            _ESCALATING[key] = now
+            _prune_escalations(now)
         spend.route_role = heavy
         spend.route_tier = TIER_ESCALATED
     elif role in LIGHT_TIERS:
@@ -679,6 +872,16 @@ class BudgetBlock:
         return ASK_BUDGET_ERROR_TYPE if self.scope == ASK_SCOPE else BUDGET_ERROR_TYPE
 
     def to_body(self) -> dict[str, Any]:
+        body = self._body()
+        if self.scope == ASK_SCOPE:
+            # Flat copies of cap_detail so a caller can write an honest partial
+            # ("stopped at 0.049 of 0.05 USD") without reading the generic shape.
+            body["error"]["ask_id"] = self.cap_id
+            body["error"]["ask_budget_usd"] = self.limit
+            body["error"]["ask_spent_usd"] = self.spent
+        return body
+
+    def _body(self) -> dict[str, Any]:
         return {
             "error": {
                 "message": self.message(),
@@ -892,12 +1095,18 @@ class SpendGuard:
         prompt_tokens: int,
         max_output: int,
         completions: int | None = 1,
+        images: int = 0,
     ) -> BudgetBlock | None:
         """Reserve this hop's worst-case cost, or say which cap refuses it.
 
         ``max_output`` is per completion. The reservation covers ``completions``
         of them (``requested_completions``); ``None`` is refused on a capped
         paid hop because the spend could not be bounded.
+
+        ``images`` is the number of image parts in the request. Each adds the
+        model's ``image_allowance`` to the prompt, because a character count of
+        an image part (about 26 tokens for a URL) is far below what a provider
+        bills for it (OpenVault#190).
         """
         self.release()
         denied = self.provider_block(provider, model)
@@ -906,6 +1115,7 @@ class SpendGuard:
         price = self.policy.price_for(provider, model)
         if price.free:
             return None
+        prompt_tokens = prompt_tokens + max(0, images) * price.image_allowance
         caps = self._applicable(key_id)
         if not caps:
             # Fail closed. Omitting role used to take the pool walk and serve
@@ -1173,7 +1383,9 @@ __all__ = [
     "ALL_ROLES",
     "ASK_BUDGET_ENV",
     "ASK_BUDGET_ERROR_TYPE",
+    "ASK_BUDGET_FIELD",
     "ASK_BUDGET_HEADER",
+    "ASK_GATEWAY_FIELDS",
     "ASK_ID_HEADER",
     "ASK_INVALID_TYPE",
     "BUDGET_ERROR_TYPE",
@@ -1181,6 +1393,7 @@ __all__ = [
     "COST_UNKNOWN",
     "DEFAULT_POLICY_PATH",
     "ESCALATE_HEADER",
+    "ESCALATION_TTL_S",
     "ESCALATION_USED_TYPE",
     "LIGHT_TIERS",
     "MAX_ASK_BUDGET_USD",
@@ -1218,6 +1431,7 @@ __all__ = [
     "hop_label",
     "load_route_policy",
     "parse_ask_budget",
+    "parse_ask_budget_field",
     "parse_ask_id",
     "parse_route_role",
     "policy_invalid_body",

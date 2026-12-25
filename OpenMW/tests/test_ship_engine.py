@@ -373,3 +373,251 @@ def test_a_different_project_is_not_blocked(
     with project_deploy_lock(held):
         out = run_ship_engine(target="local_demo", project_path=str(second))
     assert out["ok"] is True
+
+
+# --- ov#191: the local build step ------------------------------------------
+
+
+def _pid_alive(pid: int) -> bool:
+    """True while ``pid`` is a running process. A zombie counts as dead."""
+    import os
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    status = Path(f"/proc/{pid}/status")
+    if status.is_file():
+        for line in status.read_text(encoding="utf-8").splitlines():
+            if line.startswith("State:"):
+                return "Z" not in line.split(":", 1)[1]
+    return True
+
+
+def _fake_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    app_dir: Path,
+    *,
+    install: str = "",
+    build: str = "",
+    start: str = "",
+    output_directory: str = "dist",
+) -> None:
+    """Make detection return a stack with exactly these commands.
+
+    The commands are small Python scripts in ``app_dir``: no npm, no network,
+    no real build.
+    """
+    from openmw.openvault.ship import engine as engine_mod
+    from openmw.openvault.ship.detect import DetectedStack
+
+    def fake_detect(path: str | Path) -> DetectedStack:
+        return DetectedStack(
+            project_path=str(path),
+            primary="vite",
+            confidence=0.9,
+            suggested_build=[c for c in (install, build, start) if c],
+            install_command=install,
+            build_command=build,
+            start_command=start,
+            output_directory=output_directory,
+        )
+
+    from openmw.openvault.ship import library as library_mod
+
+    monkeypatch.setattr(engine_mod, "detect_project", fake_detect)
+    monkeypatch.setattr(library_mod, "detect_project", fake_detect)
+
+
+def _py(script: Path) -> str:
+    import shlex
+    import sys
+
+    return f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}"
+
+
+def test_local_build_never_runs_the_start_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ov#191 sprobe-02: the build chained install && build && start.
+
+    A start command is a server that never exits, so the build step sat on the
+    600 s timeout and left the server running on the operator's machine.
+    """
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    app_dir = tmp_path / "site"
+    app_dir.mkdir()
+    started = tmp_path / "start-ran"
+    (app_dir / "install.py").write_text("print('installed')\n", encoding="utf-8")
+    (app_dir / "build.py").write_text(
+        "import pathlib\npathlib.Path('dist').mkdir(exist_ok=True)\n"
+        "pathlib.Path('dist/index.html').write_text('ok')\nprint('built')\n",
+        encoding="utf-8",
+    )
+    (app_dir / "start.py").write_text(
+        f"import pathlib, time\npathlib.Path({str(started)!r}).write_text('x')\ntime.sleep(120)\n",
+        encoding="utf-8",
+    )
+    _fake_stack(
+        monkeypatch,
+        app_dir,
+        install=_py(app_dir / "install.py"),
+        build=_py(app_dir / "build.py"),
+        start=_py(app_dir / "start.py"),
+    )
+    # A hung build must still come back quickly in this test.
+    from openmw.openvault.ship import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "_BUILD_TIMEOUT_S", 20.0, raising=False)
+
+    import time
+
+    began = time.monotonic()
+    # local_demo + run_build is the probe's exact request; no host is contacted.
+    out = run_ship_engine(target="local_demo", project_path=str(app_dir), run_build=True)
+    elapsed = time.monotonic() - began
+
+    build = next(s for s in out["deployment"]["steps"] if s["id"] == "build")
+    assert not started.exists(), "the build step launched the start command"
+    assert build["status"] == "pass", build
+    assert "built" in build["detail"]
+    assert elapsed < 15, f"build step took {elapsed:.1f}s"
+    assert not active_deploys()
+
+
+def test_build_timeout_kills_the_whole_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ov#191 sprobe-02: on timeout only the shell died, the grandchild lived on.
+
+    The grandchild here stands in for ``uv run python app.py`` or ``node``: it
+    keeps the output pipe open. The build step must come back soon after the
+    timeout, kill it, and release the deploy lock.
+    """
+    import contextlib
+    import os
+    import signal
+    import sys
+    import time
+
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    app_dir = tmp_path / "site"
+    app_dir.mkdir()
+    pid_file = tmp_path / "grandchild.pid"
+    (app_dir / "build.py").write_text(
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid))\n"
+        "time.sleep(120)\n",
+        encoding="utf-8",
+    )
+    _fake_stack(monkeypatch, app_dir, build=_py(app_dir / "build.py"))
+    from openmw.openvault.ship import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "_BUILD_TIMEOUT_S", 2.0, raising=False)
+
+    began = time.monotonic()
+    try:
+        out = run_ship_engine(target="local_demo", project_path=str(app_dir), run_build=True)
+        elapsed = time.monotonic() - began
+        build = next(s for s in out["deployment"]["steps"] if s["id"] == "build")
+        assert build["status"] == "fail"
+        assert "timed out" in build["detail"]
+        assert elapsed < 30, f"build step took {elapsed:.1f}s after a 2 s timeout"
+        assert pid_file.is_file(), "the grandchild never started"
+        grandchild = int(pid_file.read_text(encoding="utf-8"))
+        deadline = time.monotonic() + 5
+        while _pid_alive(grandchild) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not _pid_alive(grandchild), "the grandchild outlived the build timeout"
+        assert not active_deploys(), "the deploy lock must be released"
+    finally:
+        if pid_file.is_file() and sys.platform != "win32":
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), signal.SIGKILL)
+
+
+# --- ov#191: a failed build or detect publishes nothing ---------------------
+
+
+def _record_deploys(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace every artifact-uploading adapter's deploy() with a recorder."""
+    from collections.abc import Callable
+
+    from openmw.openvault.ship.hosts.base import DeployResult
+    from openmw.openvault.ship.hosts.cloudflare_pages import CloudflarePagesAdapter
+    from openmw.openvault.ship.hosts.netlify import NetlifyAdapter
+    from openmw.openvault.ship.hosts.spaceship_ftp import SpaceshipFtpAdapter
+
+    calls: list[str] = []
+
+    def recorder(name: str) -> Callable[..., DeployResult]:
+        def deploy(self: object, artifact_dir: Path, **_: object) -> DeployResult:
+            calls.append(f"{name}:{artifact_dir}")
+            return DeployResult(ok=True, url=f"https://{name}.example", detail="uploaded")
+
+        return deploy
+
+    monkeypatch.setattr(CloudflarePagesAdapter, "deploy", recorder("cloudflare_pages"))
+    monkeypatch.setattr(NetlifyAdapter, "deploy", recorder("netlify"))
+    monkeypatch.setattr(SpaceshipFtpAdapter, "deploy", recorder("spaceship_ftp"))
+    return calls
+
+
+@pytest.mark.parametrize("target", ["cloudflare_pages", "netlify", "spaceship_ftp"])
+def test_failed_build_publishes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    """ov#191: a TypeScript error failed the build, and the stale dist/ went live anyway."""
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    app_dir = tmp_path / "site"
+    (app_dir / "dist").mkdir(parents=True)
+    (app_dir / "dist" / "index.html").write_text("stale release", encoding="utf-8")
+    (app_dir / "build.py").write_text(
+        "import sys\nprint('error TS2322: bad type')\nsys.exit(2)\n", encoding="utf-8"
+    )
+    _fake_stack(monkeypatch, app_dir, build=_py(app_dir / "build.py"))
+    calls = _record_deploys(monkeypatch)
+
+    out = run_ship_engine(target=target, project_path=str(app_dir), hostname="site.example.com")
+
+    steps = {s["id"]: s for s in out["deployment"]["steps"]}
+    assert steps["build"]["status"] == "fail"
+    assert "TS2322" in steps["build"]["detail"]
+    assert calls == [], f"{target} published after a failed build: {calls}"
+    assert steps["host"]["status"] == "skipped"
+    assert "nothing was published" in steps["host"]["detail"]
+    assert out["ok"] is False
+    assert out["deployment"]["status"] == "failed"
+    assert out["deployment"]["public_url"] == ""
+
+
+def test_failed_detect_publishes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GitHub source with no detectable stack fell through to the host step."""
+    monkeypatch.setenv("OPENVAULT_HOME", str(tmp_path / "ov"))
+    clone = tmp_path / "clone"
+    (clone / "dist").mkdir(parents=True)
+    (clone / "dist" / "notes.txt").write_text("not an app", encoding="utf-8")
+    from openmw.openvault.ship import engine as engine_mod
+
+    monkeypatch.setattr(engine_mod, "inspect_github_url", lambda url: {"ok": True})
+    monkeypatch.setattr(
+        engine_mod,
+        "ensure_local_clone",
+        lambda url: {"ok": True, "path": str(clone), "action": "clone"},
+    )
+    calls = _record_deploys(monkeypatch)
+
+    out = run_ship_engine(
+        target="spaceship_ftp",
+        github_url="https://github.com/example/notes",
+        hostname="notes.example.com",
+    )
+
+    steps = {s["id"]: s for s in out["deployment"]["steps"]}
+    assert steps["detect"]["status"] == "fail"
+    assert calls == [], f"published with no detected stack: {calls}"
+    assert steps["host"]["status"] == "skipped"
+    assert out["ok"] is False

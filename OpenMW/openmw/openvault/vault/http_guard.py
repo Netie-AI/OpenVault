@@ -7,8 +7,10 @@ valid issued OpenVault API key (the same ``Authorization: Bearer`` /
 ``OPENVAULT_REQUIRE_API_KEY`` cannot open a remote path: unset, false, or
 true, the guard still runs.
 
-Key and secret management routes, and ``/keys`` routes, also require the
-separate admin credential in ``X-OpenVault-Admin``. Loopback does not skip
+Key and secret management routes, ``/keys`` routes, and the account and
+cloud planes (``/api/accounts``, ``/api/cloud``, OpenVault#209) also require
+the separate admin credential in ``X-OpenVault-Admin``. An ``ov_`` key does
+not substitute for it. Loopback does not skip
 that check. The :3010 console attaches the header for a loopback URL host
 on vault status, passphrase unseal, Hello unseal, and ``GET /api/keys``.
 This guard still requires the header on those routes. The admin token is

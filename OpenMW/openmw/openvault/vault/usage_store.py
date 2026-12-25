@@ -343,6 +343,12 @@ class UsageStore:
             _add_column(conn, "route_spend", "downgraded_to", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "route_spend", "ask_id", "TEXT NOT NULL DEFAULT ''")
             _add_column(conn, "route_spend", "route_tier", "TEXT NOT NULL DEFAULT ''")
+            # COST-ROUTER-01 (#195): the spend row names what it bought, so one
+            # row per hop reads ask_id, role, tier, model, tokens and USD alone.
+            _add_column(conn, "route_spend", "provider", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "route_spend", "model_served", "TEXT NOT NULL DEFAULT ''")
+            _add_column(conn, "route_spend", "prompt_tokens", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(conn, "route_spend", "completion_tokens", "INTEGER NOT NULL DEFAULT 0")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_spend_service_time "
                 "ON route_spend(service_id, created_at)"
@@ -408,7 +414,8 @@ class UsageStore:
             conn.execute(
                 "INSERT INTO route_spend (event_id, created_at, service_id, vault_key_id, "
                 "route_role, est_cost_usd, cost_status, served_downgraded, downgraded_from, "
-                "downgraded_to, ask_id, route_tier) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "downgraded_to, ask_id, route_tier, provider, model_served, prompt_tokens, "
+                "completion_tokens) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     event.event_id,
                     event.created_at,
@@ -422,6 +429,10 @@ class UsageStore:
                     downgraded_to,
                     _ledger_text(event.ask_id),
                     _ledger_text(event.route_tier),
+                    _ledger_text(event.provider),
+                    _ledger_text(event.model_served),
+                    int(event.prompt_tokens),
+                    int(event.completion_tokens),
                 ),
             )
             # Flag off does not touch the counter tables, so the ledger write
@@ -547,6 +558,48 @@ class UsageStore:
             "usd_per_ask": round(total / len(asks), 8) if asks else None,
         }
 
+    def ask_hops(
+        self, *, ask_id: str, service_id: str | None = None, limit: int = 1000
+    ) -> dict[str, Any]:
+        """Every hop of one ask, oldest first: the COST-ROUTER-01 ledger rows.
+
+        One row per request that named the ask, refused hops included (their
+        ``est_usd`` is 0 and ``status`` says why). ``service_id`` scopes to one
+        caller; None is every caller that used this ask id.
+        """
+        if not ask_id:
+            return {"ask_id": ask_id, "hops": [], "count": 0, "usd": 0.0}
+        with contextlib.closing(self._connect()) as conn, conn:
+            rows = conn.execute(
+                "SELECT r.event_id, r.created_at, r.service_id, r.ask_id, r.route_role, "
+                "r.route_tier, r.provider, r.model_served, r.prompt_tokens, "
+                "r.completion_tokens, r.est_cost_usd, r.cost_status, u.status, u.estimated "
+                "FROM route_spend r LEFT JOIN usage_events u ON u.event_id = r.event_id "
+                "WHERE r.ask_id = ? AND (? IS NULL OR r.service_id = ?) "
+                "ORDER BY r.created_at ASC LIMIT ?",
+                (ask_id, service_id, service_id, max(1, min(int(limit), 5000))),
+            ).fetchall()
+        hops = [
+            {
+                "event_id": r["event_id"],
+                "created_at": float(r["created_at"]),
+                "service_id": r["service_id"],
+                "ask_id": r["ask_id"],
+                "role": r["route_role"],
+                "tier": r["route_tier"],
+                "provider": r["provider"],
+                "model": r["model_served"],
+                "prompt_tokens": int(r["prompt_tokens"] or 0),
+                "completion_tokens": int(r["completion_tokens"] or 0),
+                "est_usd": _shown_cost(r["est_cost_usd"], str(r["cost_status"] or "")),
+                "usage_estimated": bool(r["estimated"]),
+                "status": int(r["status"]) if r["status"] is not None else None,
+            }
+            for r in rows
+        ]
+        usd = sum(h["est_usd"] for h in hops if isinstance(h["est_usd"], float))
+        return {"ask_id": ask_id, "hops": hops, "count": len(hops), "usd": round(usd, 8)}
+
     def spend_events(self, *, limit: int = 200) -> list[dict[str, Any]]:
         """Budget rows, oldest first.
 
@@ -586,6 +639,8 @@ class UsageStore:
             "downgraded_from": str(row["downgraded_from"] or ""),
             "downgraded_to": str(row["downgraded_to"] or ""),
             "cost_status": str(row["cost_status"] or ""),
+            # cost_unknown, None for a legacy row with no spend row, else a float.
+            "est_cost_usd": _shown_cost(row["spend_usd"], str(row["cost_status"] or "")),
             "billable_tokens": 0 if row["cache_hit"] else int(row["total_tokens"]),
             "input_tokens_uncached": int(row["input_tokens_uncached"] or 0),
             "cache_read_tokens": int(row["cache_read_tokens"] or 0),
@@ -600,21 +655,26 @@ class UsageStore:
         since: float | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
-        sql = "SELECT * FROM usage_events"
+        # The row's own estimated USD lives in route_spend (same event_id).
+        # Joined so a key holder can read its spend from its own scoped rows.
+        sql = (
+            "SELECT u.*, r.est_cost_usd AS spend_usd FROM usage_events u "
+            "LEFT JOIN route_spend r ON r.event_id = u.event_id"
+        )
         where: list[str] = []
         params: list[Any] = []
         if api_key_id:
-            where.append("api_key_id=?")
+            where.append("u.api_key_id=?")
             params.append(api_key_id)
         if identity:
-            where.append("identity=?")
+            where.append("u.identity=?")
             params.append(identity)
         if since is not None:
-            where.append("created_at >= ?")
+            where.append("u.created_at >= ?")
             params.append(float(since))
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY created_at ASC LIMIT ?"
+        sql += " ORDER BY u.created_at ASC LIMIT ?"
         params.append(max(1, min(int(limit), 1000)))
         with contextlib.closing(self._connect()) as conn, conn:
             return [self._row(r) for r in conn.execute(sql, params).fetchall()]

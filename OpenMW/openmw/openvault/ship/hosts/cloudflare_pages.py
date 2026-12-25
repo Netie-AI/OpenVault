@@ -27,7 +27,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +34,7 @@ import httpx
 import structlog
 
 from openmw.openvault.ship.hosts.base import DeployResult, DomainResult, Preflight
+from openmw.openvault.ship.proc import run_tree
 
 log = structlog.get_logger()
 
@@ -228,30 +228,24 @@ class CloudflarePagesAdapter:
             "--commit-dirty=true",
         ]
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=_DEPLOY_TIMEOUT_S,
-                check=False,
-                env=env,
-                cwd=str(artifact),
-            )
-        except subprocess.TimeoutExpired:
-            return DeployResult(
-                ok=False,
-                detail=f"upload timed out after {int(_DEPLOY_TIMEOUT_S / 60)} minutes",
-            )
+            # wrangler is wrangler.cmd on Windows: cmd.exe wrapping node. A
+            # plain subprocess.run timeout killed only cmd.exe and then waited
+            # forever on node's pipe (ov#191); run_tree kills the whole tree.
+            proc = run_tree(cmd, timeout_s=_DEPLOY_TIMEOUT_S, env=env, cwd=artifact)
         except OSError as exc:
             return DeployResult(ok=False, detail=f"could not run wrangler: {exc}")
 
-        out = (proc.stdout or b"").decode(errors="replace")
-        err = (proc.stderr or b"").decode(errors="replace")
-        combined = f"{out}\n{err}".strip()
-
-        if proc.returncode != 0:
+        combined = proc.output.strip()
+        if proc.timed_out:
             return DeployResult(
                 ok=False,
-                detail=f"wrangler exited {proc.returncode}",
+                detail=f"upload timed out after {int(_DEPLOY_TIMEOUT_S)} seconds",
+                log=combined,
+            )
+        if proc.code != 0:
+            return DeployResult(
+                ok=False,
+                detail=f"wrangler exited {proc.code}",
                 log=combined,
             )
 

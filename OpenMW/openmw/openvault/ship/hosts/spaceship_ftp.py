@@ -218,6 +218,8 @@ class SpaceshipFtpAdapter:
     name = "Spaceship FTP (existing host)"
     credential_provider = "spaceship"
     needs_local_build = True
+    # deploy(env=...) writes a dotenv to a non-public FTP dir (see env_delivered).
+    delivers_app_env = True
 
     def __init__(
         self,
@@ -329,6 +331,7 @@ class SpaceshipFtpAdapter:
             )
 
         env_note = public_ftp_env_refused(env, self._env_dir, self._remote_dir)
+        delivered: list[str] = []
         try:
             uploader = self._uploader or _ftp_upload
             count = uploader(
@@ -347,6 +350,7 @@ class SpaceshipFtpAdapter:
                     self._env_dir,
                     dict(env),
                 )
+                delivered = sorted(env)
         except (OSError, ftplib.all_errors) as exc:
             log.warning("spaceship_ftp_upload_failed", error=str(exc))
             return DeployResult(
@@ -369,6 +373,7 @@ class SpaceshipFtpAdapter:
                     "public URL (set SPACESHIP_PUBLIC_URL and only return it after probe). "
                     "Refusing to invent one."
                 ),
+                env_delivered=delivered,
             )
         detail = f"Uploaded {count} files to existing Spaceship host; observed {observed}"
         if env and not env_note:
@@ -380,6 +385,7 @@ class SpaceshipFtpAdapter:
             url=observed,
             deployment_ref=self._user,
             detail=detail,
+            env_delivered=delivered,
         )
 
     def attach_domain(self, *, project: str, hostname: str) -> DomainResult:

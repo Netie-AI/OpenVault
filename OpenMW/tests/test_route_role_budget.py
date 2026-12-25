@@ -369,6 +369,41 @@ def test_usage_pair_and_capture() -> None:
 # --- role routing ------------------------------------------------------------
 
 
+def test_a_schema_label_never_goes_upstream(vault: KeyVault) -> None:
+    """DMS names its response schema at the top level ("schema": "QualifierVerifyReply").
+    NVIDIA answers an unknown top-level field with 400, and a 400 ends the walk, so on
+    2026-12-02 every DMS judge call on the VM abstained. The label stays in the gateway;
+    response_format, which carries the real JSON schema, is forwarded unchanged."""
+    for provider in _ALLOWED_PROVIDERS:
+        _key(vault, provider)
+    first = load_route_policy().hops_for("reason")[0]
+    fmt = {
+        "type": "json_schema",
+        "json_schema": {"name": "QualifierVerifyReply", "schema": {"type": "object"}},
+    }
+    rec = _Recorder(_ok(first.model))
+    resp = _post(
+        _client(vault),
+        rec,
+        {"role": "reason", "schema": "QualifierVerifyReply", "response_format": fmt},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert "schema" not in rec.bodies[0]
+    assert rec.bodies[0]["response_format"] == fmt
+    assert resp.json()["model"] == first.model
+
+
+def test_a_schema_label_never_goes_upstream_on_the_pool_walk(vault: KeyVault) -> None:
+    for provider in _ALLOWED_PROVIDERS:
+        _key(vault, provider)
+    rec = _Recorder(*[_ok("any") for _ in range(4)])
+    resp = _post(_client(vault), rec, {"schema": "ChartSpec"})
+
+    assert resp.status_code == 200, resp.text
+    assert rec.bodies and all("schema" not in b for b in rec.bodies)
+
+
 @pytest.mark.parametrize("role", ROUTE_ROLES)
 def test_role_sends_first_configured_model(vault: KeyVault, role: str) -> None:
     for provider in _ALLOWED_PROVIDERS:
@@ -788,7 +823,9 @@ def test_token_cap_beats_the_reasoning_floor(
     rec = _Recorder()
     resp = _post(_client(vault), rec, {"role": "reason", "max_tokens": 32})
     assert rec.urls == []
-    assert resp.status_code == 502
+    # No hop could be sent: a typed 503 that says so, not "all hops failed" (#190).
+    assert resp.status_code == 503
+    assert resp.json()["error"]["type"] == "openvault_role_no_hops"
     _assert_stamped(resp.json())
     assert resp.json()["model"] is None
 

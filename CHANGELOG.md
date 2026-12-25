@@ -2,6 +2,55 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-14 - COST-ROUTER-01 follow-up: body budget, bounded ask state, per-hop ledger (Refs #195)
+
+All behind `OV_ASK_BUDGET=1`. With the flag off, responses and upstream bodies are byte-identical (pinned by a test).
+
+- `ask_budget_usd` body field next to `X-OV-Ask-Budget-Usd`; the smaller applies.
+  Flag on, it is gateway-only and never goes upstream.
+- 402 `openvault_ask_budget_exceeded` adds `ask_id`, `ask_budget_usd` and
+  `ask_spent_usd`. The other keys match every cap 402.
+- The in-process escalation guard holds only in-flight escalations (1 h TTL,
+  10,000 entries). The ledger keeps `retry_heavier` once per ask.
+- `route_spend` rows carry `provider`, `model_served`, `prompt_tokens` and
+  `completion_tokens`. `GET /api/usage/asks/<ask_id>` lists one ask's hops.
+
+## 2026-12-14 - FreeRoute walk: gateway fields, output 400s, exhaustion status, seal, image holds, per-account quota (Refs #190, part 2)
+
+- Gateway-owned fields are listed once (`GATEWAY_ONLY_FIELDS`: `role`, `service_id`,
+  `schema`, `reading`, `local_only`, `strict`) and never go upstream. A 400/422 that
+  names a field OpenVault wrote into the hop is `gateway_body`: the walk moves on.
+- A Groq 400 `tool_use_failed` / `json_validate_failed` (or a `failed_generation`
+  body) is `output_failed`: next model or hop, key health unchanged.
+- A role walk that serves nothing: 429 `openvault_all_hops_rate_limited` with
+  `Retry-After` when every step was rate limited; 503 `openvault_all_hops_parked` or
+  `openvault_role_no_hops` when no step could be tried. This replaces the 502 that
+  `role: "escalate"` returned under the shipped policy (2026-11 entry below). Other
+  exhausted walks stay 502.
+- A sealed vault answers 403 `openvault_vault_sealed` before any parked or no-keys
+  refusal, and the local hop (no decrypt) still serves.
+- A capped paid hop holds a per-image allowance: `models[*].image_tokens`, else
+  48,169 tokens (gpt-4o-mini high-detail worst case).
+- The daily token limit is per provider account (`account_id`). Keys with no
+  `account_id` keep the provider-wide sum, so nothing changes until accounts are
+  recorded.
+- Caps, keys, bind address and the shipped `route_policy*.json` are unchanged.
+
+## 2026-12-14 - Anthropic hop translates tools; unmappable shapes and gone models walk on (Refs #230)
+
+- The Messages adapter translates OpenAI `tools`, `tool_choice` (`auto` / `none`),
+  `parallel_tool_calls: false`, assistant `tool_calls` and `role: tool` results, and
+  maps a `tool_use` reply back to `message.tool_calls`. A forced `tool_choice`,
+  legacy `functions`, and `n > 1` are still not mapped.
+- A request the adapter cannot map no longer ends the walk with a 400. The anthropic
+  hop is skipped before any hold or key use, named in `details` as
+  `<label>: unsupported (<reason>)`, and the next hop runs. Only an anthropic-only
+  walk returns the typed 400 `openvault_anthropic_unsupported`. This replaces the
+  2026-11 "typed 400 for tools or `n > 1`" rule below.
+- HTTP 410 (retired model) is `model_unavailable` like 404: ejected for the request,
+  recorded in `details`, next hop. Before, it was `openvault_non_retryable`.
+- Caps, keys, bind address and shipped `route_policy*.json` are unchanged.
+
 ## 2026-12-02 - Image publish is a separate main-only job
 
 - PR job `image-smoke` is `contents: read` only. `packages: write` is on `publish-image`, which runs only on `push` to `main` and needs every existing CI job. The smoked image is the one that is pushed. No prove-host redeploy.
