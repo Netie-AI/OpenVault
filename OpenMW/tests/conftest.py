@@ -82,6 +82,17 @@ def _send_admin_credential(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(TestClient, "request", _request_with_admin)
 
 
+@pytest.fixture(autouse=True)
+def _netie_provider_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anthropic hops in existing tests mean the real API (their transports fake it).
+
+    A missing NETIE_PROVIDER refuses every anthropic hop, so the suite states it.
+    Tests of the setting itself delete or change it.
+    """
+    monkeypatch.setenv("NETIE_PROVIDER", "api")
+    monkeypatch.delenv("NETIE_PROVIDER_URL", raising=False)
+
+
 def issue_key(
     client: Any, *, tier: str = "free", label: str = "test-suite"
 ) -> tuple[str, dict[str, str]]:

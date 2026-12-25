@@ -125,7 +125,7 @@ from openmw.openvault.ship.openship import (
     load_ship_plan,
 )
 from openmw.openvault.ship.playwright_smoke import load_smoke, run_playwright_smoke
-from openmw.openvault.vault import webauthn_unlock
+from openmw.openvault.vault import netie_provider, webauthn_unlock
 from openmw.openvault.vault.accounts import AccountStore, AuthProvider
 from openmw.openvault.vault.admin_token import (
     ADMIN_HEADER,
@@ -4577,7 +4577,11 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
     headers = {
         **rate_headers,
         **served_response_headers(
-            provider=trace.provider,
+            provider=(
+                netie_provider.served_label(trace.netie_provider)
+                if trace.netie_provider
+                else trace.provider
+            ),
             model=trace.model_served,
             served_local=trace.served_local,
         ),
@@ -4594,6 +4598,8 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
         headers["X-OV-Route-Tier"] = trace.route_tier
     if trace.ask_id:
         headers["X-OV-Ask-Id"] = trace.ask_id
+    if trace.netie_provider:
+        headers[netie_provider.NETIE_PROVIDER_HEADER] = trace.netie_provider
     return headers
 
 

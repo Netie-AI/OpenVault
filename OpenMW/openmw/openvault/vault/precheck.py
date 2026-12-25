@@ -10,6 +10,7 @@ from typing import cast
 import httpx
 import structlog
 
+from openmw.openvault.vault import netie_provider
 from openmw.openvault.vault.crypto import VaultCryptoError, VaultSealedError
 from openmw.openvault.vault.free_keys_onboard import (
     CF_MODELS_405_WARN,
@@ -103,12 +104,28 @@ async def probe_key(
     started = time.perf_counter()
     try:
         if record.provider == "anthropic":
+            # NETIE_PROVIDER picks who answers the key check, as it does for
+            # chat: api keeps the stored or default base, mock and claude-cli
+            # go to their loopback stand-in. A bad setting is an error result,
+            # never a silent probe of some other endpoint.
+            try:
+                netie = netie_provider.netie_provider()
+                if netie != "api":
+                    base = netie_provider.provider_base(netie)
+            except netie_provider.NetieProviderError as exc:
+                return PrecheckResult(record.id, "error", None, str(exc))
             url = f"{base}/v1/models"
             headers = {
                 "x-api-key": secret,
-                "anthropic-version": "2023-06-01",
+                "anthropic-version": netie_provider.ANTHROPIC_VERSION,
             }
             resp = await http.get(url, headers=headers)
+            wrong = netie_provider.identity_mismatch(netie, resp.headers)
+            if wrong is not None:
+                latency = (time.perf_counter() - started) * 1000.0
+                return PrecheckResult(
+                    record.id, "error", latency, f"NETIE_PROVIDER={netie}: {wrong}"
+                )
         elif record.provider == "google":
             # Native /v1beta wants x-goog-api-key; OpenAI-compat /v1beta/openai
             # wants Bearer. Prefer the stored/catalog base so both vault shapes work.
