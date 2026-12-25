@@ -232,7 +232,9 @@ def test_default_policy_with_an_anthropic_key_never_dispatches_anthropic(
     assert rec.anthropic_calls == 0, (role, rec.urls)
     if role == "escalate":
         # Accepted, but the shipped policy lists no hops: a named refusal, no call.
-        assert resp.status_code == 502
+        # Nothing was tried, so it is a typed 503, not "all hops failed" (#190).
+        assert resp.status_code == 503
+        assert resp.json()["error"]["type"] == "openvault_role_no_hops"
         assert rec.urls == []
         assert any("opt-in tier is off" in d for d in resp.json()["error"]["details"])
     else:
@@ -320,7 +322,9 @@ def test_opt_in_without_a_vault_key_is_skipped_with_a_named_reason(
 
     resp = _post(_client(vault), rec, {"role": "escalate", "service_id": "cortex"})
 
-    assert resp.status_code == 502
+    # Nothing was tried, so it is a typed 503, not "all hops failed" (#190).
+    assert resp.status_code == 503
+    assert resp.json()["error"]["type"] == "openvault_role_no_hops"
     assert rec.urls == []
     details = resp.json()["error"]["details"]
     assert any(
@@ -467,7 +471,9 @@ def test_a_per_request_cap_below_the_floor_skips_claude_with_a_reason(
 
     resp = _post(_client(vault), rec, {"role": "escalate", "service_id": "cortex"})
 
-    assert resp.status_code == 502
+    # Nothing was tried, so it is a typed 503, not "all hops failed" (#190).
+    assert resp.status_code == 503
+    assert resp.json()["error"]["type"] == "openvault_role_no_hops"
     assert rec.urls == []
     details = resp.json()["error"]["details"]
     assert any("needs at least" in d and "output tokens" in d for d in details), details
@@ -479,7 +485,11 @@ def test_a_per_request_cap_below_the_floor_skips_claude_with_a_reason(
 @pytest.mark.parametrize(
     "extra",
     [
-        {"tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}]},
+        # Plain tools translate since OpenVault#230; a forced choice still does not.
+        {
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+            "tool_choice": "required",
+        },
         {"n": 2},
         {"stream": True},
     ],

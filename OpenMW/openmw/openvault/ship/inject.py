@@ -12,7 +12,7 @@ systemd escaper is for SSH/unit hosts that write ``Environment=`` lines.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -231,6 +231,32 @@ HOST_ENV_LABELS = frozenset(
 )
 
 
+#: The host labels each target's adapter reads. A run decrypts only these, so a
+#: Cloudflare deploy or preflight never opens the FTP password or the VPS key.
+TARGET_HOST_LABELS: dict[str, frozenset[str]] = {
+    "cloudflare_pages": frozenset(
+        {"CLOUDFLARE_API_TOKEN", "CF_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"}
+    ),
+    "netlify": frozenset({"NETLIFY_AUTH_TOKEN", "NETLIFY_SITE_ID"}),
+    "coolify": frozenset({"COOLIFY_URL", "COOLIFY_TOKEN", "COOLIFY_APP_UUID"}),
+    "spaceship_ftp": frozenset(
+        {
+            "SPACESHIP_FTP_HOST",
+            "SPACESHIP_FTP_USER",
+            "SPACESHIP_FTP_PASS",
+            "SPACESHIP_FTP_DIR",
+            "SPACESHIP_PUBLIC_URL",
+            "SPACESHIP_FTP_ENV_DIR",
+        }
+    ),
+    "vps_ssh": frozenset(
+        {"OPENVAULT_VPS_USER", "OPENVAULT_VPS_PORT", "OPENVAULT_VPS_KEY", "OPENVAULT_VPS_REPLICAS"}
+    ),
+}
+if frozenset().union(*TARGET_HOST_LABELS.values()) != HOST_ENV_LABELS:
+    raise RuntimeError("TARGET_HOST_LABELS must cover HOST_ENV_LABELS exactly")
+
+
 def _is_host_credential_row(key: KeyRecord) -> bool:
     """Whether a row may supply a ship host credential.
 
@@ -255,6 +281,7 @@ def vault_host_env(
     vault: KeyVault,
     *,
     on_decrypt: Callable[[str, str], None] | None = None,
+    labels: Collection[str] | None = None,
 ) -> dict[str, str]:
     """Copy host credentials out of the vault by label. Empty when sealed.
 
@@ -270,6 +297,9 @@ def vault_host_env(
     caller owns the secret-audit writer (it lives in app.py), so this module
     takes a callback rather than importing it.
 
+    ``labels`` limits the lookup to those labels (see ``TARGET_HOST_LABELS``);
+    rows outside it are never decrypted.
+
     Values are plaintext for the deploy call only. Callers must scrub them
     from any response and must not call this for a target that never leaves
     the machine. This function does not log them.
@@ -279,6 +309,8 @@ def vault_host_env(
     chosen: dict[str, KeyRecord] = {}
     for key in vault.list_keys():
         if not _is_host_credential_row(key):
+            continue
+        if labels is not None and key.label not in labels:
             continue
         best = chosen.get(key.label)
         if best is None or (key.created_at, key.id) > (best.created_at, best.id):

@@ -272,11 +272,10 @@ Files that would change. All are full tier unless marked.
 | `OpenMW/tests/test_companion_*.py` (new) | Envelope, replay, revoke, expiry, scope, no-secret responses, bad Host/Origin, Funnel or `:5000` Serve refused, reused pairing secret, decide without a human proof | tests |
 
 Gates, per CLAUDE.md full tier order: name the paths and wait for founder
-confirmation (HIGH_RISK). Then PR Bot CLEAR, then Security YES, then PR Bot
-undrafts and squashes with `--match-head-commit`, then R-0003 (Estate Verify)
-and Gating on the merge SHA. A prove-host redeploy needs founder GO. A head
-move voids the CLEAR and Security YES. Phase 1 and phase 2 are separate PRs,
-each through the full order.
+confirmation (HIGH_RISK). Then the full tier rule in AGENTS.md: CI 9/9 on the exact
+head, squash with `--match-head-commit`, CI again on the merge SHA (no second reviewer,
+founder 2026-12-25). A prove-host redeploy needs founder GO. Phase 1 and phase 2 are
+separate PRs, each through the full order.
 
 ## Decision Outcome
 

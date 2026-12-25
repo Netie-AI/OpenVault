@@ -5,10 +5,11 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import os
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 import structlog
@@ -83,8 +84,12 @@ from openmw.openvault.ship.detect import detect_project
 from openmw.openvault.ship.domain_guide import build_domain_guide
 from openmw.openvault.ship.engine import (
     DeployInProgressError,
+    ShipRun,
+    host_adapter,
+    list_deployments,
     load_deployment,
     run_ship_engine,
+    start_ship_engine,
 )
 from openmw.openvault.ship.gate import GateAction, check_gate
 from openmw.openvault.ship.github_auth import (
@@ -96,6 +101,8 @@ from openmw.openvault.ship.github_auth import (
     start_gh_login,
 )
 from openmw.openvault.ship.inject import (
+    HOST_ENV_LABELS,
+    TARGET_HOST_LABELS,
     InjectError,
     ShipEnvRef,
     resolve_ship_env,
@@ -139,11 +146,13 @@ from openmw.openvault.vault.auth import AuthRefusedError, resolve_caller
 from openmw.openvault.vault.budget import configured_ceiling, resolve_requested_budget
 from openmw.openvault.vault.chat_probe import (
     ChatProbeLoop,
+    QuarantineProbeLoop,
     chat_probe_interval_s,
     chat_probe_timeout_s,
 )
 from openmw.openvault.vault.cortex_key import tenant_key_payload
 from openmw.openvault.vault.crypto import Seal, VaultCryptoError, VaultSealedError
+from openmw.openvault.vault.egress import CallerSlot, release_on_collect
 from openmw.openvault.vault.env_ingest import ingest_environment, scan_environment
 from openmw.openvault.vault.fallback import FallbackConfig, FallbackManager
 from openmw.openvault.vault.free_keys_onboard import catalog_base_url, looks_like_site_password_key
@@ -157,6 +166,11 @@ from openmw.openvault.vault.local_hop import (
     downgrade_response_headers,
     output_cap_headers,
     served_response_headers,
+)
+from openmw.openvault.vault.lookup_cache import (
+    CachingApiKeyStore,
+    RoutePolicyCache,
+    lookup_cache_enabled,
 )
 from openmw.openvault.vault.migrate_passwords import (
     migrate_site_password_keys,
@@ -172,7 +186,9 @@ from openmw.openvault.vault.providers import (
 )
 from openmw.openvault.vault.proxy import (
     STRICT_PIN_HEADER,
+    UPSTREAM_STREAM_BROKEN,
     chat_completions,
+    drop_gateway_fields,
     prepare_chat_stream,
     strict_header_on,
 )
@@ -194,14 +210,17 @@ from openmw.openvault.vault.route_packs import (
 )
 from openmw.openvault.vault.route_policy import (
     ALL_ROLES,
+    ASK_BUDGET_FIELD,
     BUDGET_ERROR_TYPE,
     COST_UNKNOWN,
     RoutePolicyError,
     SpendGuard,
     ask_budget_enabled,
+    ask_invalid_body,
     bind_ask,
     empty_stamps,
     load_route_policy,
+    parse_ask_id,
     parse_route_role,
     policy_invalid_body,
     release_escalation,
@@ -577,8 +596,14 @@ def _resolve_ship_inject(
     vault: KeyVault,
     secrets: SecretStore,
     request: Request,
+    audit: bool = True,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve selected vault secrets for FreeBuild execute. Never logs values."""
+    """Resolve selected vault secrets for FreeBuild execute. Never logs values.
+
+    ``audit=False`` skips the success ``ship_inject`` line so a caller that can
+    see what was actually delivered writes it afterwards (/api/ship/engine).
+    A refusal is always audited here.
+    """
     if not raw_secrets:
         return {}, {"count": 0, "names": [], "sources": []}
     try:
@@ -605,15 +630,71 @@ def _resolve_ship_inject(
         )
         raise HTTPException(status_code=exc.status_code, detail=exc.reason) from exc
     summary = result.summary()
-    _audit_custody(
-        "ship_inject",
-        request,
-        count=summary["count"],
-        names=summary["names"],
-        sources=summary["sources"],
-    )
-    log.info("ship_inject", count=summary["count"], names=summary["names"])
+    if audit:
+        _audit_custody(
+            "ship_inject",
+            request,
+            count=summary["count"],
+            names=summary["names"],
+            sources=summary["sources"],
+        )
+        log.info("ship_inject", count=summary["count"], names=summary["names"])
     return result.env, summary
+
+
+def _undeliverable_ship_bindings(target: str, raw_secrets: list[dict[str, str]]) -> list[str]:
+    """Env names bound for ``target`` that its host step would never deliver.
+
+    An app env name needs an adapter that carries env (``delivers_app_env``). A
+    host-credential label must be one this target's adapter reads.
+    """
+    from openmw.openvault.ship.hosts import delivers_app_env
+
+    own_labels = TARGET_HOST_LABELS.get(target, frozenset())
+    carries_env = delivers_app_env(target)
+    out: list[str] = []
+    for item in raw_secrets:
+        name = str(item.get("env_name", "")).strip()
+        if name in HOST_ENV_LABELS:
+            if name not in own_labels:
+                out.append(name)
+        elif not carries_env:
+            out.append(name)
+    return out
+
+
+def _delivered_env_names(payload: Mapping[str, Any]) -> list[str]:
+    """App env names the host step reports as placed on the host."""
+    deployment = payload.get("deployment")
+    steps = deployment.get("steps") if isinstance(deployment, Mapping) else None
+    names: list[str] = []
+    for step in steps if isinstance(steps, list) else []:
+        if isinstance(step, Mapping) and step.get("id") == "host":
+            names.extend(str(n) for n in step.get("env_delivered") or [])
+    return names
+
+
+@dataclass
+class _ShipPrepared:
+    """What a ship request resolved to before the engine runs."""
+
+    ship_env: dict[str, str]
+    request_env: dict[str, str]
+    inject_summary: dict[str, Any]
+    app_names: list[str]
+
+
+def _start_ship_thread(run: ShipRun, target: Callable[[], None]) -> None:
+    """Run a started deploy on its own thread; release its slot if that fails.
+
+    Daemon: a deploy cut short by shutdown reads as ``interrupted`` afterwards.
+    """
+    thread = threading.Thread(target=target, name=f"ship-deploy-{run.deployment_id}", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError:
+        run.abandon()
+        raise
 
 
 def _merge_ship_host_env(
@@ -622,8 +703,14 @@ def _merge_ship_host_env(
     *,
     vault: KeyVault,
     request: Request,
+    source: str | None = None,
 ) -> dict[str, str]:
     """Ship env for the engine: request bindings, then vault host credentials on top.
+
+    The one host-credential resolver: /api/ship/engine, /api/deploy/one-press
+    and /api/ship/preflight all call it, so preflight's "ready" is about the
+    same rows the host step reads. Only ``TARGET_HOST_LABELS[target]`` rows are
+    decrypted. ``source`` tags the audit line when the caller is not a deploy.
 
     Vault host rows are decrypted only for a target that leaves the machine
     (``_mutates_remote_host``). ``local_demo`` and ``aws_guide`` never use a host
@@ -641,15 +728,23 @@ def _merge_ship_host_env(
         return merged
 
     def _audit_host_credential(label: str, key_ref: str) -> None:
+        extra = {"source": source} if source else {}
         _audit_custody(
             "ship_host_credential",
             request,
             target=target,
             label=label,
             key_ref=key_ref,
+            **extra,
         )
 
-    merged.update(vault_host_env(vault, on_decrypt=_audit_host_credential))
+    merged.update(
+        vault_host_env(
+            vault,
+            on_decrypt=_audit_host_credential,
+            labels=TARGET_HOST_LABELS.get(target, frozenset()),
+        )
+    )
     return merged
 
 
@@ -1359,7 +1454,11 @@ def create_app(
     )
     # Who is calling the gateway, and what did it cost them. Both live in the
     # same keys.db as the vault - one backup surface, no second store.
-    state_api_keys = ApiKeyStore()
+    # OPENVAULT_LOOKUP_CACHE=1 or dev mode: verify and policy stay in memory
+    # until they change. Off, both are the uncached store and loader.
+    cache_on = lookup_cache_enabled()
+    state_api_keys = CachingApiKeyStore() if cache_on else ApiKeyStore()
+    policy_cache = RoutePolicyCache() if cache_on else None
     state_usage = UsageStore()
     # Flag on: rebuild seat counters from the ledger. Flag off: no-op, no table.
     reset_counters_at_startup(state_usage.db_path)
@@ -1391,6 +1490,10 @@ def create_app(
     task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
     chat_holder: dict[str, ChatProbeLoop | None] = {"loop": None}
     chat_task_holder: dict[str, asyncio.Task[None] | None] = {"task": None}
+    quarantine_holder: dict[str, QuarantineProbeLoop | asyncio.Task[None] | None] = {
+        "loop": None,
+        "task": None,
+    }
 
     @asynccontextmanager
     async def lifespan(app_: FastAPI) -> AsyncIterator[None]:
@@ -1431,6 +1534,13 @@ def create_app(
                 interval_s=chat_loop.interval_s,
                 timeout_s=chat_loop.timeout_s,
             )
+            # OpenVault#201: a chat-refused key is re-probed on a 15m/1h/6h
+            # ladder, not the 86400s pass. Only a chat 2xx lets it back in.
+            quarantine_loop = QuarantineProbeLoop(
+                state_vault, fallback, timeout_s=chat_probe_timeout_s()
+            )
+            quarantine_holder["loop"] = quarantine_loop
+            quarantine_holder["task"] = asyncio.create_task(quarantine_loop.run_forever())
         log.info(
             "openvault_local_mesh_ready",
             cortex_url=cortex_url,
@@ -1451,6 +1561,14 @@ def create_app(
             chat_task.cancel()
             with suppress(asyncio.CancelledError):
                 await chat_task
+        q_loop = quarantine_holder["loop"]
+        if isinstance(q_loop, QuarantineProbeLoop):
+            q_loop.stop()
+        q_task = quarantine_holder["task"]
+        if isinstance(q_task, asyncio.Task):
+            q_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await q_task
 
     docs_on = dev_docs_enabled()
     app = FastAPI(
@@ -2771,6 +2889,9 @@ def create_app(
                 request=request,
             )
         st = await cortex.status()
+        # Same host-credential resolver as /api/ship/engine and preflight; empty
+        # (and nothing decrypted) for targets that never leave the machine.
+        host_env = _merge_ship_host_env(body.target, {}, vault=state_vault, request=request)
         try:
             # run_ship_engine builds, SSHes and waits on docker for up to 30
             # minutes. Calling it directly from an async def pins the event loop
@@ -2790,6 +2911,7 @@ def create_app(
                 # the adapter whether this machine has to build.
                 run_build=False,
                 prefer_remote_openship=False,
+                ship_env=host_env or None,
             )
         except DeployInProgressError as exc:
             raise HTTPException(
@@ -2801,6 +2923,8 @@ def create_app(
                     "since": exc.since,
                 },
             ) from exc
+        if host_env:
+            engine = scrub_mapping(engine, list(host_env.values()))
         if not engine.get("ok") and engine.get("error"):
             return {**engine, "open_console": body.open_console, "cortex_online": st.online}
 
@@ -2886,186 +3010,32 @@ def create_app(
         return scan_upload_session(session_id)
 
     @app.post("/api/ship/preflight")
-    def ship_preflight(body: ShipPreflightBody) -> dict[str, Any]:
-        """Refuse before build when token/CLI missing — costs a second, not five minutes."""
-        if body.target == "cloudflare_pages":
-            from openmw.openvault.ship.hosts.cloudflare_pages import (
-                CloudflarePagesAdapter,
-                from_vault,
+    def ship_preflight(body: ShipPreflightBody, request: Request) -> dict[str, Any]:
+        """Refuse before build when token/CLI missing — costs a second, not five minutes.
+
+        Credentials come from the engine's own resolver: vault rows by exact
+        host label (audited as ``ship_host_credential`` with source=preflight),
+        then process env. A row the host step would not read cannot make
+        preflight say ready (ov#191).
+        """
+        host = (body.vps_host or "").strip()
+        if body.target == "vps_ssh" and not host:
+            host = os.environ.get("OPENVAULT_VPS_HOST", "").strip()
+        if _mutates_remote_host(body.target):
+            host_env = _merge_ship_host_env(
+                body.target, {}, vault=state_vault, request=request, source="preflight"
             )
-
-            def _secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "cloudflare" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_secret)
-            except Exception:
-                adapter = CloudflarePagesAdapter(
-                    api_token=os.environ.get("CLOUDFLARE_API_TOKEN"),
-                    account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "coolify":
-            from openmw.openvault.ship.hosts.coolify import CoolifyAdapter, from_vault
-
-            def _coolify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "coolify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_coolify_secret)
-            except Exception:
-                adapter = CoolifyAdapter(
-                    base_url=os.environ.get("COOLIFY_URL"),
-                    api_token=os.environ.get("COOLIFY_TOKEN"),
-                    app_uuid=os.environ.get("COOLIFY_APP_UUID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "netlify":
-            from openmw.openvault.ship.hosts.netlify import NetlifyAdapter, from_vault
-
-            def _netlify_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "netlify" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_netlify_secret)
-            except Exception:
-                adapter = NetlifyAdapter(
-                    api_token=os.environ.get("NETLIFY_AUTH_TOKEN"),
-                    site_id=os.environ.get("NETLIFY_SITE_ID"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "spaceship_ftp":
-            from openmw.openvault.ship.hosts.spaceship_ftp import (
-                SpaceshipFtpAdapter,
-                from_vault,
-            )
-
-            def _ss_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "spaceship" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            try:
-                adapter = from_vault(_ss_secret)
-            except Exception:
-                adapter = SpaceshipFtpAdapter(
-                    host=os.environ.get("SPACESHIP_FTP_HOST"),
-                    user=os.environ.get("SPACESHIP_FTP_USER"),
-                    password=os.environ.get("SPACESHIP_FTP_PASS"),
-                    remote_dir=os.environ.get("SPACESHIP_FTP_DIR"),
-                    public_url=os.environ.get("SPACESHIP_PUBLIC_URL"),
-                    env_dir=os.environ.get("SPACESHIP_FTP_ENV_DIR"),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
-        if body.target == "vps_ssh":
-            from openmw.openvault.ship.hosts.vps_ssh import VpsSshAdapter, from_vault
-
-            def _vps_secret(provider: str) -> str | None:
-                for rec in state_vault.list_keys():
-                    if (
-                        rec.enabled
-                        and rec.lifecycle == "active"
-                        and (
-                            rec.provider == provider
-                            or provider in (rec.label or "").lower()
-                            or "vps" in (rec.label or "").lower()
-                        )
-                    ):
-                        return state_vault.get_secret(rec.id)
-                return None
-
-            host = (body.vps_host or "").strip() or os.environ.get("OPENVAULT_VPS_HOST", "")
-            try:
-                adapter = from_vault(_vps_secret, host=host)
-            except Exception:
-                adapter = VpsSshAdapter(
-                    host=host,
-                    user=os.environ.get("OPENVAULT_VPS_USER", "root"),
-                    key_path=os.environ.get("OPENVAULT_VPS_KEY", ""),
-                )
-            pre = adapter.preflight()
-            return {
-                "ok": pre.ready,
-                "ready": pre.ready,
-                "target": body.target,
-                "blocker": pre.blocker,
-                "facts": pre.facts,
-                "real_publish": True,
-            }
+            adapter = host_adapter(body.target, host_env=host_env, vps_host=host)
+            if adapter is not None:
+                pre = adapter.preflight()
+                return {
+                    "ok": pre.ready,
+                    "ready": pre.ready,
+                    "target": body.target,
+                    "blocker": pre.blocker,
+                    "facts": pre.facts,
+                    "real_publish": True,
+                }
         if body.target == "local_demo":
             return {
                 "ok": True,
@@ -3145,9 +3115,28 @@ def create_app(
     def ship_github_branches(owner: str, repo: str) -> dict[str, Any]:
         return list_branches(owner, repo)
 
-    @app.post("/api/ship/engine")
-    def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
-        """Run the ship engine. Gated whenever the target really leaves the machine."""
+    def _prepare_ship_engine(body: ShipEngineBody, request: Request) -> _ShipPrepared:
+        """Refuse, gate, decrypt and merge host credentials. Shared by both routes.
+
+        A binding the target can never deliver is refused before anything is
+        decrypted (ov#191).
+        """
+        undeliverable = _undeliverable_ship_bindings(body.target, body.secrets)
+        if undeliverable:
+            reason = (
+                f"{body.target} cannot deliver {', '.join(undeliverable)}: this target "
+                "does not carry app env (or does not read that host credential). "
+                "Remove these bindings; nothing was decrypted."
+            )
+            log.info("ship_inject_refused", reason=reason, status_code=400)
+            _audit_custody(
+                "ship_inject_refused",
+                request,
+                reason=reason,
+                count=len(body.secrets),
+                names=undeliverable,
+            )
+            raise HTTPException(status_code=400, detail=reason)
         if _mutates_remote_host(body.target):
             _require_leave_gate(
                 state_vault,
@@ -3157,19 +3146,111 @@ def create_app(
                 destination=body.hostname,
                 request=request,
             )
-        ship_env, inject_summary = _resolve_ship_inject(
+        request_env, inject_summary = _resolve_ship_inject(
             body.secrets,
             vault=state_vault,
             secrets=state_secrets,
             request=request,
+            audit=False,
         )
-        request_env = ship_env
         ship_env = _merge_ship_host_env(
             body.target,
             request_env,
             vault=state_vault,
             request=request,
         )
+        return _ShipPrepared(
+            ship_env=ship_env,
+            request_env=request_env,
+            inject_summary=inject_summary,
+            app_names=[n for n in inject_summary["names"] if n not in HOST_ENV_LABELS],
+        )
+
+    def _deploy_in_progress(exc: DeployInProgressError) -> HTTPException:
+        return HTTPException(
+            status_code=409,
+            detail={
+                "message": (
+                    "a deploy for this project is already running; wait for it to "
+                    "finish rather than racing it onto the same host"
+                ),
+                "type": "deploy_in_progress",
+                "project": exc.project_key,
+                "since": exc.since,
+            },
+        )
+
+    def _report_ship_inject(
+        payload_fn: Callable[[], dict[str, Any]],
+        prepared: _ShipPrepared,
+        body: ShipEngineBody,
+        request: Request,
+        *,
+        deployment_id: str = "",
+    ) -> dict[str, Any]:
+        """Run the engine, then report and audit only what the host delivered.
+
+        ``secrets_injected`` and the ``ship_inject`` custody line come from the
+        host step's ``env_delivered``, never from what was resolved. The line is
+        written even when the engine raised: the values were decrypted.
+        """
+        delivered: list[str] = []
+        summary = prepared.inject_summary
+        try:
+            payload = payload_fn()
+            delivered = [n for n in _delivered_env_names(payload) if n in prepared.app_names]
+        finally:
+            if summary.get("count"):
+                extra = {"deployment_id": deployment_id} if deployment_id else {}
+                _audit_custody(
+                    "ship_inject",
+                    request,
+                    target=body.target,
+                    count=len(delivered),
+                    names=delivered,
+                    sources=[s for s in summary["sources"] if s["env_name"] in delivered],
+                    not_delivered=[n for n in prepared.app_names if n not in delivered],
+                    host_credentials=[n for n in summary["names"] if n in HOST_ENV_LABELS],
+                    **extra,
+                )
+                log.info("ship_inject", count=len(delivered), names=delivered)
+        if delivered:
+            payload["secrets_injected"] = {
+                "count": len(delivered),
+                "names": delivered,
+                "sources": [s for s in summary["sources"] if s["env_name"] in delivered],
+            }
+        missing = [n for n in prepared.app_names if n not in delivered]
+        if missing:
+            payload["secrets_not_delivered"] = {
+                "names": missing,
+                "reason": "the host step did not place these on the host; see its detail",
+            }
+        return payload
+
+    def _scrub_ship_payload(payload: dict[str, Any], prepared: _ShipPrepared) -> dict[str, Any]:
+        if prepared.ship_env or prepared.request_env:
+            # Scrub the request bindings too: a binding the vault overrode is
+            # not sent to the host but is still a secret the caller selected.
+            return scrub_mapping(  # type: ignore[no-any-return]
+                payload, [*prepared.ship_env.values(), *prepared.request_env.values()]
+            )
+        return payload
+
+    @app.post("/api/ship/engine")
+    def ship_engine_run(body: ShipEngineBody, request: Request) -> dict[str, Any]:
+        """Run the ship engine and answer when it is done.
+
+        Gated whenever the target really leaves the machine. A long deploy held
+        this request for minutes; the console uses ``/api/ship/engine/start``.
+        """
+        prepared = _prepare_ship_engine(body, request)
+        return _report_ship_inject(
+            lambda: _ship_engine_payload(body, prepared), prepared, body, request
+        )
+
+    def _ship_engine_payload(body: ShipEngineBody, prepared: _ShipPrepared) -> dict[str, Any]:
+        """Run the engine and scrub every selected or vault-held value from its output."""
         try:
             payload = run_ship_engine(
                 target=body.target,
@@ -3181,28 +3262,77 @@ def create_app(
                 monthly_cap_usd=body.monthly_cap_usd,
                 run_build=body.run_build,
                 prefer_remote_openship=body.prefer_remote_openship,
-                ship_env=ship_env or None,
+                ship_env=prepared.ship_env or None,
             )
         except DeployInProgressError as exc:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "message": (
-                        "a deploy for this project is already running; wait for it to "
-                        "finish rather than racing it onto the same host"
-                    ),
-                    "type": "deploy_in_progress",
-                    "project": exc.project_key,
-                    "since": exc.since,
-                },
-            ) from exc
-        if ship_env or request_env:
-            # Scrub the request bindings too: a binding the vault overrode is
-            # not sent to the host but is still a secret the caller selected.
-            payload = scrub_mapping(payload, [*ship_env.values(), *request_env.values()])
-        if inject_summary.get("count"):
-            payload["secrets_injected"] = inject_summary
-        return payload
+            raise _deploy_in_progress(exc) from exc
+        return _scrub_ship_payload(payload, prepared)
+
+    @app.post("/api/ship/engine/start", response_model=None)
+    def ship_engine_start(body: ShipEngineBody, request: Request) -> JSONResponse:
+        """Start the ship engine and answer at once: 202 with the deployment id.
+
+        Same refusal, leave gate, decrypt and custody audit as
+        ``POST /api/ship/engine``. The record exists with status ``running``
+        before this returns; follow it with ``GET /api/ship/engine/{id}/stream``.
+        No request is held for the length of a build, so the console's rewrite
+        proxy (30 s) cannot cut it (ov#191). A second start for the same project
+        is 409 while the first runs.
+        """
+        prepared = _prepare_ship_engine(body, request)
+        try:
+            run = start_ship_engine(
+                target=body.target,
+                project_path=body.project_path,
+                github_url=body.github_url,
+                hostname=body.hostname,
+                vps_host=body.vps_host,
+                cloud_tier=body.cloud_tier,
+                monthly_cap_usd=body.monthly_cap_usd,
+                run_build=body.run_build,
+                prefer_remote_openship=body.prefer_remote_openship,
+                ship_env=prepared.ship_env or None,
+            )
+        except DeployInProgressError as exc:
+            if prepared.inject_summary.get("count"):
+                _report_ship_inject(dict, prepared, body, request)
+            raise _deploy_in_progress(exc) from exc
+        if not run.deployment_id:
+            # Nothing started (monthly bill cap): same answer as the sync route.
+            refused = _report_ship_inject(
+                lambda: _scrub_ship_payload(run.run(), prepared), prepared, body, request
+            )
+            return JSONResponse(status_code=200, content=refused)
+
+        def background() -> None:
+            try:
+                _report_ship_inject(
+                    lambda: _scrub_ship_payload(run.run(), prepared),
+                    prepared,
+                    body,
+                    request,
+                    deployment_id=run.deployment_id,
+                )
+            except Exception:
+                # The record already says failed (ShipRun marks it); keep the
+                # thread's death quiet apart from this line.
+                log.exception("ship_engine_background_failed", deployment_id=run.deployment_id)
+
+        _start_ship_thread(run, background)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "ok": True,
+                "deployment_id": run.deployment_id,
+                "status": "running",
+                "stream": f"/api/ship/engine/{run.deployment_id}/stream",
+            },
+        )
+
+    @app.get("/api/ship/engine")
+    def ship_engine_list(limit: int = Query(20, ge=1, le=100)) -> dict[str, Any]:
+        """Recent deployments, newest first, including any still running."""
+        return {"deployments": list_deployments(limit=limit)}
 
     @app.get("/api/ship/engine/{deployment_id}")
     def ship_engine_get(deployment_id: str) -> dict[str, Any]:
@@ -3217,7 +3347,10 @@ def create_app(
         request: Request,
         last_event_id: int = Query(0, alias="lastEventId"),
     ) -> StreamingResponse:
-        """SSE replay of a saved deployment — contract: apps/web/src/lib/sse/frames.ts."""
+        """SSE log of a deployment — contract: apps/web/src/lib/sse/frames.ts.
+
+        Replays what is recorded, then follows a running deploy until it ends.
+        """
         from openmw.openvault.ship.stream import stream_deployment
 
         header_last = 0
@@ -3838,17 +3971,38 @@ def create_app(
         request: Request, since: float | None = None, limit: int = 500
     ) -> dict[str, Any]:
         """USD per ask (COST-ROUTER-01). A key holder sees only its own asks."""
+        scoped = _ask_ledger_scope(request)
+        start = since if since is not None else time.time() - 86_400.0
+        return {"ok": True, **state_usage.ask_summary(since=start, service_id=scoped, limit=limit)}
+
+    @app.get("/api/usage/asks/{ask_id}", response_model=None)
+    def usage_ask_hops(
+        request: Request, ask_id: str, service_id: str | None = None, limit: int = 1000
+    ) -> dict[str, Any] | JSONResponse:
+        """One ledger row per hop of an ask: role, tier, model, tokens, USD (#195).
+
+        A key holder sees only its own hops. Loopback may name ``service_id``.
+        """
+        scoped = _ask_ledger_scope(request)
+        try:
+            ask = parse_ask_id(ask_id)
+        except ValueError:
+            ask = None
+        if ask is None:
+            return JSONResponse(status_code=422, content=ask_invalid_body("ask_id"))
+        if scoped is None:
+            scoped = (service_id or "").strip() or None
+        return {"ok": True, **state_usage.ask_hops(ask_id=ask, service_id=scoped, limit=limit)}
+
+    def _ask_ledger_scope(request: Request) -> str | None:
+        """The issued key's id, or None for a loopback operator (else 403)."""
         caller = None
         with suppress(AuthRefusedError):
             caller = resolve_caller(request, api_keys=state_api_keys)
-        scoped: str | None
         if caller is not None and caller.api_key_id:
-            scoped = caller.api_key_id
-        else:
-            _require_loopback(request, "read the ask ledger")
-            scoped = None
-        start = since if since is not None else time.time() - 86_400.0
-        return {"ok": True, **state_usage.ask_summary(since=start, service_id=scoped, limit=limit)}
+            return caller.api_key_id
+        _require_loopback(request, "read the ask ledger")
+        return None
 
     @app.get("/api/usage")
     def usage_events(
@@ -3924,6 +4078,17 @@ def create_app(
 
     @app.post("/v1/chat/completions", response_model=None)
     async def v1_chat(body: ChatBody, request: Request) -> JSONResponse | StreamingResponse:
+        # OpenVault#201 slice B: the caller's in-flight slot is freed on every
+        # exit here, unless a stream took it (then the stream frees it).
+        slot = CallerSlot()
+        try:
+            return await _v1_chat_admitted(body, request, slot)
+        finally:
+            slot.release_unless_handed()
+
+    async def _v1_chat_admitted(
+        body: ChatBody, request: Request, slot: CallerSlot
+    ) -> JSONResponse | StreamingResponse:
         try:
             caller = resolve_caller(request, api_keys=state_api_keys)
         except AuthRefusedError as refusal:
@@ -3974,7 +4139,7 @@ def create_app(
             )
 
         try:
-            policy = load_route_policy()
+            policy = policy_cache.load() if policy_cache is not None else load_route_policy()
         except RoutePolicyError as exc:
             # Fail closed: a cap file nobody can read is not "no caps".
             log.warning("route_policy_invalid", error=str(exc))
@@ -4005,6 +4170,7 @@ def create_app(
         ) -> None:
             """One ledger row per request. Never fails the request it describes."""
             keep_hold = False
+            written = False
             try:
                 state_usage.record(
                     UsageEvent(
@@ -4051,6 +4217,7 @@ def create_app(
                         cache_write_tokens=cache_write_tokens,
                     )
                 )
+                written = True
             except Exception as exc:  # pragma: no cover - ledger must not 500 a good call
                 # A served paid hop whose row is lost has only its hold left to
                 # count against the caps. Keep it for this process lifetime
@@ -4071,8 +4238,14 @@ def create_app(
                 # The row now carries this spend; the in-flight hold must go.
                 if not keep_hold:
                     spend.release()
-                if status >= 400 and spend.route_tier == "escalated" and spend.ask is not None:
-                    # Nothing served: the one escalation for this ask stays unused.
+                if (
+                    (status >= 400 or written)
+                    and spend.route_tier == "escalated"
+                    and spend.ask is not None
+                ):
+                    # Nothing served: the one escalation for this ask stays
+                    # unused. Served and written: the ledger row counts it, so
+                    # process memory holds only escalations still in flight.
                     release_escalation(spend.caller_id, spend.ask.ask_id, spend.route_role)
 
         def _stamped(
@@ -4111,7 +4284,12 @@ def create_app(
             return JSONResponse(status_code=422, content=role_conflict_body(flag))
         if ask_budget_enabled():
             # COST-ROUTER-01: per-ask budget and one retry_heavier per ask.
-            ask_refusal = bind_ask(request.headers, spend, state_usage)
+            ask_refusal = bind_ask(
+                request.headers,
+                spend,
+                state_usage,
+                body_budget=(body.model_extra or {}).get(ASK_BUDGET_FIELD),
+            )
             if ask_refusal is not None:
                 ask_status, ask_body = ask_refusal
                 trace.error_type = str(ask_body["error"]["type"])
@@ -4123,8 +4301,8 @@ def create_app(
             trace.ask_id = spend.ask.ask_id if spend.ask is not None else ""
 
         payload = body.model_dump(exclude_none=True)
-        payload.pop("role", None)
-        payload.pop("service_id", None)
+        # local_only and strict stay for the walk, which reads and then drops them.
+        drop_gateway_fields(payload, keep_flags=True, ask_fields=ask_budget_enabled())
         requested_out, _present, _invalid = resolve_requested_budget(payload)
         token_block = spend.check_request_tokens(requested_out)
         if token_block is not None:
@@ -4141,6 +4319,29 @@ def create_app(
         for ceiling in (configured_ceiling(), spend.max_tokens_cap):
             if ceiling is not None:
                 max_tokens = min(max_tokens, ceiling)
+        if not slot.enter(limiter, identity, tier):
+            # Fair share: this caller already has max_in_flight open. Other
+            # callers are not touched, and no token budget was taken.
+            trace.error_type = "rate_limited"
+            _record_usage(
+                status=429,
+                total_tokens=0,
+                estimated=False,
+                stream=bool(body.stream),
+                limited_by="in_flight",
+            )
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "error": {
+                        "message": "too many concurrent requests for this caller; retry later",
+                        "type": "rate_limited",
+                        "limited_by": "in_flight",
+                    },
+                    **empty_stamps(),
+                },
+                headers={**limiter.headers_for(identity, tier=tier), "Retry-After": "1"},
+            )
         decision = limiter.reserve(
             identity, tier=tier, prompt_tokens=prompt_tokens, max_tokens=max_tokens
         )
@@ -4189,61 +4390,74 @@ def create_app(
                     headers=_chat_result_headers(limiter.headers_for(identity, tier=tier), trace),
                 )
 
-            # Only settle from real usage when the client asked for it. Otherwise
-            # keep the reservation (never invent / under-charge silently). A paid
-            # hop that holds a reservation was sent include_usage by the proxy, so
+            # The caller's rate bucket settles from real usage only when the
+            # client asked for it; otherwise it keeps the reservation. A paid hop
+            # that holds a reservation was sent include_usage by the proxy, so
             # its frame is read whether or not the client asked.
             so = payload.get("stream_options")
             want_usage = (isinstance(so, dict) and bool(so.get("include_usage"))) or spend.holding
 
+            release_caller = slot.hand_off()
+
             async def _stream() -> Any:
                 # TestClient/ASGI can run generator cleanup more than once; settle
                 # must be once-only or refunds stack and spent drops to ~0.
-                actual = decision.reserved_tokens
-                capture = SseUsageCapture() if want_usage else None
+                # The capture always runs (OpenVault#190): the ledger row feeds
+                # the provider's daily quota, and a usage frame the upstream sent
+                # on its own (Groq's x_groq, OpenRouter) is what was really used.
+                capture = SseUsageCapture()
                 settled = False
 
                 def _settle_once() -> None:
-                    nonlocal settled, actual
+                    nonlocal settled
                     if settled:
                         return
                     settled = True
-                    measured = False
-                    if capture is not None:
-                        capture.finish()
-                        if capture.total_tokens is not None:
-                            actual = capture.total_tokens
-                            measured = True
+                    capture.finish()
+                    measured = capture.total_tokens
                     limiter.settle(
                         identity,
                         tier=tier,
                         reserved_tokens=decision.reserved_tokens,
-                        actual_tokens=actual,
+                        actual_tokens=(
+                            measured
+                            if want_usage and measured is not None
+                            else decision.reserved_tokens
+                        ),
                         reservation_id=decision.reservation_id,
                     )
-                    # A stream without include_usage gives no usage frame. The
-                    # row is the reservation, flagged — never a number we made up.
+                    # No usage frame at all: the row is the reservation, flagged,
+                    # never a number we made up. A body that broke mid-way is a
+                    # failed row (502), still billed at the reserved worst case.
+                    broken = trace.error_type == UPSTREAM_STREAM_BROKEN
                     _record_usage(
-                        status=status,
-                        total_tokens=actual,
-                        estimated=not measured,
+                        status=502 if broken else status,
+                        total_tokens=decision.reserved_tokens if measured is None else measured,
+                        estimated=measured is None,
                         stream=True,
-                        prompt_tokens_in=(capture.prompt_tokens or 0) if capture else 0,
-                        completion_tokens_in=(capture.completion_tokens or 0) if capture else 0,
-                        tokens_in=capture.prompt_tokens if capture else None,
-                        tokens_out=capture.completion_tokens if capture else None,
+                        prompt_tokens_in=capture.prompt_tokens or 0,
+                        completion_tokens_in=capture.completion_tokens or 0,
+                        tokens_in=capture.prompt_tokens,
+                        tokens_out=capture.completion_tokens,
                     )
 
                 try:
                     async for chunk in result:
-                        if capture is not None:
-                            capture.feed(chunk)
+                        capture.feed(chunk)
                         yield chunk
                 finally:
-                    _settle_once()
+                    try:
+                        _settle_once()
+                    finally:
+                        release_caller()
 
+            body_iter = _stream()
+            # A client gone before the first chunk never starts the generator,
+            # so its finally never runs. Collection frees the caller slot; the
+            # proxy's ReleasingStream goes with it and frees the key slot.
+            release_on_collect(body_iter, release_caller)
             return StreamingResponse(
-                _stream(),
+                body_iter,
                 status_code=status,
                 media_type="text/event-stream",
                 headers={
@@ -4393,12 +4607,17 @@ def run_console(
 ) -> None:
     import uvicorn
 
+    from openmw.openvault.dev_mode import dev_mode_requested, open_dev_vault
     from openmw.openvault.vault.system_plane import require_private_bind
 
     if cortex_url is None:
         cortex_url = cortex_base_url()
     host = require_private_bind(host)
+    # OPENVAULT_DEV_MODE=1 only: loopback + no production marker, then a
+    # throwaway vault that starts unsealed. Unset, the vault is the normal one.
+    dev_vault = open_dev_vault(host) if dev_mode_requested() else None
     app = create_app(
+        vault=dev_vault,
         cortex_url=cortex_url,
         mock_health=mock_health,
         precheck_interval_s=precheck_interval_s,

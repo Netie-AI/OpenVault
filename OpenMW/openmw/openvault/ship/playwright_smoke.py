@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -16,6 +15,7 @@ from urllib.parse import urlparse
 import structlog
 
 from openmw.openvault.paths import ensure_home
+from openmw.openvault.ship.proc import run_tree
 
 log = structlog.get_logger()
 
@@ -143,21 +143,22 @@ test('openvault smoke', async ({{ page }}) => {{
             "detail": "playwright CLI / npx not found",
         }
     try:
-        proc = subprocess.run(
-            cmd,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=120.0,
-            cwd=str(workdir),
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        # npx is npx.cmd on Windows; run_tree kills node with it on timeout.
+        proc = run_tree(cmd, timeout_s=120.0, cwd=workdir)
+    except OSError as exc:
         return {"name": "playwright_cli", "status": "fail", "detail": str(exc)}
-    detail = ((proc.stdout or "") + (proc.stderr or "")).strip()[:1500]
+    if proc.timed_out:
+        return {
+            "name": "playwright_cli",
+            "status": "fail",
+            "detail": f"Command {cmd!r} timed out after 120.0 seconds",
+        }
+    # The tail: the failing assertion is at the end of the report.
+    detail = proc.output.strip()[-1500:]
     return {
         "name": "playwright_cli",
-        "status": "pass" if proc.returncode == 0 else "fail",
-        "detail": detail or f"exit={proc.returncode}",
+        "status": "pass" if proc.code == 0 else "fail",
+        "detail": detail or f"exit={proc.code}",
     }
 
 

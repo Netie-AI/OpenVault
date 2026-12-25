@@ -8,7 +8,6 @@ must decline rather than the happy path.
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +17,7 @@ from openmw.openvault.ship.hosts.cloudflare_pages import (
     normalize_project_name,
     parse_wrangler_url,
 )
+from openmw.openvault.ship.proc import TreeResult
 
 
 class TestProjectName:
@@ -120,8 +120,8 @@ class TestDeployRefusals:
             lambda _n: "wrangler",
         )
         monkeypatch.setattr(
-            "openmw.openvault.ship.hosts.cloudflare_pages.subprocess.run",
-            lambda *a, **k: subprocess.CompletedProcess(a, 0, b"Uploaded 3 files\n", b""),
+            "openmw.openvault.ship.hosts.cloudflare_pages.run_tree",
+            lambda *a, **k: TreeResult(0, "Uploaded 3 files\n"),
         )
 
         result = adapter.deploy(out, project="app")
@@ -150,10 +150,8 @@ class TestDeployRefusals:
             lambda _n: "wrangler",
         )
         monkeypatch.setattr(
-            "openmw.openvault.ship.hosts.cloudflare_pages.subprocess.run",
-            lambda *a, **k: subprocess.CompletedProcess(
-                a, 1, b"", b"Authentication error [code: 10000]"
-            ),
+            "openmw.openvault.ship.hosts.cloudflare_pages.run_tree",
+            lambda *a, **k: TreeResult(1, "Authentication error [code: 10000]"),
         )
 
         result = adapter.deploy(out, project="app")
@@ -182,10 +180,8 @@ class TestDeployRefusals:
             lambda _n: "wrangler",
         )
         monkeypatch.setattr(
-            "openmw.openvault.ship.hosts.cloudflare_pages.subprocess.run",
-            lambda *a, **k: subprocess.CompletedProcess(
-                a, 0, b"Success! https://dead-beef.app.pages.dev\n", b""
-            ),
+            "openmw.openvault.ship.hosts.cloudflare_pages.run_tree",
+            lambda *a, **k: TreeResult(0, "Success! https://dead-beef.app.pages.dev\n"),
         )
 
         result = adapter.deploy(out, project="app")
