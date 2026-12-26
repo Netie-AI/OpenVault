@@ -2,6 +2,19 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-24 - DeepSeek's current models, and tool loops that work on them
+
+- `deepseek-flash` is in the catalog, first. A request for it was not in the list,
+  so the walk served `deepseek-v4-pro`, which costs 4.4x (input) and 3.3x (output)
+  as much. `auto` on a DeepSeek key, and any id the list does not know, now also
+  means Flash. A caller that wants Pro names `deepseek-v4-pro`.
+- DeepSeek thinks by default and answers 400 to a `tools` request without earlier
+  `reasoning_content`. A caller that sends `tools` and says nothing about thinking
+  gets `thinking: disabled` on a DeepSeek hop. `thinking`, `reasoning_effort` or
+  `reasoning_content` from the caller is forwarded as sent.
+- When a request for a DeepSeek model walks on to another provider, `thinking` and
+  `reasoning_content` stay behind.
+
 ## 2026-12-14 - COST-ROUTER-01 follow-up: body budget, bounded ask state, per-hop ledger (Refs #195)
 
 All behind `OV_ASK_BUDGET=1`. With the flag off, responses and upstream bodies are byte-identical (pinned by a test).

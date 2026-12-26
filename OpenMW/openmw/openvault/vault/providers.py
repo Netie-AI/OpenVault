@@ -368,12 +368,21 @@ PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
         free_notes="Low-cost coding models; often used as cheap hop",
         needed_by=("cortex", "airgpt"),
         # Legacy deepseek-chat / deepseek-reasoner retired 2026-07-24.
-        # Current ids: https://api-docs.deepseek.com/quick_start/pricing
+        # Current ids, https://api-docs.deepseek.com/quick_start/pricing (read
+        # 2026-12-24): deepseek-flash and deepseek-v4-pro. deepseek-v4-flash is an
+        # old name the API still accepts, served and billed as Flash.
+        # Flash is first on purpose: an id this list does not know falls back to
+        # the first entry, and Pro costs 4.4x (input) and 3.3x (output) as much.
+        # Flash also reads images. It is not listed as a vision hop: sending
+        # pictures to this provider is a separate decision.
         chat_models=(
+            "deepseek-flash",
             "deepseek-v4-pro",
             "deepseek-v4-flash",
         ),
+        # Thinking is on by default for every one of them.
         reasoning_models=(
+            "deepseek-flash",
             "deepseek-v4-pro",
             "deepseek-v4-flash",
         ),

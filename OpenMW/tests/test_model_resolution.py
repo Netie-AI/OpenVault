@@ -64,6 +64,7 @@ def test_uncatalogued_provider_passes_a_concrete_id_through() -> None:
     lists is kept, and any other concrete id falls back to its first model.
     """
     assert resolve_model("openai", "gpt-4o-mini") == "gpt-4o-mini"
+    assert resolve_model("deepseek", "deepseek-flash") == "deepseek-flash"
     assert resolve_model("deepseek", "deepseek-v4-flash") == "deepseek-v4-flash"
     assert resolve_model("deepseek", "any-model", multimodal=True) == "any-model"
     assert resolve_model("github_models", "a-concrete-id") == "a-concrete-id"
