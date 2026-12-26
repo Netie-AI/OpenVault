@@ -15,6 +15,7 @@ withholds it unless asked, and only ``start_grant`` asks.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -33,6 +34,7 @@ TTL_S = 900
 #: A 4-hex-char code is 65536 guesses, and loopback has no rate limit of its
 #: own. Burn the grant after this many wrong ones so the window cannot be walked.
 MAX_CODE_ATTEMPTS = 5
+SCOPES = frozenset({"model", "vault"})
 IssueFn = Callable[[str], tuple[str, str]]
 
 #: Tokens wait here until one poll. Never written to app_grants.json.
@@ -54,6 +56,11 @@ class AppGrant:
     expires_at: float
     api_key_id: str = ""
     attempts: int = 0
+    #: ``model`` asks for an ``ov_`` key (the default, as before). ``vault`` asks to be let
+    #: in as an app that may keep and use secrets; only the signed-in person can say yes.
+    scope: str = "model"
+    #: Hash of the proof that only the asking app holds. The id is no proof: it can be listed.
+    poll_sha256: str = ""
 
     def to_public(self, *, include_code: bool = False) -> dict[str, Any]:
         """Public view. ``include_code`` is for the asking app's own reply only.
@@ -67,6 +74,7 @@ class AppGrant:
             "client_name": self.client_name,
             "label": self.label,
             "status": self.status,
+            "scope": self.scope,
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "approve_url": f"http://127.0.0.1:{web}/grant/{self.grant_id}",
@@ -110,6 +118,8 @@ def _row(raw: dict[str, Any]) -> AppGrant:
         expires_at=float(raw.get("expires_at") or 0.0),
         api_key_id=str(raw.get("api_key_id") or ""),
         attempts=int(raw.get("attempts") or 0),
+        scope=str(raw.get("scope") or "model"),
+        poll_sha256=str(raw.get("poll_sha256") or ""),
     )
 
 
@@ -133,16 +143,19 @@ def _get(grant_id: str) -> AppGrant | None:
     return grant
 
 
-def start_grant(*, client_name: str, label: str = "") -> dict[str, Any]:
+def start_grant(*, client_name: str, label: str = "", scope: str = "model") -> dict[str, Any]:
     name = (client_name or "").strip()
     if not name:
         raise ValueError("client_name is required")
+    if scope not in SCOPES:
+        raise ValueError("scope must be model or vault")
     # The label is what ``api_keys.issue`` will mint on Grant, so it must pass
     # the same rule now. Refusing here (ApiKeyError is a ValueError, so the
     # route answers 400) beats a pending grant the human can never approve.
     # An empty label falls back to the client name, which then has to pass too.
     clean_label = validate_label((label or "").strip() or name)
     now = time.time()
+    poll_secret = secrets.token_urlsafe(32)
     grant = AppGrant(
         grant_id=uuid.uuid4().hex[:12],
         client_name=name[:80],
@@ -151,11 +164,17 @@ def start_grant(*, client_name: str, label: str = "") -> dict[str, Any]:
         status="pending",
         created_at=now,
         expires_at=now + TTL_S,
+        scope=scope,
+        poll_sha256=_hashed(poll_secret),
     )
     _put(grant)
     # The only response that carries the code. The asking app shows it; the
     # human reads it off that screen and types it into OpenVault.
-    return grant.to_public(include_code=True)
+    return {**grant.to_public(include_code=True), "poll_secret": poll_secret}
+
+
+def _hashed(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def public_grant(grant_id: str) -> dict[str, Any] | None:
@@ -199,6 +218,7 @@ def decide_grant(
     approve: bool,
     user_code: str,
     issue: IssueFn,
+    scope: str = "model",
 ) -> dict[str, Any]:
     """Approve or deny a pending grant. Requires the code the asking app holds.
 
@@ -209,6 +229,10 @@ def decide_grant(
     grant = _get(grant_id)
     if grant is None:
         raise KeyError("grant not found")
+    if grant.scope != scope:
+        # Each scope has its own route with its own gate. The loopback route
+        # that hands out model keys must not let an app into the vault.
+        raise GrantRefusedError("this request is answered on another page")
     if grant.status != "pending":
         raise ValueError(f"grant is {grant.status}")
     if grant.expires_at < time.time():
@@ -227,7 +251,8 @@ def decide_grant(
         grant.status = "denied"
         _put(grant)
         return grant.to_public()
-    key_id, token = issue(grant.label)
+    # The vault page lists apps by the name the person just read, not by a key label.
+    key_id, token = issue(grant.client_name if scope == "vault" else grant.label)
     grant.status = "ready"
     grant.api_key_id = key_id
     _READY_TOKENS[grant.grant_id] = token
@@ -235,11 +260,20 @@ def decide_grant(
     return grant.to_public()
 
 
-def poll_grant(grant_id: str) -> dict[str, Any]:
-    """Return the token at most once. Later polls say delivered, never the secret."""
+def poll_grant(grant_id: str, poll_secret: str = "") -> dict[str, Any]:
+    """Return the token at most once. Later polls say delivered, never the secret.
+
+    A vault grant is collected with the proof its asker was given, so another program that
+    read the id off the list gets nothing and does not use the token up. A ``model`` grant
+    still answers an old client that sends none; one that is sent must be right.
+    """
     grant = _get(grant_id)
     if grant is None:
         return {"status": "missing", "token": None}
+    if (grant.scope == "vault" or poll_secret) and not hmac.compare_digest(
+        _hashed(poll_secret), grant.poll_sha256
+    ):
+        raise GrantRefusedError("only the app that asked can collect this")
     if grant.status == "pending":
         return {"status": "pending", "token": None}
     if grant.status in ("denied", "expired", "delivered"):

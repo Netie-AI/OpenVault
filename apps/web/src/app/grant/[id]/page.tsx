@@ -26,6 +26,8 @@ type GrantView = {
   client_name?: string;
   label?: string;
   status?: string;
+  /** "vault": the app wants to keep and use secrets here. Else it wants a model key. */
+  scope?: string;
   expires_at?: number;
 };
 
@@ -215,7 +217,9 @@ export default function GrantDecidePage() {
     setWrongCode(false);
     try {
       const data = await apiPost<GrantView>(
-        `/api/local/grants/${encodeURIComponent(id)}/decide`,
+        row?.scope === "vault"
+          ? `/api/vault/box/join/${encodeURIComponent(id)}`
+          : `/api/local/grants/${encodeURIComponent(id)}/decide`,
         { approve, user_code: code.trim() },
       );
       setRow(data);
@@ -320,6 +324,12 @@ export default function GrantDecidePage() {
               </span>
             </div>
 
+            {row.scope === "vault" && pending ? (
+              <p className="mt-4 text-sm text-foreground">
+                This app wants to use your vault. It can add keys and sign-ins, and its helpers can use the ones you
+                allow. Of the rest it sees only the names of your AI keys, their last 4 characters and when they were tested, never a key and never a card.
+              </p>
+            ) : null}
             {pending && (
               <div className="mt-6 space-y-2">
                 <Label htmlFor="grant-code">Code shown in the app</Label>

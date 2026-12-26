@@ -2,6 +2,25 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-23 - The easy vault, after an independent attack on it (Refs #247)
+
+- A saved password or key is not sent to a changed address, and a test uses the address saved with the key.
+- A vault grant is collected only with the `poll_secret` its asker was given once.
+- Audit line before a secret is tried. Failed adds keep nothing. Parallel replaces leave one live copy.
+- `SecretStore.rotate` refuses a row that was replaced already. Two apps of one name get different names.
+
+## 2026-12-22 - The easy vault: one list, add with a test, who may use it, one use at a time
+
+- `/vault` is one list with one Add button: choose a service, paste, tested, last 4, who may use it,
+  last used, replace, take away. The former page is `/vault/all` (All details), unchanged.
+- An app on this machine can be let in with its own `ovc_` token (`scope: "vault"` on
+  `POST /api/local/grants`, answered with the admin token on `/api/vault/box/join/<id>`). It uses
+  `/api/consumer/*`: list, add, test, allow, and a release that works once and is logged first.
+- New secret kind `service` (several fields sealed as one). Never revealed; `GET /api/secrets/{id}/reveal` is 409.
+- `PATCH /api/keys/{id}` with a new secret now clears the old duplicate fingerprint.
+- Reveal gate, admin token, HTTP guard, loopback bind, caps, prices and routing order are unchanged.
+  See `docs/SECRETS_CUSTODY.md` section 7.
+
 ## 2026-12-14 - COST-ROUTER-01 follow-up: body budget, bounded ask state, per-hop ledger (Refs #195)
 
 All behind `OV_ASK_BUDGET=1`. With the flag off, responses and upstream bodies are byte-identical (pinned by a test).

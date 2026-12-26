@@ -42,7 +42,8 @@ export const NAV_GROUPS: readonly NavGroup[] = [
     label: "Keys",
     icon: KeyRound,
     pages: [
-      { href: "/vault", label: "Vault", hint: "Your saved keys" },
+      { href: "/vault", label: "Vault", hint: "Keys and sign-ins, and who may use them" },
+      { href: "/vault/all", label: "All details", hint: "Order, import, cards and old keys" },
       { href: "/keys", label: "Add keys", hint: "Add AI keys", also: ["/tool"] },
     ],
   },
