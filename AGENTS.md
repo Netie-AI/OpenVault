@@ -4,7 +4,7 @@ Binding rules for every agent. Current truth: STATUS.md. The full-tier order bel
 
 ## Rules
 
-1. One vault: `E:\OpenVault\.openvault`. No second vault and no second key store.
+1. One vault per device (founder ruling 2026-12-04). Each device, and each subscriber, has its own vault. Vaults are not synced between devices. On one device there is exactly one vault and no second key store. Laptop: `E:\OpenVault\.openvault`. NAS `netie`: `/mnt/cache/netie-apps/svc/openvault/home` (container `netie-openvault`).
 2. HUMAN_STOP: do not bind `:5000` on a public or LAN interface.
 3. Refs only. Agents close nothing. Write `Refs` and the issue. Never Closes, Fixes, or Resolves.
 4. Auth and key paths are full tier. Use the full-tier order below.
