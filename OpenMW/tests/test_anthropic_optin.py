@@ -726,6 +726,52 @@ def test_unmappable_shape_skips_claude_and_the_free_hop_serves(
         assert up.bodies[0]["tools"] == _TOOLS
 
 
+@pytest.mark.parametrize(
+    "choice",
+    ["required", {"type": "function", "function": {"name": "run_sql"}}],
+)
+def test_flag_on_forced_tool_is_served_by_claude_as_asked(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: Any
+) -> None:
+    """OV_CLAUDE_STREAM=1: the shapes above reach Claude as ``auto`` plus a request."""
+    monkeypatch.setenv("OV_CLAUDE_STREAM", "1")
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_claude_tool_use()))
+
+    resp = _post(
+        _client(vault),
+        up,
+        {"role": "sql", "service_id": "dms", "tools": _TOOLS, "tool_choice": choice},
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("anthropic", _MODEL)
+    assert resp.headers["x-ov-tool-choice"] == "asked"
+    assert up.urls == [_ANTHROPIC]
+    assert up.bodies[0]["tool_choice"] == {"type": "auto"}
+    assert up.bodies[0]["messages"][-1]["content"].startswith("hello\n\nUse ")
+    assert resp.json()["choices"][0]["finish_reason"] == "tool_calls"
+
+
+def test_flag_on_n_above_one_still_skips_claude(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OV_CLAUDE_STREAM", "1")
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _sql_claude_first(tmp_path, monkeypatch)
+    up = _Upstream(httpx.Response(200, json=_anthropic_ok()))
+
+    resp = _post(_client(vault), up, {"role": "sql", "service_id": "dms", "n": 2})
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == ("groq", _GROQ_SQL)
+    assert all("anthropic.com" not in url for url in up.urls)
+    assert "x-ov-tool-choice" not in resp.headers
+
+
 def test_unmappable_shape_is_named_in_details_when_the_walk_fails(
     vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

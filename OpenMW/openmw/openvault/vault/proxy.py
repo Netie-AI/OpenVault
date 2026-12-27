@@ -20,6 +20,11 @@ from openmw.openvault.dev_mode import dev_hop_refusal
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
+from openmw.openvault.vault.anthropic_stream import (
+    AnthropicStreamBrokenError,
+    AnthropicStreamTranslator,
+    error_status_for,
+)
 from openmw.openvault.vault.budget import (
     IMAGE_PART_TYPES,
     BudgetDecision,
@@ -172,6 +177,67 @@ async def _anthropic_hop_response(
         if isinstance(retry, int):
             headers["retry-after"] = str(retry)
     return _HopResponse(status, body, headers)
+
+
+def _key_handle(secret: str) -> anthropic_messages.KeyHandle:
+    """A zero-argument key handle for the adapter. The key stays in the closure."""
+
+    def _key() -> str:
+        return secret
+
+    return _key
+
+
+async def _anthropic_first_word(
+    resp: httpx.Response, translator: AnthropicStreamTranslator
+) -> tuple[AsyncIterator[bytes], bytes]:
+    """Read the Messages stream until the caller has something to see.
+
+    Returns the upstream byte iterator (to go on reading from) and the frames
+    translated so far. Stops at the first text piece or tool call, at the end
+    of the answer, or at a failure; the caller of this function judges which.
+    Nothing past the first word is read here, so later words reach the caller
+    as they arrive. On any exception the upstream body is closed.
+    """
+    upstream = resp.aiter_bytes()
+    pending = bytearray()
+    try:
+        while not translator.visible and translator.failure is None:
+            try:
+                chunk = await upstream.__anext__()
+            except StopAsyncIteration:
+                pending += translator.finish()
+                break
+            pending += translator.feed(chunk)
+    except BaseException:
+        await resp.aclose()
+        raise
+    return upstream, bytes(pending)
+
+
+async def _anthropic_frames(
+    upstream: AsyncIterator[bytes], translator: AnthropicStreamTranslator, pending: bytes
+) -> AsyncIterator[bytes]:
+    """The caller's frames: what the first-word read held, then the rest as it comes.
+
+    Raises ``AnthropicStreamBrokenError`` when the upstream fails after frames went
+    out, so the proxy ends the stream with its broken-stream frame.
+    """
+    if pending:
+        yield pending
+    if not translator.completed and translator.failure is None:
+        async for chunk in upstream:
+            out = translator.feed(chunk)
+            if out:
+                yield out
+            if translator.completed or translator.failure is not None:
+                break
+        else:
+            out = translator.finish()
+            if out:
+                yield out
+    if not translator.completed:
+        raise AnthropicStreamBrokenError(translator.failure or "stream_cut")
 
 
 def _is_multimodal(body: dict[str, Any]) -> bool:
@@ -2017,6 +2083,10 @@ async def _chat_completions_pass(
                             work, before_admit, hop_body, decision, cand.provider
                         )
                         trace.note_output_cap(cap)
+                        trace.tool_choice_asked = (
+                            cand.provider == ANTHROPIC
+                            and anthropic_messages.forced_tool_asked(work)
+                        )
                         stamped = _with_output_cap(_stamp_served(completion, cand, model), cap)
                         return status_code, _with_downgrade(
                             trace, spend, stamped, provider=cand.provider, model=model
@@ -2198,7 +2268,7 @@ async def _prepare_chat_stream_pass(
     prompt_estimate = estimate_tokens_for_body(work)
     context_blocked = 0
     considered = 0
-    anthropic_stream_skips = 0
+    anthropic_stream_skips: list[tuple[int, dict[str, Any]]] = []
     local_fail_reason = REASON_UNREACHABLE
     tally = _LadderTally()
     client = httpx.AsyncClient(timeout=timeout_s)
@@ -2288,12 +2358,18 @@ async def _prepare_chat_stream_pass(
                 errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                 continue
             if cand.provider == ANTHROPIC:
-                # The Messages adapter has no SSE translation. Say so and keep
-                # walking, before any hold or key use. A walk that can only offer
-                # this hop returns 400.
-                errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
-                anthropic_stream_skips += 1
-                continue
+                # Flag off: no SSE translation, today's skip. Flag on: only a shape
+                # the adapter cannot map (n > 1, ...) skips. Either way before any
+                # hold or key use, and a walk that can only offer this hop is a 400.
+                stream_refused = anthropic_messages.stream_refusal_for(payload)
+                if stream_refused is not None:
+                    reason = stream_refused[1]["error"]["message"]
+                    if reason == _ANTHROPIC_STREAM_UNSUPPORTED:
+                        errors.append(f"{cand.label}: {_ANTHROPIC_STREAM_UNSUPPORTED}")
+                    else:
+                        errors.append(f"{cand.label}: unsupported ({reason})")
+                    anthropic_stream_skips.append(stream_refused)
+                    continue
 
             limited = 0
             already_parked = 0
@@ -2354,12 +2430,37 @@ async def _prepare_chat_stream_pass(
                 sent_any = True
                 _remember_key_use(cand)
                 started = time.perf_counter()
+                translator: AnthropicStreamTranslator | None = None
+                anthropic_upstream: AsyncIterator[bytes] | None = None
+                first_frames = b""
                 try:
-                    req = client.build_request("POST", url, headers=headers, json=hop_payload)
+                    if cand.provider == ANTHROPIC:
+                        # The adapter's fixed URL: the key never goes to a stored base_url.
+                        req = anthropic_messages.stream_request(
+                            client,
+                            _key_handle(secret),
+                            hop_payload,
+                            default_model=model,
+                            trace=trace,
+                        )
+                    else:
+                        req = client.build_request("POST", url, headers=headers, json=hop_payload)
                     if gate is not None:
                         # The window counts arrivals: stamp at hand-off, not at admit.
                         gate.sending(cand.key_id)
                     resp = await client.send(req, stream=True)
+                    if cand.provider == ANTHROPIC and resp.status_code < 400:
+                        # Before the first word a failure still walks on, so read
+                        # up to it here. Only that far: the rest streams as it comes.
+                        options = hop_payload.get("stream_options")
+                        translator = AnthropicStreamTranslator(
+                            model=model,
+                            include_usage=isinstance(options, dict)
+                            and options.get("include_usage") is True,
+                        )
+                        anthropic_upstream, first_frames = await _anthropic_first_word(
+                            resp, translator
+                        )
                 except httpx.TimeoutException:
                     outcome = classify_attempt(None, "timeout")
                     _ledger_attempt(
@@ -2395,17 +2496,57 @@ async def _prepare_chat_stream_pass(
                     leave_hop = True
                     break
 
+                fail: tuple[int, str, dict[str, str]] | None = None
                 if resp.status_code >= 400:
                     err_bytes = await resp.aread()
                     await resp.aclose()
+                    fail = (
+                        resp.status_code,
+                        err_bytes.decode("utf-8", errors="replace"),
+                        dict(resp.headers),
+                    )
+                    if cand.provider == ANTHROPIC:
+                        # Same status mapping as the answer not streamed (529 -> 503).
+                        mapped, mapped_body = anthropic_messages.map_error(
+                            fail[0], fail[1], resp.headers
+                        )
+                        fail = (mapped, json.dumps(mapped_body), fail[2])
+                elif translator is not None and not translator.visible:
+                    # The stream failed before the caller saw a word: a hop failure.
+                    await resp.aclose()
+                    if translator.error_event:
+                        kind = translator.failure or "api_error"
+                        mapped, mapped_body = anthropic_messages.map_error(
+                            error_status_for(kind),
+                            f"anthropic stream error event: {kind}",
+                            resp.headers,
+                        )
+                        fail = (mapped, json.dumps(mapped_body), dict(resp.headers))
+                    else:
+                        # Cut or unreadable before any word: like a transport error.
+                        outcome = classify_attempt(None, "stream_broken")
+                        _ledger_attempt(
+                            vault,
+                            request_id=request_id,
+                            key_id=cand.key_id,
+                            model=model,
+                            status="stream_broken",
+                            started=started,
+                            reason="upstream_stream_broken",
+                        )
+                        _apply_candidate_outcome(vault, fallback, cand, outcome, "stream_broken")
+                        errors.append(f"{cand.label}: stream ended before the first word")
+                        leave_hop = True
+                        break
+                if fail is not None:
+                    fail_status, body_text, fail_headers = fail
                     # Classification only. The park row keeps a scrubbed message,
                     # never the request or the response body. hop_attempts stores
                     # the status and the short reason code.
-                    body_text = err_bytes.decode("utf-8", errors="replace")
                     outcome = classify_attempt(
-                        resp.status_code,
+                        fail_status,
                         body_text,
-                        headers=dict(resp.headers),
+                        headers=fail_headers,
                         gateway_fields=_gateway_written_fields(payload, hop_payload),
                     )
                     _ledger_attempt(
@@ -2413,14 +2554,14 @@ async def _prepare_chat_stream_pass(
                         request_id=request_id,
                         key_id=cand.key_id,
                         model=model,
-                        status=str(resp.status_code),
+                        status=str(fail_status),
                         started=started,
                         reason=outcome.reason or "",
                     )
-                    err = f"HTTP {resp.status_code}"
-                    if gate is not None and resp.status_code == 429 and not cand.served_local:
-                        gate.note_upstream_429(cand.key_id, dict(resp.headers))
-                    snippet = provider_error_text(body_text, status=resp.status_code)
+                    err = f"HTTP {fail_status}"
+                    if gate is not None and fail_status == 429 and not cand.served_local:
+                        gate.note_upstream_429(cand.key_id, fail_headers)
+                    snippet = provider_error_text(body_text, status=fail_status)
                     step = _on_model_outcome(
                         vault, fallback, cand, outcome, err, model, error_text=snippet
                     )
@@ -2492,7 +2633,13 @@ async def _prepare_chat_stream_pass(
                     payload, before_admit, hop_payload, decision, served_provider
                 )
                 trace.note_output_cap(cap)
+                trace.tool_choice_asked = (
+                    served_provider == ANTHROPIC and anthropic_messages.forced_tool_asked(payload)
+                )
                 stamp = _sse_stamp(spend, served_provider, served_model, downgrade, cap)
+                source: AsyncIterator[bytes] | None = None
+                if translator is not None and anthropic_upstream is not None:
+                    source = _anthropic_frames(anthropic_upstream, translator, first_frames)
 
                 async def _byte_iter(
                     response: httpx.Response = resp,
@@ -2504,12 +2651,16 @@ async def _prepare_chat_stream_pass(
                     ok: AttemptOutcome = outcome,
                     hop_started: float = started,
                     hold: _ProbeHold | None = probe,
+                    frames: AsyncIterator[bytes] | None = source,
                 ) -> AsyncIterator[bytes]:
                     # The probe slot travels with the body: its verdict comes at
                     # the end, and a client gone mid-body gives the slot back.
+                    # ``frames`` is the Anthropic translation; every other hop is
+                    # already OpenAI SSE and streams as sent.
                     try:
                         try:
-                            async for chunk in response.aiter_bytes():
+                            upstream = frames if frames is not None else response.aiter_bytes()
+                            async for chunk in upstream:
                                 if chunk:
                                     yield inject_served_into_sse_chunk(
                                         chunk,
@@ -2518,7 +2669,7 @@ async def _prepare_chat_stream_pass(
                                         served_local=inj_local,
                                         stamp=inj_stamp,
                                     )
-                        except (httpx.HTTPError, OSError):
+                        except (httpx.HTTPError, OSError, AnthropicStreamBrokenError):
                             _note_stream_broken(
                                 vault,
                                 fallback,
@@ -2603,16 +2754,11 @@ async def _prepare_chat_stream_pass(
         trace.error_type = "openvault_context_length_exceeded"
         return _context_refusal(errors)
 
-    if anthropic_stream_skips and considered == anthropic_stream_skips:
+    if anthropic_stream_skips and considered == len(anthropic_stream_skips):
         trace.error_type = "openvault_anthropic_unsupported"
-        return 400, {
-            "error": {
-                "message": _ANTHROPIC_STREAM_UNSUPPORTED,
-                "type": "openvault_anthropic_unsupported",
-                "provider": "anthropic",
-                "details": errors,
-            }
-        }
+        status, refusal = anthropic_stream_skips[0]
+        refusal["error"]["details"] = errors
+        return status, refusal
 
     if spend is not None and spend.blocks:
         return _budget_refusal(trace, spend, errors)

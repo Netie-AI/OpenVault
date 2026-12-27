@@ -222,6 +222,10 @@ class HopTrace:
     output_cap_source: str = ""
     #: Prompt-cache breakpoints past Anthropic's 4 that were dropped, in order.
     cache_breakpoints_dropped: int = 0
+    #: ``OV_CLAUDE_STREAM=1``: the served hop could not be forced to a tool, so
+    #: the forced ``tool_choice`` went out as ``auto`` plus a request in the last
+    #: user turn. Echoed as ``X-OV-Tool-Choice: asked``.
+    tool_choice_asked: bool = False
 
     def note_attempt(self) -> None:
         self.attempts += 1

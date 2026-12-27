@@ -4528,6 +4528,11 @@ def create_app(
                         completion_tokens_in=capture.completion_tokens or 0,
                         tokens_in=capture.prompt_tokens,
                         tokens_out=capture.completion_tokens,
+                        # Cache reads and writes price differently from fresh
+                        # input; the frame's split settles the hold exactly.
+                        input_tokens_uncached=capture.input_tokens_uncached,
+                        cache_read_tokens=capture.cache_read_tokens,
+                        cache_write_tokens=capture.cache_write_tokens,
                     )
 
                 try:
@@ -4683,6 +4688,9 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
         headers["X-OV-Route-Tier"] = trace.route_tier
     if trace.ask_id:
         headers["X-OV-Ask-Id"] = trace.ask_id
+    if trace.tool_choice_asked:
+        # The served hop cannot be forced to a tool: it was asked to use one.
+        headers["X-OV-Tool-Choice"] = "asked"
     return headers
 
 

@@ -321,6 +321,10 @@ class SseUsageCapture:
         self.total_tokens: int | None = None
         self.prompt_tokens: int | None = None
         self.completion_tokens: int | None = None
+        #: The Anthropic split carried by the usage frame. 0 when none was sent.
+        self.input_tokens_uncached = 0
+        self.cache_read_tokens = 0
+        self.cache_write_tokens = 0
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -367,6 +371,16 @@ class SseUsageCapture:
                 if isinstance(prompt, int) and isinstance(completion, int):
                     self.prompt_tokens = prompt
                     self.completion_tokens = completion
+                self.input_tokens_uncached = _count(usage.get("input_tokens_uncached"))
+                self.cache_read_tokens = _count(usage.get("cache_read_input_tokens"))
+                self.cache_write_tokens = _count(usage.get("cache_creation_input_tokens"))
+
+
+def _count(raw: object) -> int:
+    """A non-negative token count, or 0 when the field is absent or not a number."""
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return 0
+    return max(0, raw)
 
 
 class TokenBudgetLimiter:
