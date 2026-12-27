@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -9,7 +10,7 @@ import sqlite3
 import time
 import uuid
 import weakref
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -21,6 +22,7 @@ from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
 from openmw.openvault.vault import anthropic_messages
 from openmw.openvault.vault.anthropic_stream import (
+    FAILURE_INTERNAL,
     AnthropicStreamBrokenError,
     AnthropicStreamTranslator,
     error_status_for,
@@ -215,27 +217,160 @@ async def _anthropic_first_word(
     return upstream, bytes(pending)
 
 
+#: The total time a plain (not streamed) chat request may take: the default
+#: ``timeout_s`` of ``chat_completions``. A streamed Claude hop gets the same
+#: total before its first word; httpx's own timeout is per read, so pings alone
+#: kept a hop waiting with no end (OpenVault#230).
+_PLAIN_CHAT_TIMEOUT_S = 60.0
+#: How often, before the first word, the walk checks that the caller is still there.
+_CALLER_POLL_S = 0.25
+#: ``error_type`` of a Claude stream hop given up on before its first word.
+FIRST_WORD_TIMEOUT = "openvault_first_word_timeout"
+CALLER_GONE = "openvault_caller_gone"
+#: ``error_type`` of a hop row when the walk itself raised with the hop open.
+STREAM_GATEWAY_ERROR = "openvault_stream_gateway_error"
+#: Not a standard status: the caller closed the connection before an answer.
+_CALLER_GONE_STATUS = 499
+
+#: ``await caller_gone()`` is True once the caller has closed the connection.
+CallerGone = Callable[[], Awaitable[bool]]
+
+
+async def _until_caller_gone(caller_gone: CallerGone) -> None:
+    """Return once the caller is gone. A check that cannot run never returns."""
+    try:
+        while not await caller_gone():
+            await asyncio.sleep(_CALLER_POLL_S)
+    except Exception as exc:
+        log.warning("openvault_caller_check_failed", error_type=type(exc).__name__)
+        await asyncio.Event().wait()
+
+
+async def _anthropic_open(
+    client: httpx.AsyncClient,
+    req: httpx.Request,
+    translator: AnthropicStreamTranslator,
+    *,
+    deadline_s: float,
+    caller_gone: CallerGone | None,
+) -> tuple[httpx.Response | None, AsyncIterator[bytes] | None, bytes, str]:
+    """Send the Messages request and read up to the first word, in ``deadline_s`` total.
+
+    Returns ``(resp, upstream, frames, stop)``. ``stop`` is "" when the read
+    ended by itself; an HTTP error status then comes back unread, with no
+    ``upstream``. ``stop`` is ``FIRST_WORD_TIMEOUT`` when the time ran out and
+    ``CALLER_GONE`` when the caller left first: the read is cancelled, the
+    upstream body closed, and ``resp`` is None. Transport errors raise as before.
+    """
+
+    async def _read() -> tuple[httpx.Response, AsyncIterator[bytes] | None, bytes]:
+        resp = await client.send(req, stream=True)
+        if resp.status_code >= 400:
+            return resp, None, b""
+        upstream, frames = await _anthropic_first_word(resp, translator)
+        return resp, upstream, frames
+
+    read = asyncio.ensure_future(_read())
+    watch = (
+        asyncio.ensure_future(_until_caller_gone(caller_gone)) if caller_gone is not None else None
+    )
+    waiting: set[asyncio.Future[Any]] = {read} if watch is None else {read, watch}
+    try:
+        done, _not_done = await asyncio.wait(
+            waiting, timeout=deadline_s, return_when=asyncio.FIRST_COMPLETED
+        )
+    finally:
+        if watch is not None:
+            watch.cancel()
+        if not read.done():
+            # Cancelling the read closes the upstream body (``_anthropic_first_word``).
+            read.cancel()
+            await asyncio.gather(read, return_exceptions=True)
+    if read in done:
+        resp, upstream, frames = read.result()
+        return resp, upstream, frames, ""
+    stop = CALLER_GONE if watch is not None and watch in done else FIRST_WORD_TIMEOUT
+    return None, None, b"", stop
+
+
+def _caller_gone_body(errors: list[str]) -> dict[str, Any]:
+    """What a walk stopped for a caller gone returns. Nobody reads it; the row does."""
+    error = {
+        "message": "the caller left before the first word",
+        "type": CALLER_GONE,
+        "details": errors,
+    }
+    return {"error": error}
+
+
+#: Raised before the request left: the service did no work for it.
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _charge_stream_hop(
+    spend: SpendGuard | None,
+    cand: ProxyCandidate,
+    model: str,
+    translator: AnthropicStreamTranslator | None,
+    *,
+    status: int,
+    error_type: str,
+) -> None:
+    """Bill a Claude stream hop that failed before its first word, on a row of its own.
+
+    The usage the stream reported in full, else the held worst case flagged
+    estimated. Runs before the walk goes on, whose next hold drops this one.
+    """
+    if spend is None:
+        return
+    hop = spend.charge_failed_hop(
+        provider=cand.provider,
+        model=model,
+        vault_key_id="" if cand.served_local else cand.key_id,
+        status=status,
+        error_type=error_type,
+        usage=translator.final_usage() if translator is not None else None,
+    )
+    if hop is not None:
+        log.info(
+            "openvault_stream_hop_charged",
+            key_ref=cand.key_id[:8],
+            provider=cand.provider,
+            model=model,
+            status=status,
+            error_type=error_type,
+            est_cost_usd=hop.est_cost_usd,
+            estimated=hop.estimated,
+        )
+
+
 async def _anthropic_frames(
     upstream: AsyncIterator[bytes], translator: AnthropicStreamTranslator, pending: bytes
 ) -> AsyncIterator[bytes]:
     """The caller's frames: what the first-word read held, then the rest as it comes.
 
     Raises ``AnthropicStreamBrokenError`` when the upstream fails after frames went
-    out, so the proxy ends the stream with its broken-stream frame.
+    out, so the proxy ends the stream with its broken-stream frame. Any error
+    nobody named here ends it the same way, so the hold is always settled.
     """
     if pending:
         yield pending
-    if not translator.completed and translator.failure is None:
-        async for chunk in upstream:
-            out = translator.feed(chunk)
-            if out:
-                yield out
-            if translator.completed or translator.failure is not None:
-                break
-        else:
-            out = translator.finish()
-            if out:
-                yield out
+    try:
+        if not translator.completed and translator.failure is None:
+            async for chunk in upstream:
+                out = translator.feed(chunk)
+                if out:
+                    yield out
+                if translator.completed or translator.failure is not None:
+                    break
+            else:
+                out = translator.finish()
+                if out:
+                    yield out
+    except (httpx.HTTPError, OSError):
+        raise
+    except Exception as exc:
+        raise AnthropicStreamBrokenError(FAILURE_INTERNAL) from exc
     if not translator.completed:
         raise AnthropicStreamBrokenError(translator.failure or "stream_cut")
 
@@ -1729,7 +1864,7 @@ async def chat_completions(
     fallback: FallbackManager,
     body: dict[str, Any],
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = _PLAIN_CHAT_TIMEOUT_S,
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
@@ -1780,7 +1915,7 @@ async def _chat_completions_pass(
     fallback: FallbackManager,
     body: dict[str, Any],
     *,
-    timeout_s: float = 60.0,
+    timeout_s: float = _PLAIN_CHAT_TIMEOUT_S,
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
@@ -2200,6 +2335,7 @@ async def prepare_chat_stream(
     trace: HopTrace | None = None,
     tenant: str = "",
     spend: SpendGuard | None = None,
+    caller_gone: CallerGone | None = None,
 ) -> tuple[int, dict[str, Any] | AsyncIterator[bytes]]:
     """Open a streaming upstream hop before returning bytes to the client.
 
@@ -2210,12 +2346,22 @@ async def prepare_chat_stream(
     With ``OPENVAULT_EGRESS_PACE=1`` the served key's slot travels with the
     iterator and is freed at stream end, on a client disconnect, on
     ``CancelledError``, or when an unread stream is collected (OpenVault#201).
+
+    ``caller_gone`` is checked while a Claude hop waits for its first word: a
+    caller gone stops that call, which is billed, and ends the walk (499).
     """
     trace = trace if trace is not None else HopTrace()
     gate = open_gate(spend.policy if spend is not None else None)
     if gate is None:
         return await _prepare_chat_stream_pass(
-            vault, fallback, body, timeout_s=timeout_s, trace=trace, tenant=tenant, spend=spend
+            vault,
+            fallback,
+            body,
+            timeout_s=timeout_s,
+            trace=trace,
+            tenant=tenant,
+            spend=spend,
+            caller_gone=caller_gone,
         )
     while True:
         gate.begin_pass()
@@ -2229,6 +2375,7 @@ async def prepare_chat_stream(
                 tenant=tenant,
                 spend=spend,
                 gate=gate,
+                caller_gone=caller_gone,
             )
         finally:
             gate.release_held()
@@ -2249,6 +2396,7 @@ async def _prepare_chat_stream_pass(
     tenant: str = "",
     spend: SpendGuard | None = None,
     gate: EgressGate | None = None,
+    caller_gone: CallerGone | None = None,
 ) -> tuple[int, dict[str, Any] | AsyncIterator[bytes]]:
     """One streaming walk. ``gate`` is None when egress pacing is off."""
     trace = trace if trace is not None else HopTrace()
@@ -2278,6 +2426,8 @@ async def _prepare_chat_stream_pass(
 
     errors.extend(_role_walk_notes(candidates, spend))
     probe: _ProbeHold | None = None
+    #: A Claude stream hop sent and not yet billed or handed to the body.
+    open_hop: tuple[ProxyCandidate, str, AnthropicStreamTranslator] | None = None
     try:
         for cand, role_models in _walk_plan(candidates, spend):
             # The previous hop is done; an unjudged probe slot goes back now.
@@ -2433,6 +2583,7 @@ async def _prepare_chat_stream_pass(
                 translator: AnthropicStreamTranslator | None = None
                 anthropic_upstream: AsyncIterator[bytes] | None = None
                 first_frames = b""
+                anthropic_stop = ""
                 try:
                     if cand.provider == ANTHROPIC:
                         # The adapter's fixed URL: the key never goes to a stored base_url.
@@ -2443,25 +2594,47 @@ async def _prepare_chat_stream_pass(
                             default_model=model,
                             trace=trace,
                         )
-                    else:
-                        req = client.build_request("POST", url, headers=headers, json=hop_payload)
-                    if gate is not None:
-                        # The window counts arrivals: stamp at hand-off, not at admit.
-                        gate.sending(cand.key_id)
-                    resp = await client.send(req, stream=True)
-                    if cand.provider == ANTHROPIC and resp.status_code < 400:
-                        # Before the first word a failure still walks on, so read
-                        # up to it here. Only that far: the rest streams as it comes.
                         options = hop_payload.get("stream_options")
                         translator = AnthropicStreamTranslator(
                             model=model,
                             include_usage=isinstance(options, dict)
                             and options.get("include_usage") is True,
                         )
-                        anthropic_upstream, first_frames = await _anthropic_first_word(
-                            resp, translator
+                        if gate is not None:
+                            # The window counts arrivals: stamp at hand-off, not at admit.
+                            gate.sending(cand.key_id)
+                        # From here this hop's money is open: each way out bills it
+                        # or hands it to the body. The walk's ``finally`` is the net.
+                        open_hop = (cand, model, translator)
+                        # Before the first word a failure still walks on, so read up
+                        # to it here, within the plain request's total time and only
+                        # while the caller is there. The rest streams as it comes.
+                        (
+                            opened,
+                            anthropic_upstream,
+                            first_frames,
+                            anthropic_stop,
+                        ) = await _anthropic_open(
+                            client,
+                            req,
+                            translator,
+                            deadline_s=_PLAIN_CHAT_TIMEOUT_S,
+                            caller_gone=caller_gone,
                         )
-                except httpx.TimeoutException:
+                        if opened is not None:
+                            resp = opened
+                    else:
+                        req = client.build_request("POST", url, headers=headers, json=hop_payload)
+                        if gate is not None:
+                            # The window counts arrivals: stamp at hand-off, not at admit.
+                            gate.sending(cand.key_id)
+                        resp = await client.send(req, stream=True)
+                except httpx.TimeoutException as exc:
+                    if open_hop is not None and not isinstance(exc, _NOT_SENT_ERRORS):
+                        _charge_stream_hop(
+                            spend, cand, model, translator, status=504, error_type="timeout"
+                        )
+                    open_hop = None
                     outcome = classify_attempt(None, "timeout")
                     _ledger_attempt(
                         vault,
@@ -2479,6 +2652,16 @@ async def _prepare_chat_stream_pass(
                     leave_hop = True
                     break
                 except (httpx.HTTPError, OSError) as exc:
+                    if open_hop is not None and not isinstance(exc, _NOT_SENT_ERRORS):
+                        _charge_stream_hop(
+                            spend,
+                            cand,
+                            model,
+                            translator,
+                            status=502,
+                            error_type=UPSTREAM_STREAM_BROKEN,
+                        )
+                    open_hop = None
                     outcome = classify_attempt(None, str(exc))
                     _ledger_attempt(
                         vault,
@@ -2496,8 +2679,43 @@ async def _prepare_chat_stream_pass(
                     leave_hop = True
                     break
 
+                if anthropic_stop:
+                    # No first word in time, or nobody left to read it. The read was
+                    # cancelled and the upstream closed; the call may still cost.
+                    open_hop = None
+                    gone = anthropic_stop == CALLER_GONE
+                    _charge_stream_hop(
+                        spend,
+                        cand,
+                        model,
+                        translator,
+                        status=_CALLER_GONE_STATUS if gone else 504,
+                        error_type=anthropic_stop,
+                    )
+                    _ledger_attempt(
+                        vault,
+                        request_id=request_id,
+                        key_id=cand.key_id,
+                        model=model,
+                        status="caller_gone" if gone else "timeout",
+                        started=started,
+                        reason="caller_gone" if gone else "first_word_timeout",
+                    )
+                    if gone:
+                        # Not the key's fault: no verdict on it, and no other hop.
+                        trace.error_type = CALLER_GONE
+                        await _close_client()
+                        return _CALLER_GONE_STATUS, _caller_gone_body(errors)
+                    outcome = classify_attempt(None, "timeout")
+                    _apply_candidate_outcome(vault, fallback, cand, outcome, "timeout")
+                    errors.append(f"{cand.label}: no first word in {_PLAIN_CHAT_TIMEOUT_S:g}s")
+                    leave_hop = True
+                    break
+
                 fail: tuple[int, str, dict[str, str]] | None = None
                 if resp.status_code >= 400:
+                    # A plain refusal before any work: nothing to bill.
+                    open_hop = None
                     err_bytes = await resp.aread()
                     await resp.aclose()
                     fail = (
@@ -2514,6 +2732,7 @@ async def _prepare_chat_stream_pass(
                 elif translator is not None and not translator.visible:
                     # The stream failed before the caller saw a word: a hop failure.
                     await resp.aclose()
+                    open_hop = None
                     if translator.error_event:
                         kind = translator.failure or "api_error"
                         mapped, mapped_body = anthropic_messages.map_error(
@@ -2522,7 +2741,26 @@ async def _prepare_chat_stream_pass(
                             resp.headers,
                         )
                         fail = (mapped, json.dumps(mapped_body), dict(resp.headers))
+                        if translator.started:
+                            # Refused after ``message_start``: the work had begun.
+                            # Before it, an error event is a plain refusal, free.
+                            _charge_stream_hop(
+                                spend,
+                                cand,
+                                model,
+                                translator,
+                                status=mapped,
+                                error_type=UPSTREAM_STREAM_BROKEN,
+                            )
                     else:
+                        _charge_stream_hop(
+                            spend,
+                            cand,
+                            model,
+                            translator,
+                            status=502,
+                            error_type=UPSTREAM_STREAM_BROKEN,
+                        )
                         # Cut or unreadable before any word: like a transport error.
                         outcome = classify_attempt(None, "stream_broken")
                         _ledger_attempt(
@@ -2640,6 +2878,8 @@ async def _prepare_chat_stream_pass(
                 source: AsyncIterator[bytes] | None = None
                 if translator is not None and anthropic_upstream is not None:
                     source = _anthropic_frames(anthropic_upstream, translator, first_frames)
+                # Served: the gateway's row for this request bills the hold now.
+                open_hop = None
 
                 async def _byte_iter(
                     response: httpx.Response = resp,
@@ -2740,6 +2980,17 @@ async def _prepare_chat_stream_pass(
     finally:
         # A hop left without a verdict must not keep the only probe slot.
         _release_probe(probe)
+        if open_hop is not None:
+            # A way out nobody planned for, with a Claude call open (an error,
+            # a cancel): bill it here, before the gateway's row drops the hold.
+            _charge_stream_hop(
+                spend,
+                open_hop[0],
+                open_hop[1],
+                open_hop[2],
+                status=500,
+                error_type=STREAM_GATEWAY_ERROR,
+            )
 
     await _close_client()
     if local_only:

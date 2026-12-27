@@ -24,9 +24,10 @@ from openmw.openvault.app import create_app
 from openmw.openvault.route import semaphore
 from openmw.openvault.route.breaker import reset_all_circuit_breakers
 from openmw.openvault.vault import anthropic_messages as am
-from openmw.openvault.vault import egress, route_policy
+from openmw.openvault.vault import egress, proxy, route_policy
 from openmw.openvault.vault.anthropic_stream import (
     FAILURE_CUT,
+    FAILURE_INTERNAL,
     AnthropicStreamTranslator,
 )
 from openmw.openvault.vault.crypto import Seal
@@ -1131,3 +1132,456 @@ def test_forced_tool_served_by_the_free_hop_has_no_asked_header(
     assert "x-ov-tool-choice" not in resp.headers
     # The free hop gets the caller's forced choice untouched.
     assert up.bodies[1]["tool_choice"] == "required"
+
+
+# --- what a broken stream costs (OpenVault#230 review) ------------------------------
+#
+# A Claude hop that fails after the service took the work on is billed on a row
+# of its own: its final usage when the stream reported it, else the held worst
+# case flagged estimated. A plain refusal before any work stays free.
+
+_OUT_BIG = 20_000  # 0.3 USD of output: three such holds fit a 1 USD cap, a fourth does not.
+_HALF_EMOJI = (
+    '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a \\ud83d"}}'
+)
+
+
+def _client(vault: KeyVault, limiter: TokenBudgetLimiter | None = None) -> TestClient:
+    return TestClient(
+        _app(vault, limiter), client=("127.0.0.1", 5555), raise_server_exceptions=False
+    )
+
+
+def _claude_rows() -> list[dict[str, Any]]:
+    return [r for r in UsageStore().events(limit=1000) if r["provider"] == "anthropic"]
+
+
+def _caller_spent() -> float:
+    return UsageStore().spend_usd(service_id="cortex", since=0)
+
+
+def _raw(payload: str) -> bytes:
+    """One SSE event from JSON text written by hand, escapes kept as written."""
+    return b"data: " + payload.encode("ascii") + b"\n\n"
+
+
+def _half_emoji_stream() -> list[bytes]:
+    return [_start(), *_text_block(0)[:1], _raw(_HALF_EMOJI), *_end()]
+
+
+def test_no_final_usage_sends_no_usage_frame() -> None:
+    no_delta_usage = [
+        _start(),
+        *_text_block(0, "words"),
+        _ev("message_delta", delta={"stop_reason": "end_turn"}),
+        _ev("message_stop"),
+    ]
+    tr = AnthropicStreamTranslator(model=_MODEL, include_usage=True, created=1)
+    frames = _frames(tr.feed(b"".join(no_delta_usage)) + tr.finish())
+    assert tr.completed
+    assert tr.final_usage() is None
+    assert not any(isinstance(f, dict) and "usage" in f for f in frames)
+    assert frames[-1] == "[DONE]"
+
+    no_input = AnthropicStreamTranslator(model=_MODEL, include_usage=True, created=1)
+    start = _ev("message_start", message={"id": "msg_x", "type": "message", "content": []})
+    no_input.feed(b"".join([start, *_text_block(0, "w"), *_end()]))
+    assert no_input.completed
+    assert no_input.final_usage() is None, "an output count without the input is not final"
+
+
+def test_lone_surrogate_is_escaped_not_raised() -> None:
+    tr = AnthropicStreamTranslator(model=_MODEL, include_usage=True, created=1)
+    out = tr.feed(b"".join(_half_emoji_stream())) + tr.finish()
+    assert tr.completed, tr.failure
+    assert b"a \\ud83d" in out
+    out.decode("ascii")
+
+
+def _block_delta_raising_on(call: int) -> Callable[..., None]:
+    """The translator's own ``_block_delta``, raising on purpose at call ``call``."""
+    real = AnthropicStreamTranslator._block_delta
+    seen = {"n": 0}
+
+    def block_delta(self: AnthropicStreamTranslator, event: Any, out: list[bytes]) -> None:
+        seen["n"] += 1
+        if seen["n"] == call:
+            raise RuntimeError("raised on purpose")
+        real(self, event, out)
+
+    return block_delta
+
+
+def test_error_inside_translator_never_raises_and_keeps_whole_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(AnthropicStreamTranslator, "_block_delta", _block_delta_raising_on(2))
+    tr = AnthropicStreamTranslator(model=_MODEL, include_usage=True, created=1)
+    out = tr.feed(b"".join(_text_stream("one ", "two")))
+    assert tr.failure == FAILURE_INTERNAL
+    assert not tr.completed
+    assert _assemble(_frames(out))["content"] == "one "
+    assert tr.feed(b"more") == b""
+    assert tr.finish() == b""
+
+
+def test_broken_before_first_word_is_billed_until_the_cap_stops_claude(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch, daily_usd=1.0)
+    up = _Upstream(_cut_before_word)
+    client = _client(vault)
+
+    with _patched(up):
+        for _ in range(12):
+            # Only the cap may stop Claude here, not the key's failure count.
+            reset_all_circuit_breakers()
+            resp = client.post("/v1/chat/completions", json=_body(max_tokens=_OUT_BIG))
+            assert resp.status_code == 200, resp.text
+            assert _served(resp) == "groq"
+            assert _assemble(_frames(resp.content))["content"] == "from the free hop"
+
+    rows = _claude_rows()
+    held = rows[0]["est_cost_usd"]
+    # The hold is the worst case: the prompt estimate plus every output token.
+    assert _OUT_BIG * _OUT_USD / 1_000_000 <= held < 0.31
+    claude_calls = sum(url == _ANTHROPIC for url in up.urls)
+    assert len(rows) == claude_calls == 3, "Claude is not called once the cap is reached"
+    for row in rows:
+        assert row["est_cost_usd"] == held
+        assert row["estimated"] == 1
+        assert row["status"] == 502
+        assert row["error_type"] == "openvault_upstream_stream_broken"
+        assert row["stream"] == 1
+    assert _caller_spent() == pytest.approx(3 * held)
+    assert _caller_spent() <= 1.0 < _caller_spent() + held
+    assert route_policy._PENDING == {}
+    assert _SECRET not in json.dumps(UsageStore().events(limit=1000))
+
+
+class _NoSpendLedger:
+    def spend_usd(
+        self, *, vault_key_id: str | None = None, service_id: str | None = None, since: float
+    ) -> float:
+        return 0.0
+
+    def ask_spend_usd(self, *, service_id: str, ask_id: str) -> float:
+        return 0.0
+
+
+def test_failed_hop_row_not_written_keeps_the_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _policy(tmp_path, monkeypatch, daily_usd=1.0)
+
+    def cannot_write(_hop: route_policy.FailedHop) -> None:
+        raise OSError("ledger unavailable")
+
+    guard = route_policy.SpendGuard(
+        policy=route_policy.load_route_policy(),
+        ledger=_NoSpendLedger(),
+        caller_id="cortex",
+        failed_hop_recorder=cannot_write,
+    )
+    admit = {"provider": "anthropic", "model": _MODEL, "key_id": "", "prompt_tokens": 10}
+    assert guard.admit(**admit, max_output=1000) is None
+    held = guard.held_usd
+    hop = guard.charge_failed_hop(
+        provider="anthropic",
+        model=_MODEL,
+        vault_key_id="",
+        status=502,
+        error_type="openvault_upstream_stream_broken",
+        usage=None,
+    )
+    assert hop is not None and hop.estimated and hop.est_cost_usd == held
+    assert not guard.holding
+    # The next hop's admit and release cannot drop spend that has no row.
+    assert guard.admit(**admit, max_output=1000) is None
+    guard.release()
+    assert sum(route_policy._PENDING.values()) == pytest.approx(held)
+
+
+def test_broken_before_first_word_bills_the_final_usage_it_saw(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch)
+    thinking = {"type": "thinking", "thinking": ""}
+    events = [
+        _start({"input_tokens": 200, "output_tokens": 1}),
+        _ev("content_block_start", index=0, content_block=thinking),
+        _ev("content_block_stop", index=0),
+        _ev("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 70}),
+    ]  # and the body ends there: no message_stop, no word
+    up = _Upstream(lambda: _sse_response(events))
+
+    resp = _post(vault, up, _body())
+
+    assert _served(resp) == "groq"
+    [row] = _claude_rows()
+    assert row["estimated"] == 0
+    assert row["prompt_tokens"] == 200
+    assert row["completion_tokens"] == 70
+    assert round(row["est_cost_usd"], 8) == round((200 * _IN_USD + 70 * _OUT_USD) / 1e6, 8)
+    assert route_policy._PENDING == {}
+
+
+def _refusal(status: int, kind: str) -> Callable[[], httpx.Response]:
+    return lambda: httpx.Response(
+        status, json={"type": "error", "error": {"type": kind, "message": "x"}}
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        _refusal(400, "invalid_request_error"),
+        _refusal(401, "authentication_error"),
+        _refusal(429, "rate_limit_error"),
+        _refusal(529, "overloaded_error"),
+        lambda: _sse_response([_ev("error", error={"type": "overloaded_error", "message": "x"})]),
+    ],
+    ids=["400", "401", "429", "529", "error-event-before-message-start"],
+)
+def test_plain_refusal_before_any_work_costs_nothing(
+    vault: KeyVault,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Callable[[], httpx.Response],
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch)
+    up = _Upstream(answer)
+
+    resp = _post(vault, up, _body())
+
+    # 400 and 401 end the walk as today; the others walk on to the free hop.
+    assert resp.status_code in (200, 400, 401), resp.text
+    if resp.status_code == 200:
+        assert _served(resp) == "groq"
+    assert up.urls[0] == _ANTHROPIC
+    assert _claude_rows() == []
+    assert _caller_spent() == 0
+    assert route_policy._PENDING == {}
+
+
+def test_error_event_after_message_start_is_billed(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch)
+    up = _Upstream(_overloaded_event_stream)
+
+    resp = _post(vault, up, _body())
+
+    assert _served(resp) == "groq"
+    [row] = _claude_rows()
+    assert row["status"] == 503
+    assert row["estimated"] == 1
+    assert row["est_cost_usd"] > 0
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [
+            _start(),
+            *_text_block(0, "done"),
+            _ev("message_delta", delta={"stop_reason": "end_turn"}),
+            _ev("message_stop"),
+        ],
+        [
+            _ev("message_start", message={"id": "msg_n", "type": "message", "content": []}),
+            *_text_block(0, "done"),
+            _ev("message_stop"),
+        ],
+    ],
+    ids=["no-final-usage", "no-usage-at-all"],
+)
+def test_stream_with_no_final_usage_bills_the_hold_as_estimated(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: list[bytes]
+) -> None:
+    _key(vault, "anthropic")
+    _policy(tmp_path, monkeypatch)
+    up = _Upstream(lambda: _sse_response(events))
+
+    resp = _post(vault, up, _body(max_tokens=1000))
+
+    assert resp.status_code == 200, resp.text
+    assert _assemble(_frames(resp.content))["content"] == "done"
+    [row] = _claude_rows()
+    assert row["status"] == 200
+    assert row["estimated"] == 1
+    # The worst case held: at least every output token, never 0 USD.
+    assert row["est_cost_usd"] >= 1000 * _OUT_USD / 1_000_000
+    assert route_policy._PENDING == {}
+
+
+def _feed_raising_on(call: int) -> Callable[..., bytes]:
+    """``feed`` raising where the translator's own guard cannot catch it."""
+    real = AnthropicStreamTranslator.feed
+    seen = {"n": 0}
+
+    def feed(self: AnthropicStreamTranslator, data: bytes) -> bytes:
+        seen["n"] += 1
+        if seen["n"] == call:
+            raise RuntimeError("raised on purpose")
+        return real(self, data)
+
+    return feed
+
+
+def _chunked(events: list[bytes]) -> httpx.Response:
+    async def body() -> AsyncIterator[bytes]:
+        for event in events:
+            yield event
+
+    return _sse_response(body())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "half-emoji",
+        "translator-before-word",
+        "translator-after-word",
+        "unguarded-before-word",
+        "unguarded-after-word",
+    ],
+)
+def test_any_error_in_the_stream_path_frees_everything_and_the_next_request_is_answered(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    key_id = next(r.id for r in vault.list_keys() if r.provider == "anthropic")
+    # A hold is about 0.075 USD (5000 output tokens, above the reasoning floor).
+    # The cap has room for two and a half: a hold left behind by the first
+    # request (billed or not) refuses Claude on the second.
+    _policy(tmp_path, monkeypatch, daily_usd=0.19, pace=True)
+    limiter = TokenBudgetLimiter()
+    client = _client(vault, limiter)
+    first = _half_emoji_stream() if case == "half-emoji" else _text_stream("one ", "two")
+    with monkeypatch.context() as m:
+        if case.startswith("translator"):
+            at = 1 if case == "translator-before-word" else 2
+            m.setattr(AnthropicStreamTranslator, "_block_delta", _block_delta_raising_on(at))
+        elif case.startswith("unguarded"):
+            # One upstream chunk per event: message_start, ping, block start, "one "...
+            at = 3 if case == "unguarded-before-word" else 5
+            m.setattr(AnthropicStreamTranslator, "feed", _feed_raising_on(at))
+        up = _Upstream(lambda: _chunked(first))
+        with _patched(up):
+            resp = client.post("/v1/chat/completions", json=_body(max_tokens=5000))
+
+    frames = _frames(resp.content) if resp.status_code == 200 else []
+    if case == "half-emoji":
+        assert _served(resp) == "anthropic"
+        assert _assemble(frames)["content"] == "a \ud83d"
+        assert frames[-1] == "[DONE]"
+    elif case == "translator-before-word":
+        assert _served(resp) == "groq", "walks on like any break before the first word"
+        assert _claude_rows()[0]["estimated"] == 1, "and the call is billed"
+    elif case == "unguarded-before-word":
+        assert resp.status_code == 500, "an error nobody named still fails the request"
+        assert _claude_rows()[0]["estimated"] == 1, "and the call is billed"
+        assert _claude_rows()[0]["error_type"] == "openvault_stream_gateway_error"
+    else:
+        assert _served(resp) == "anthropic"
+        assert _assemble(frames)["content"] == "one "
+        assert frames[-1]["error"]["type"] == "openvault_upstream_stream_broken"
+        assert _claude_rows()[-1]["status"] == 502
+    assert route_policy._PENDING == {}, "spend hold"
+    assert semaphore.in_flight(key_id) == 0, "key slot"
+    row = UsageStore().events()[-1]
+    assert limiter.in_flight(row["identity"], tier=row["tier"]) == 0, "caller slot"
+
+    reset_all_circuit_breakers()
+    up.anthropic = lambda: _sse_response(_text_stream("fine"))
+    with _patched(up):
+        again = client.post("/v1/chat/completions", json=_body(max_tokens=5000))
+    assert again.status_code == 200, again.text
+    assert _served(again) == "anthropic", again.text
+    assert _assemble(_frames(again.content))["content"] == "fine"
+    assert route_policy._PENDING == {}
+
+
+def test_no_first_word_in_the_plain_time_limit_walks_on_and_is_billed(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    _policy(tmp_path, monkeypatch)
+    monkeypatch.setattr(proxy, "_PLAIN_CHAT_TIMEOUT_S", 0.5)
+    closed: list[bool] = []
+
+    async def pings() -> AsyncIterator[bytes]:
+        # Each ping is well inside httpx's per-read timeout; no word ever comes.
+        try:
+            yield _start()
+            while True:
+                await asyncio.sleep(0.05)
+                yield _ev("ping")
+        finally:
+            closed.append(True)
+
+    up = _Upstream(lambda: _sse_response(pings()))
+
+    resp = _post(vault, up, _body())
+
+    assert resp.status_code == 200, resp.text
+    assert _served(resp) == "groq"
+    assert closed == [True], "the Claude call was stopped"
+    [row] = _claude_rows()
+    assert row["status"] == 504
+    assert row["error_type"] == "openvault_first_word_timeout"
+    assert row["estimated"] == 1
+    assert row["est_cost_usd"] > 0
+    assert route_policy._PENDING == {}
+
+
+def test_caller_gone_before_first_word_stops_claude_and_is_billed(
+    vault: KeyVault, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _key(vault, "anthropic")
+    _key(vault, "groq")
+    key_id = next(r.id for r in vault.list_keys() if r.provider == "anthropic")
+    _policy(tmp_path, monkeypatch, pace=True)
+    limiter = TokenBudgetLimiter()
+    closed: list[bool] = []
+
+    async def thinking() -> AsyncIterator[bytes]:
+        try:
+            yield _start()
+            await asyncio.sleep(30)
+            yield b"".join(_text_block(0, "too late"))
+        finally:
+            closed.append(True)
+
+    up = _Upstream(lambda: _sse_response(thinking()))
+
+    async def script(caller: Any) -> None:
+        while not up.urls:
+            await asyncio.sleep(0.01)
+        caller.leave()
+
+    with _patched(up):
+        _run_caller(_app(vault, limiter), _body(), script)
+
+    assert closed == [True], "the Claude call was stopped"
+    assert up.urls == [_ANTHROPIC], "nobody to answer: no other hop"
+    [row] = _claude_rows()
+    assert row["status"] == 499
+    assert row["error_type"] == "openvault_caller_gone"
+    assert row["estimated"] == 1
+    assert row["est_cost_usd"] > 0
+    assert route_policy._PENDING == {}
+    assert semaphore.in_flight(key_id) == 0
+    last = UsageStore().events()[-1]
+    assert limiter.in_flight(last["identity"], tier=last["tier"]) == 0

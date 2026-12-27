@@ -17,7 +17,9 @@ Frames, in the order an OpenAI-shaped service sends them:
    non-streamed answer: ``max_tokens`` -> ``length``, ``refusal`` ->
    ``content_filter``, ``tool_use`` -> ``tool_calls``), then the usage frame
    when ``include_usage`` was asked (the proxy asks for it whenever a cap holds
-   money), then ``data: [DONE]``.
+   money) and the stream reported its final usage, then ``data: [DONE]``. A
+   stream with no final usage sends no usage frame: the ledger then bills the
+   held worst case, flagged estimated, never a zero it did not measure.
 
 ``ping``, any unknown event type, thinking blocks and their deltas
 (``thinking_delta``, ``signature_delta``) produce nothing: thinking is never
@@ -26,7 +28,10 @@ multi-byte character cut across two upstream chunks is joined before it is
 read.
 
 An ``error`` event, or a stream that ends before ``message_stop``, sets
-``failure``. The translator does not write an error frame of its own: the
+``failure``. So does an error inside the translator itself
+(``FAILURE_INTERNAL``): ``feed`` and ``finish`` never raise, so the proxy's
+failure path, and with it the release of the hold, always runs.
+The translator does not write an error frame of its own: the
 proxy owns the broken-stream frame, and before the first word it walks on to
 the next hop instead.
 """
@@ -83,6 +88,8 @@ def openai_usage(usage: dict[str, Any]) -> dict[str, Any]:
 FAILURE_CUT = "stream_cut"
 #: ``failure`` when a complete event was not readable JSON.
 FAILURE_MALFORMED = "malformed_event"
+#: ``failure`` when the translator itself raised. No stream text is kept.
+FAILURE_INTERNAL = "translator_error"
 
 # Anthropic error event types -> the HTTP status the same error has before the
 # headers (errors doc). ``map_error`` then turns that into what the walk reads.
@@ -110,7 +117,12 @@ def error_status_for(error_type: str) -> int:
 
 
 def _frame(obj: dict[str, Any]) -> bytes:
-    return b"data: " + json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode() + b"\n\n"
+    # ASCII escapes: a lone surrogate (half an emoji) has no UTF-8 encoding.
+    return b"data: " + json.dumps(obj, separators=(",", ":")).encode() + b"\n\n"
+
+
+def _is_count(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 class AnthropicStreamTranslator:
@@ -129,6 +141,9 @@ class AnthropicStreamTranslator:
         self._tools = 0
         self._stop_reason: str | None = None
         self._usage: dict[str, int] = {}
+        #: A ``message_delta`` carried ``output_tokens``: the final output count.
+        self._final_output = False
+        self._started = False
         #: A frame past the role frame went out: a text piece, a tool call, or the end.
         self.visible = False
         #: ``message_stop`` was read and ``[DONE]`` written.
@@ -142,27 +157,40 @@ class AnthropicStreamTranslator:
     # -- input ---------------------------------------------------------------
 
     def feed(self, data: bytes) -> bytes:
-        """Translate what arrived. Returns the OpenAI SSE bytes for it, maybe ``b""``."""
+        """Translate what arrived. Returns the OpenAI SSE bytes for it, maybe ``b""``.
+
+        Never raises: an error inside sets ``failure`` to ``FAILURE_INTERNAL``
+        and returns the whole frames made before it, so ``visible`` stays exact.
+        """
         if self._closed() or not data:
             return b""
         out: list[bytes] = []
-        lines = (self._carry + data).split(b"\n")
-        self._carry = lines.pop()
-        for line in lines:
-            self._line(line, out)
-            if self._closed():
-                break
+        try:
+            lines = (self._carry + data).split(b"\n")
+            self._carry = lines.pop()
+            for line in lines:
+                self._line(line, out)
+                if self._closed():
+                    break
+        except Exception:
+            self._internal_failure()
         return b"".join(out)
 
     def finish(self) -> bytes:
-        """The upstream body ended. Flush a last unterminated event, then judge."""
+        """The upstream body ended. Flush a last unterminated event, then judge.
+
+        Never raises, like ``feed``.
+        """
         out: list[bytes] = []
-        if not self._closed():
-            if self._carry:
-                self._line(self._carry, out)
-                self._carry = b""
-            if self._data and not self._closed():
-                self._dispatch(out, at_eof=True)
+        try:
+            if not self._closed():
+                if self._carry:
+                    self._line(self._carry, out)
+                    self._carry = b""
+                if self._data and not self._closed():
+                    self._dispatch(out, at_eof=True)
+        except Exception:
+            self._internal_failure()
         if not self._closed():
             self.failure = FAILURE_CUT
         return b"".join(out)
@@ -170,6 +198,29 @@ class AnthropicStreamTranslator:
     def usage(self) -> dict[str, Any]:
         """OpenAI-shaped usage from what the stream has reported so far."""
         return openai_usage(self._usage)
+
+    def final_usage(self) -> dict[str, Any] | None:
+        """The usage to bill from, or None when the stream never reported all of it.
+
+        Final means the input count and a ``message_delta`` output count were
+        both read. ``message_start`` carries a start value for ``output_tokens``,
+        not what was generated, so on its own it is not final.
+        """
+        if not self._final_output or "input_tokens" not in self._usage:
+            return None
+        return self.usage()
+
+    @property
+    def started(self) -> bool:
+        """``message_start`` was read: the service took the work on."""
+        return self._started
+
+    def _internal_failure(self) -> None:
+        # The bytes may hold request or answer text: nothing of them is kept.
+        if self.failure is None:
+            self.failure = FAILURE_INTERNAL
+        self._data = []
+        self._carry = b""
 
     def _closed(self) -> bool:
         return self.completed or self.failure is not None
@@ -207,6 +258,7 @@ class AnthropicStreamTranslator:
     def _event(self, event: dict[str, Any], out: list[bytes]) -> None:
         kind = event.get("type")
         if kind == "message_start":
+            self._started = True
             message = event.get("message")
             if isinstance(message, dict):
                 if message.get("id"):
@@ -225,7 +277,10 @@ class AnthropicStreamTranslator:
             delta = event.get("delta")
             if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str):
                 self._stop_reason = delta["stop_reason"]
-            self._take_usage(event.get("usage"))
+            usage = event.get("usage")
+            self._take_usage(usage)
+            if isinstance(usage, dict) and _is_count(usage.get("output_tokens")):
+                self._final_output = True
         elif kind == "message_stop":
             self._stop(out)
         elif kind == "error":
@@ -288,8 +343,9 @@ class AnthropicStreamTranslator:
         self._role(out)
         reason = finish_reason_for(self._stop_reason or "end_turn")
         out.append(_frame(self._chunk([{"index": 0, "delta": {}, "finish_reason": reason}])))
-        if self._include_usage:
-            out.append(_frame({**self._chunk([]), "usage": self.usage()}))
+        final = self.final_usage()
+        if self._include_usage and final is not None:
+            out.append(_frame({**self._chunk([]), "usage": final}))
         out.append(b"data: [DONE]\n\n")
         self.visible = True
         self.completed = True
@@ -300,7 +356,7 @@ class AnthropicStreamTranslator:
         if not isinstance(raw, dict):
             return
         for name, value in raw.items():
-            if isinstance(value, int) and not isinstance(value, bool):
+            if _is_count(value):
                 self._usage[name] = value
 
     def _chunk(self, choices: list[dict[str, Any]]) -> dict[str, Any]:
@@ -331,6 +387,7 @@ class AnthropicStreamTranslator:
 
 __all__ = [
     "FAILURE_CUT",
+    "FAILURE_INTERNAL",
     "FAILURE_MALFORMED",
     "AnthropicStreamBrokenError",
     "AnthropicStreamTranslator",
