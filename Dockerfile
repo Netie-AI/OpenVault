@@ -11,6 +11,10 @@ COPY nvme_sentinel/ nvme_sentinel/
 COPY tests/ tests/
 COPY scripts/ scripts/
 
-RUN uv sync --dev
+RUN uv sync --dev \
+    && useradd --uid 1000 --create-home --home-dir /home/app app \
+    && chown -R 1000:1000 /app
+
+USER 1000
 
 CMD ["uv", "run", "pytest", "-n", "auto", "--cov=nvme_sentinel.hal", "--cov=nvme_sentinel.adapters.mock", "--cov-fail-under=80", "--cov-report=term-missing", "-v", "tests/unit", "tests/integration"]

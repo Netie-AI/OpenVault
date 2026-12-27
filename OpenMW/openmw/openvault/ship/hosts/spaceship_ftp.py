@@ -1,9 +1,14 @@
-"""Spaceship FTP - the host this estate already pays for.
+"""Spaceship publish over explicit FTPS (AUTH TLS + PROT P).
 
 Not a second host. Not Cloudflare invented for netie.ai. The user's machine
-builds; we push static files over the existing FTP account; we return a public
-URL only when (1) publish was explicitly allowed, (2) upload ran, and (3) a
-probe of a *configured* URL succeeded. We never construct ``https://netie.ai``.
+builds; we push static files over the existing Spaceship account; we return a
+public URL only when (1) publish was explicitly allowed, (2) upload ran, and
+(3) a probe of a *configured* URL succeeded. We never construct
+``https://netie.ai``.
+
+Transport is explicit FTPS only. Plain FTP is refused: there is no fallback.
+A dotenv is written only after the data channel is protected (PROT P), and
+only to a distinct non-public dir (see ``public_ftp_env_refused``).
 
 Live overwrite is gated: ``OPENVAULT_SPACESHIP_ALLOW_PUBLISH=1`` must be set.
 Without it, deploy refuses with an empty URL (HT1 stays human).
@@ -14,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import ftplib
 import os
+import ssl
 from collections.abc import Callable, Mapping
 from io import BytesIO
 from pathlib import Path
@@ -133,6 +139,31 @@ def _ftp_disconnect(ftp: ftplib.FTP) -> None:
             ftp.close()
 
 
+def _require_protected_ftps(ftp: ftplib.FTP) -> ftplib.FTP_TLS:
+    """Refuse anything that is not FTP_TLS with a protected data channel."""
+    if type(ftp) is ftplib.FTP:
+        raise OSError("plain FTP is not allowed; FTPS (AUTH TLS + PROT P) is required")
+    if not isinstance(ftp, ftplib.FTP_TLS):
+        raise OSError("FTPS session is required; refusing plaintext upload")
+    if not getattr(ftp, "_prot_p", False):
+        raise OSError("FTPS data channel is not protected (PROT P); refusing plaintext")
+    return ftp
+
+
+def _open_ftps(host: str, user: str, password: str) -> ftplib.FTP_TLS:
+    """Explicit FTPS. Never falls back to ``ftplib.FTP``."""
+    context = ssl.create_default_context()
+    ftp = ftplib.FTP_TLS(context=context)
+    try:
+        ftp.connect(host, timeout=_FTP_TIMEOUT_S)
+        ftp.login(user, password)
+        ftp.prot_p()
+        return _require_protected_ftps(ftp)
+    except Exception:
+        _ftp_disconnect(ftp)
+        raise
+
+
 def _ftp_upload(
     host: str,
     user: str,
@@ -140,12 +171,10 @@ def _ftp_upload(
     remote_dir: str,
     artifact_dir: Path,
 ) -> int:
-    """Upload non-secret files. Returns count. Caller must have allowed publish."""
+    """Upload non-secret files over FTPS. Returns count. Caller must have allowed publish."""
     rels = iter_upload_relpaths(artifact_dir)
-    ftp = ftplib.FTP()
-    ftp.connect(host, timeout=_FTP_TIMEOUT_S)
+    ftp = _open_ftps(host, user, password)
     try:
-        ftp.login(user, password)
         if remote_dir:
             _ensure_remote_dir(ftp, remote_dir)
             ftp.cwd(remote_dir)
@@ -174,17 +203,15 @@ def _ftp_write_env(
     env_dir: str,
     env: Mapping[str, str],
 ) -> None:
-    """STOR a dotenv at env_dir/.env. Caller already checked dest != public dir."""
+    """STOR a dotenv at env_dir/.env over FTPS. Caller already checked dest != public dir."""
     lines: list[str] = []
     for name, value in env.items():
         if "\n" in value or "\r" in value:
-            raise OSError(f"{name}: newline cannot travel in a dotenv on FTP")
+            raise OSError(f"{name}: newline cannot travel in a dotenv on FTPS")
         lines.append(f"{name}={value}")
     payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-    ftp = ftplib.FTP()
-    ftp.connect(host, timeout=_FTP_TIMEOUT_S)
+    ftp = _open_ftps(host, user, password)
     try:
-        ftp.login(user, password)
         if env_dir:
             _ensure_remote_dir(ftp, env_dir)
             ftp.cwd(env_dir)
@@ -212,10 +239,10 @@ def _ensure_remote_dir(ftp: ftplib.FTP, rel: str) -> None:
 
 
 class SpaceshipFtpAdapter:
-    """Publish a built directory over the existing Spaceship FTP account."""
+    """Publish a built directory over the existing Spaceship account (FTPS)."""
 
     id = "spaceship_ftp"
-    name = "Spaceship FTP (existing host)"
+    name = "Spaceship FTPS (existing host)"
     credential_provider = "spaceship"
     needs_local_build = True
     # deploy(env=...) writes a dotenv to a non-public FTP dir (see env_delivered).
@@ -275,6 +302,7 @@ class SpaceshipFtpAdapter:
         facts = {
             "host": self._host,
             "user": self._user,
+            "transport": "ftps",
             "allow_publish": "yes" if self._allow_publish else "no",
         }
         if self._public_url:
@@ -356,7 +384,7 @@ class SpaceshipFtpAdapter:
             return DeployResult(
                 ok=False,
                 url="",
-                detail=f"FTP upload failed: {exc}",
+                detail=f"FTPS upload failed: {exc}",
             )
 
         observed = ""
@@ -369,15 +397,15 @@ class SpaceshipFtpAdapter:
                 ok=False,
                 url="",
                 detail=(
-                    f"Uploaded {count} files to existing Spaceship FTP but no observed "
+                    f"Uploaded {count} files to existing Spaceship FTPS but no observed "
                     "public URL (set SPACESHIP_PUBLIC_URL and only return it after probe). "
                     "Refusing to invent one."
                 ),
                 env_delivered=delivered,
             )
-        detail = f"Uploaded {count} files to existing Spaceship host; observed {observed}"
+        detail = f"Uploaded {count} files to existing Spaceship host over FTPS; observed {observed}"
         if env and not env_note:
-            detail += f"; wrote {len(env)} vault env names to non-public FTP dir"
+            detail += f"; wrote {len(env)} vault env names to non-public FTPS dir"
         elif env_note:
             detail += f"; {env_note}"
         return DeployResult(

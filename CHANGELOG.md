@@ -2,6 +2,18 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-27 - Lockfile floors, Spaceship FTPS, security CI
+
+- Root and Profiler now require Python >=3.11. Both locks pin Pillow >=13.0.0
+  (the 12.3.0 marker for Python <3.11 is gone). CI matrix is 3.11 and 3.12.
+- Root lock floors filelock at 4.2.1 and virtualenv at 21.14.13 (dev).
+- Spaceship publish uses explicit FTPS (AUTH TLS + PROT P) only. Plain FTP
+  is refused; there is no fallback. Adapter id `spaceship_ftp` is unchanged.
+- New workflow `.github/workflows/security.yml`: OSV scan of the three
+  `uv.lock` files fails on high/critical; gitleaks `--redact` with a test-fixture
+  allowlist; Dockerfiles must have a non-root final USER.
+- Dependabot weekly grouped updates, open-PR limit 2 per ecosystem.
+
 ## 2026-12-27 - Service Bearer CRUD for own tenant keys (DMS `/api/keys` 401)
 
 - HttpGuard admits a verified service Bearer (or `X-OpenVault-Admin`) on

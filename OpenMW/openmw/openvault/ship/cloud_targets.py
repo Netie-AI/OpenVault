@@ -121,7 +121,7 @@ TARGET_CARDS: tuple[TargetCard, ...] = (
         title="Spaceship FTP (existing host)",
         blurb=(
             "Real publish to the host this estate already pays for. "
-            "Upload a folder over existing FTP. Never invents a URL. "
+            "Upload a folder over explicit FTPS (no plain FTP). Never invents a URL. "
             "Live overwrite needs OPENVAULT_SPACESHIP_ALLOW_PUBLISH=1."
         ),
         instant_host=True,

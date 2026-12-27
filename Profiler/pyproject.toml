@@ -7,7 +7,7 @@ name = "nvme-profiler"
 version = "0.1.0"
 description = "Full-path bottleneck profiler and capability probe for nvme-sentinel."
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.11,<3.13"
 dependencies = [
   "nvme-sentinel",
   "pydantic>=2.5",
@@ -23,6 +23,11 @@ dev = [
   "pytest>=8",
   "mypy>=1.10",
   "ruff>=0.6",
+]
+
+[tool.uv]
+constraint-dependencies = [
+  "pillow>=13.0.0",
 ]
 
 [tool.uv.sources]
@@ -44,7 +49,7 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "TID", "RUF"]
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
