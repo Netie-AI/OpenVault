@@ -41,8 +41,8 @@ Building the product comes before cleanup.
 - #125 merged at `3ba51cdc` (localhost unseal without pasting the admin token). Gating and R-0003 on `3ba51cdc` passed (R-0003 2026-11-06, #125, #154, #168, #149, #158).
 - #143 is closed unmerged, superseded by #141.
 - No merge waits for a second reviewer, a second model, an AGREE, a PR Bot CLEAR or a Security YES (founder, 2026-12-25). Full tier is auth, HttpGuard, `admin_token`, keys, custody, unseal, FreeRoute routing, prove-host redeploys, and #135. It merges one PR at a time on CI 9/9 on the exact head, squashed with `--match-head-commit`. The writer tries to break the change first and records the result in the PR body. CI runs again on the merge SHA, and a failure is reverted at once. A prove-host redeploy happens only with founder GO. A head move means CI runs again.
-- Open drafts from `gh pr list --state open --draft`: #99, #169, #170, #171, #172, #173, #174.
-- Lockfile/FTPS/security-CI draft is in flight (Python >=3.11, Pillow >=13, Spaceship FTPS fail-closed, OSV/gitleaks/non-root USER). Not merged.
+- Open drafts from `gh pr list --state open --draft`: #99, #169, #170, #171, #172, #173, #174, #254.
+- Draft #254: Python >=3.11, Pillow >=13, Spaceship FTPS fail-closed, OSV/gitleaks/non-root USER. Not merged.
 - GitHub is the queue: 57 open issues at this reconcile. Landed behavior is in CHANGELOG.md.
 - Usage $/unit is still NEEDS-YOU. Display SKUs stay locked (DR-0013).
 - `OV_SEAT_PLANE` is off unless it is the digit `1`. On, a manager token sees only its tenant: caps, allowlist, allowance x markup (default 1.2), billing export, paged usage, and optional question capture. Keyed requests use counters instead of an all-time `summary()`. A bad `OV_SEAT_POLICY` keeps the last good file and does not 503 chat. Bind address and existing limiter numbers are unchanged. Refs OV-SEAT-PLANE-01.
