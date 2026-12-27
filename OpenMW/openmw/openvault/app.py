@@ -2077,11 +2077,7 @@ def create_app(
         ]
         if caller.kind == "service":
             # Own tenant kids only. Pooled / admin / other-service keys stay hidden.
-            hops = [
-                k
-                for k in hops
-                if not service_owns_tenant_key(k, caller.service_id)
-            ]
+            hops = [k for k in hops if not service_owns_tenant_key(k, caller.service_id)]
         return {"keys": [asdict(k) for k in hops]}
 
     @app.get("/api/keyvault/snapshot")

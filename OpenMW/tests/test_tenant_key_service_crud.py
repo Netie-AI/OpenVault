@@ -135,10 +135,13 @@ def test_tenant_key_crud_path_surface_is_exact() -> None:
 def test_missing_or_invalid_token_is_401(app: FastAPI) -> None:
     client = _client(app)
     assert client.get("/api/keys").status_code == 401
-    assert client.post(
-        "/api/keys",
-        json={"label": "x", "provider": "custom", "secret": "s", "custody": "tenant"},
-    ).status_code == 401
+    assert (
+        client.post(
+            "/api/keys",
+            json={"label": "x", "provider": "custom", "secret": "s", "custody": "tenant"},
+        ).status_code
+        == 401
+    )
     assert client.get("/api/keys", headers=_bearer("not-a-service-token")).status_code == 401
 
 
@@ -251,16 +254,22 @@ def test_service_cannot_create_pooled_or_see_foreign_keys(app: FastAPI) -> None:
     assert foreign_tenant not in ids
     assert "RUMA" not in listed.text
 
-    assert client.patch(
-        f"/api/keys/{ruma}",
-        json={"label": "stolen"},
-        headers=headers,
-    ).status_code == 403
-    assert client.patch(
-        f"/api/keys/{ruma}",
-        json={"label": "stolen"},
-        headers=headers,
-    ).json()["detail"] == ERR_NOT_TENANT
+    assert (
+        client.patch(
+            f"/api/keys/{ruma}",
+            json={"label": "stolen"},
+            headers=headers,
+        ).status_code
+        == 403
+    )
+    assert (
+        client.patch(
+            f"/api/keys/{ruma}",
+            json={"label": "stolen"},
+            headers=headers,
+        ).json()["detail"]
+        == ERR_NOT_TENANT
+    )
 
     assert client.delete(f"/api/keys/{ruma}", headers=headers).status_code == 403
     assert client.get(f"/api/keys/{ruma}/secret", headers=headers).status_code == 403
@@ -303,11 +312,14 @@ def test_service_cannot_touch_admin_only_near_paths(app: FastAPI) -> None:
     assert owner_post.status_code == 401
     assert client.get("/api/keys/quota", headers=headers).status_code == 401
     assert client.post(f"/api/keys/{kid}/revoke", json={}, headers=headers).status_code == 401
-    assert client.post(
-        f"/api/keys/{kid}/rotate",
-        json={"new_secret": "x"},
-        headers=headers,
-    ).status_code == 401
+    assert (
+        client.post(
+            f"/api/keys/{kid}/rotate",
+            json={"new_secret": "x"},
+            headers=headers,
+        ).status_code
+        == 401
+    )
 
 
 def test_remote_http_service_is_403_https_ok(app: FastAPI) -> None:
