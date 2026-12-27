@@ -28,3 +28,12 @@ Review diffs, plan the next gate, and prioritize [PARKING_LOT.md](PARKING_LOT.md
 - Comments are for protocol references and non-obvious intent.
 
 The previous long copy, including the generated Netie block, is in [docs/archive/CLAUDE-removed-2026-10-06.md](docs/archive/CLAUDE-removed-2026-10-06.md).
+
+## Bugs: log it, then fix the cause (founder, 2026-12-27; Netie `DR-0005`)
+
+- A bug outside your task is one line in `BUGS.md` with its cause, then you carry on.
+- Three open lines with one cause, or a cause that came back: one ticket and one fix at the root, with a test that
+  fails without the fix.
+- Fix at once instead: a bug in your own change, one that blocks you, lost data, or a wrong figure a customer sees.
+- Security holes, keys and customer data never go in the file. Tell the founder.
+- Say "pre-existing" only after running the old code and seeing it fail there.
