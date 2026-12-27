@@ -41,11 +41,11 @@ class ProviderSpec:
     # Subset that accepts images. Empty means text-only, and a multimodal request
     # must skip this provider rather than silently drop the image.
     vision_models: tuple[str, ...] = ()
-    # Largest input this provider accepts, in tokens. 0 means UNKNOWN, and every
-    # reader treats unknown as "do not refuse" — an assumed window would reject
-    # work that would have succeeded (R-0005). Populate only from a cited source,
-    # the same discipline chat_models follows; operators can supply a table via
-    # OPENVAULT_CONTEXT_WINDOWS until one is verified here.
+    # Provider-wide fallback, in tokens. 0 means UNKNOWN. A cited per-model
+    # window lives in CITED_CONTEXT_WINDOWS and does not fill this field, so an
+    # uncited model on the same provider stays unknown. Readers treat 0 as
+    # "do not refuse" — an assumed window would reject work that would have
+    # succeeded (R-0005). OPENVAULT_CONTEXT_WINDOWS overrides both.
     context_window: int = 0
     # Models that spend completion budget on reasoning tokens BEFORE writing content.
     # Measured on gpt-oss-120b: max_tokens=32 produced 30 reasoning tokens and an
@@ -593,6 +593,95 @@ PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
         vision_models=("Qwen/Qwen3.5-9B",),
     ),
 )
+
+
+# Per-model context windows, in tokens. A model absent from this map is unknown
+# (0) and must not be refused. ProviderSpec.context_window stays 0 so a sibling
+# model's number cannot leak onto an uncited id. OPENVAULT_CONTEXT_WINDOWS wins.
+# Each value was read from that provider's own page. The comment names the model
+# id and the URL. "1M tokens" is stored as 1_000_000. A page that only said
+# "128k" or "256K" without an integer is not entered.
+CITED_CONTEXT_WINDOWS: dict[tuple[str, str], int] = {
+    # openai gpt-5.6-sol — https://developers.openai.com/api/docs/models/gpt-5.6-sol
+    ("openai", "gpt-5.6-sol"): 1_050_000,
+    # openai gpt-5.6-terra — https://developers.openai.com/api/docs/models/gpt-5.6-terra
+    ("openai", "gpt-5.6-terra"): 1_050_000,
+    # openai gpt-5.6-luna — https://developers.openai.com/api/docs/models/gpt-5.6-luna
+    ("openai", "gpt-5.6-luna"): 1_050_000,
+    # openai gpt-5.6 — https://developers.openai.com/api/docs/models/gpt-5.6
+    # That page says the gpt-5.6 alias routes to gpt-5.6-sol, context window 1,050,000.
+    ("openai", "gpt-5.6"): 1_050_000,
+    # openai gpt-4o — https://developers.openai.com/api/docs/models/gpt-4o
+    ("openai", "gpt-4o"): 128_000,
+    # openai gpt-4o-mini — https://developers.openai.com/api/docs/models/gpt-4o-mini
+    ("openai", "gpt-4o-mini"): 128_000,
+    # anthropic claude-opus-5-5 — https://docs.anthropic.com/en/docs/about-claude/models
+    # Models overview: Claude API ID claude-opus-5-5, context window 1M tokens.
+    ("anthropic", "claude-opus-5-5"): 1_000_000,
+    # anthropic claude-sonnet-5-5 — https://docs.anthropic.com/en/docs/about-claude/models
+    # Models overview: Claude API ID claude-sonnet-5-5, context window 1M tokens.
+    ("anthropic", "claude-sonnet-5-5"): 1_000_000,
+    # anthropic claude-haiku-5-5 — https://docs.anthropic.com/en/docs/about-claude/models
+    # Models overview: Claude API ID claude-haiku-5-5, context window 1M tokens.
+    ("anthropic", "claude-haiku-5-5"): 1_000_000,
+    # openrouter nvidia/nemotron-3-ultra-550b-a55b:free
+    # https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b:free
+    # "Nemotron 3 Ultra (free) has a 1,000,000 token context window."
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"): 1_000_000,
+    # openrouter google/gemma-4-31b-it:free
+    # https://openrouter.ai/google/gemma-4-31b-it:free
+    # "Gemma 4 31B (free) has a 262,144 token context window."
+    ("openrouter", "google/gemma-4-31b-it:free"): 262_144,
+    # groq openai/gpt-oss-120b — https://console.groq.com/docs/models
+    ("groq", "openai/gpt-oss-120b"): 131_072,
+    # groq qwen/qwen3.8-27b — https://console.groq.com/docs/models
+    ("groq", "qwen/qwen3.8-27b"): 131_072,
+    # groq openai/gpt-oss-20b — https://console.groq.com/docs/models
+    ("groq", "openai/gpt-oss-20b"): 131_072,
+    # google gemini-3.5-flash — https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash
+    # Input token limit 1,048,576.
+    ("google", "gemini-3.5-flash"): 1_048_576,
+    # google gemini-3.6-flash — https://ai.google.dev/gemini-api/docs/models/gemini-3.6-flash
+    # Input token limit 1,048,576.
+    ("google", "gemini-3.6-flash"): 1_048_576,
+    # google gemini-3-flash-preview
+    # https://ai.google.dev/gemini-api/docs/models/gemini-3-flash-preview
+    # Input token limit 1,048,576.
+    ("google", "gemini-3-flash-preview"): 1_048_576,
+    # google gemini-3.1-flash-lite
+    # https://ai.google.dev/gemini-api/docs/models/gemini-3.1-flash-lite
+    # Input token limit 1,048,576.
+    ("google", "gemini-3.1-flash-lite"): 1_048_576,
+    # sambanova gpt-oss-120b — https://api.sambanova.ai/v1/models
+    # context_length 131072 for this id.
+    ("sambanova", "gpt-oss-120b"): 131_072,
+    # sambanova gemma-4-31B-it — https://api.sambanova.ai/v1/models
+    # context_length 131072 for this id.
+    ("sambanova", "gemma-4-31B-it"): 131_072,
+    # deepseek deepseek-v4-pro — https://api-docs.deepseek.com/quick_start/pricing
+    # CONTEXT LENGTH is "1M" and spans the deepseek-v4-pro column.
+    ("deepseek", "deepseek-v4-pro"): 1_000_000,
+    # deepseek deepseek-v4-flash — https://api-docs.deepseek.com/quick_start/pricing
+    # Legacy id, still accepted. The same page serves it as the flash model whose
+    # CONTEXT LENGTH cell is "1M".
+    ("deepseek", "deepseek-v4-flash"): 1_000_000,
+    # together Prism-ML/Ternary-Bonsai-27B — https://docs.together.ai/docs/inference-models
+    ("together", "Prism-ML/Ternary-Bonsai-27B"): 262_144,
+    # together Qwen/Qwen3.5-9B — https://docs.together.ai/docs/inference-models
+    ("together", "Qwen/Qwen3.5-9B"): 262_144,
+    # cerebras qwen-3.8-27b — https://inference-docs.cerebras.ai/models/qwen-3.8-27b
+    # Free Trial 65,536. Paid tiers and trial customers 131,072. The larger
+    # published window is stored so a paid prompt is not refused.
+    ("cerebras", "qwen-3.8-27b"): 131_072,
+}
+
+
+def cited_context_window(provider: str, model: str) -> int:
+    """Published context window for this model, or 0 when it is not cited.
+
+    Zero means unknown. Callers must not refuse a prompt on zero.
+    """
+    return CITED_CONTEXT_WINDOWS.get((provider, model), 0)
 
 
 def _with_runtime_local(spec: ProviderSpec) -> ProviderSpec:
