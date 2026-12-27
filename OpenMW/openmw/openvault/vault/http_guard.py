@@ -57,6 +57,16 @@ must be loopback, or the ASGI scheme must be https while
 ``LEASE_TLS_VERIFY`` is on. ``LEASE_TLS_VERIFY`` is not an env flag.
 Forwarded headers are not a scheme and not a peer.
 
+Tenant-key CRUD is a second service-Bearer surface for DMS database
+credentials. Exact ``GET``/``POST`` ``/api/keys``, ``PATCH``/``DELETE`` on
+``/api/keys/{kid}``, and ``GET`` ``/api/keys/{kid}/secret``. A Bearer that
+``service_id_for_active_bearer`` accepts is admitted on the lease transport
+bar (loopback, or https with ``LEASE_TLS_VERIFY``). ``X-OpenVault-Admin``
+falls through the normal admin rules (remote still needs loopback or an
+``ov_`` key). Near paths (leases, owner, quota, cards, revoke, rotate) stay
+on the admin gate. Route handlers still force ``custody: "tenant"`` and
+ownership to the verified service; this guard only opens the door.
+
 The path compared here is the path Starlette routes, not ``request.url.path``.
 ``root_path`` is stripped the same way ``starlette._utils.get_route_path``
 strips it. A prefix on ``scope["path"]`` used to miss ``/api`` and ``/keys``
@@ -86,6 +96,10 @@ from openmw.openvault.vault.admin_token import (
 from openmw.openvault.vault.api_keys import TOKEN_PREFIX
 from openmw.openvault.vault.auth import bearer_token
 from openmw.openvault.vault.lease import LEASE_MINT_PATH, LEASE_REDEEM_PATH, OWNER_ASSIGN_PATH
+from openmw.openvault.vault.tenant_key_access import (
+    presented_service_bearer,
+    tenant_key_crud,
+)
 
 #: The only unauthenticated ``/api/*`` path. Length 1 is a contract test.
 AUTH_ALLOWLIST: frozenset[str] = frozenset({"/api/healthz"})
@@ -304,11 +318,7 @@ def verify_service_allowlist() -> tuple[str, ...]:
 
 def _presented_service_bearer(request: Request) -> str:
     """Authorization Bearer value, or empty. ``X-API-Key`` is not this credential."""
-    authorization = request.headers.get("authorization") or ""
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer":
-        return ""
-    return token.strip()
+    return presented_service_bearer(request)
 
 
 def _admin_presented(request: Request) -> bool:
@@ -404,6 +414,32 @@ def _refuse_lease(request: Request) -> JSONResponse | None:
     return None
 
 
+def _refuse_service_tenant_key(request: Request, token: str) -> JSONResponse | None:
+    """Admit one verified service Bearer on the tenant-key CRUD surface.
+
+    Admin is not handled here: callers with ``X-OpenVault-Admin`` fall through
+    to the existing admin + remote ``ov_`` rules so admin alone never opens a
+    remote path. Bad transport is 403. A bearer ``verify_service`` rejects is
+    401. Route handlers still force ``custody: "tenant"`` and ownership.
+    """
+    client = request.client
+    host = client.host if client is not None else ""
+    scheme = request.scope.get("scheme")
+    if not isinstance(scheme, str):
+        scheme = ""
+    if not lease_transport_allowed(host, scheme):
+        log.info("tenant_key_crud_rejected", reason="transport")
+        return _bad()
+    from openmw.openvault.vault.trust import TrustStore
+
+    seal = getattr(request.app.state, "seal", None)
+    service_id = TrustStore(seal=seal).service_id_for_active_bearer(token)
+    if not service_id:
+        log.info("tenant_key_crud_rejected", reason="service")
+        return _missing()
+    return None
+
+
 def _refuse_apikey_verify(request: Request) -> JSONResponse | None:
     decision = decide_apikey_verify(request)
     if decision.admitted:
@@ -494,10 +530,12 @@ def refuse_if_unauthorised(request: Request, *, api_keys: _KeyStore) -> JSONResp
 
     Method is ignored on every path except the public JWKS alt (GET, HEAD,
     OPTIONS on exact ``/keys/jwks``), the three POST signing-mint routes,
-    exact ``POST /api/apikeys/verify``, and the two POST lease routes.
-    Other methods, including GET on the lease paths, POST/PUT/DELETE on
-    ``/keys/jwks``, and every other ``/api/apikeys`` path, are guarded the
-    same way as every other admin route.
+    exact ``POST /api/apikeys/verify``, the two POST lease routes, and the
+    tenant-key CRUD surface (``GET``/``POST`` ``/api/keys``, ``PATCH``/
+    ``DELETE`` one kid, ``GET`` secret). Other methods, including GET on
+    the lease paths, POST/PUT/DELETE on ``/keys/jwks``, and every other
+    ``/api/apikeys`` path, are guarded the same way as every other admin
+    route.
     """
     path = route_path(request)
     # Missing the private router helper must not skip auth and must not 500.
@@ -510,6 +548,12 @@ def refuse_if_unauthorised(request: Request, *, api_keys: _KeyStore) -> JSONResp
         return _refuse_apikey_verify(request)
     if lease_post(request.method, path):
         return _refuse_lease(request)
+    # Service Bearer on the tenant-key CRUD surface. Admin (or no credential)
+    # falls through so remote admin-alone and unauthenticated 401s stay intact.
+    if tenant_key_crud(request.method, path) and not _admin_presented(request):
+        service_token = _presented_service_bearer(request)
+        if service_token:
+            return _refuse_service_tenant_key(request, service_token)
 
     mint = signing_mint_kind(request.method, path)
     if not mint and path_needs_admin(path):
@@ -618,5 +662,6 @@ __all__ = [
     "refuse_if_unauthorised",
     "route_path",
     "signing_mint_kind",
+    "tenant_key_crud",
     "verify_service_allowlist",
 ]

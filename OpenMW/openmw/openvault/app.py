@@ -254,6 +254,13 @@ from openmw.openvault.vault.store import (
     ProviderKind,
 )
 from openmw.openvault.vault.system_plane import EntitlementStore
+from openmw.openvault.vault.tenant_key_access import (
+    ERR_CUSTODY_REQUIRED,
+    KeyCrudCaller,
+    owner_space_for_service,
+    resolve_key_crud_caller,
+    service_owns_tenant_key,
+)
 from openmw.openvault.vault.usage_store import HopTrace, UsageEvent, UsageStore
 
 log = structlog.get_logger()
@@ -383,6 +390,49 @@ def _require_loopback(request: Request, action: str) -> str:
         log.warning("custody_request_rejected", reason="non_loopback", action=action, client=host)
         raise HTTPException(status_code=403, detail=f"{action} is loopback-only")
     return host
+
+
+def _require_key_crud_peer(request: Request, action: str, caller: KeyCrudCaller) -> str:
+    """Loopback for admin. Service callers use the lease transport bar.
+
+    HttpGuard already admitted the credential. This keeps admin mutations on
+    this machine while letting a verified DMS service Bearer reach its own
+    tenant kids over https the same way lease mint/redeem do.
+    """
+    if caller.kind == "admin":
+        return _require_loopback(request, action)
+    from openmw.openvault.vault.http_guard import lease_transport_allowed
+
+    host = _client_host(request)
+    scheme = request.scope.get("scheme")
+    if not isinstance(scheme, str):
+        scheme = ""
+    if not lease_transport_allowed(host, scheme):
+        log.warning(
+            "custody_request_rejected",
+            reason="tenant_key_transport",
+            action=action,
+            client=host,
+        )
+        raise HTTPException(status_code=403, detail=f"{action} requires loopback or https")
+    return host
+
+
+def _key_crud_caller_or_401(request: Request) -> KeyCrudCaller:
+    """Admin or verified service. HttpGuard should have admitted one already."""
+    caller = resolve_key_crud_caller(request)
+    if caller is None:
+        raise HTTPException(status_code=401, detail="unauthorized")
+    return caller
+
+
+def _refuse_service_key(record: KeyRecord, caller: KeyCrudCaller) -> None:
+    """Raise 403 when a service caller may not manage ``record``."""
+    if caller.kind != "service":
+        return
+    code = service_owns_tenant_key(record, caller.service_id)
+    if code:
+        raise HTTPException(status_code=403, detail=code)
 
 
 def _services_allow_network(token: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
@@ -2016,7 +2066,8 @@ def create_app(
     # --- Keys ---
 
     @app.get("/api/keys")
-    def list_keys(account_id: str | None = None) -> dict[str, Any]:
+    def list_keys(request: Request, account_id: str | None = None) -> dict[str, Any]:
+        caller = _key_crud_caller_or_401(request)
         hops = [
             k
             for k in state_vault.list_keys(account_id=account_id)
@@ -2024,6 +2075,9 @@ def create_app(
                 label=k.label, provider=k.provider, base_url=k.base_url or ""
             )
         ]
+        if caller.kind == "service":
+            # Own tenant kids only. Pooled / admin / other-service keys stay hidden.
+            hops = [k for k in hops if not service_owns_tenant_key(k, caller.service_id)]
         return {"keys": [asdict(k) for k in hops]}
 
     @app.get("/api/keyvault/snapshot")
@@ -2269,7 +2323,8 @@ def create_app(
 
     @app.post("/api/keys")
     def create_key(body: KeyCreate, request: Request) -> dict[str, Any]:
-        _require_loopback(request, "key create")
+        caller = _key_crud_caller_or_401(request)
+        _require_key_crud_peer(request, "key create", caller)
         _require_unsealed(state_seal, "key create")
         if body.account_id and state_accounts.get(body.account_id) is None:
             raise HTTPException(status_code=404, detail="account not found")
@@ -2281,6 +2336,18 @@ def create_app(
                 status_code=400,
                 detail="site passwords go to POST /api/secrets/passwords, not /api/keys",
             )
+        custody = body.custody
+        owner_service_id: str | None = None
+        owner_space: str | None = None
+        owner_tenant: str | None = None
+        if caller.kind == "service":
+            # Service callers may only mint tenant kids they own. Pooled /
+            # admin custody stays admin-only (RUMA and platform keys).
+            if custody != "tenant":
+                raise HTTPException(status_code=403, detail=ERR_CUSTODY_REQUIRED)
+            owner_service_id = caller.service_id
+            owner_space = owner_space_for_service(caller.service_id)
+            owner_tenant = (body.account_id or "").strip() or None
         record = state_vault.create(
             label=body.label,
             provider=body.provider,
@@ -2290,7 +2357,10 @@ def create_app(
             priority=body.priority,
             enabled=body.enabled,
             account_id=body.account_id,
-            custody=body.custody,
+            custody=custody,
+            owner_service_id=owner_service_id,
+            owner_space=owner_space,
+            owner_tenant=owner_tenant,
         )
         _audit_custody(
             "key_create",
@@ -2298,16 +2368,19 @@ def create_app(
             key_id=record.id,
             provider=record.provider,
             custody=record.custody,
+            owner_service_id=record.owner_service_id or "",
         )
         return asdict(record)
 
     @app.patch("/api/keys/{key_id}")
     def patch_key(key_id: str, body: KeyUpdate, request: Request) -> dict[str, Any]:
-        _require_loopback(request, "key update")
+        caller = _key_crud_caller_or_401(request)
+        _require_key_crud_peer(request, "key update", caller)
         _require_unsealed(state_seal, "key update")
         current = state_vault.get(key_id)
         if current is None:
             raise HTTPException(status_code=404, detail="key not found")
+        _refuse_service_key(current, caller)
         label = body.label if body.label is not None else current.label
         provider = body.provider if body.provider is not None else current.provider
         base_url = body.base_url if body.base_url is not None else current.base_url
@@ -2337,8 +2410,13 @@ def create_app(
 
     @app.delete("/api/keys/{key_id}")
     def delete_key(key_id: str, request: Request) -> dict[str, bool]:
-        _require_loopback(request, "key delete")
+        caller = _key_crud_caller_or_401(request)
+        _require_key_crud_peer(request, "key delete", caller)
         _require_unsealed(state_seal, "key delete")
+        current = state_vault.get(key_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="key not found")
+        _refuse_service_key(current, caller)
         ok = state_vault.delete(key_id)
         if not ok:
             raise HTTPException(status_code=404, detail="key not found")
@@ -2372,8 +2450,7 @@ def create_app(
         """Return one decrypted secret. Loopback + explicit intent + audited.
 
         This is the single most dangerous route in the process: it hands back
-        plaintext, and there is no authentication anywhere in this app. Three
-        cheap controls, none of which is a substitute for real auth:
+        plaintext. Admin callers keep three cheap controls:
 
         1. Loopback only. A vault reachable from the LAN is not a vault.
         2. A custom request header. Browsers cannot attach one cross-origin
@@ -2382,11 +2459,23 @@ def create_app(
         3. An audit line per reveal. Hardware actions were already audited
            while secret access was not, which is exactly backwards.
 
+        A verified service Bearer may reveal only its own ``custody: "tenant"``
+        kids (same ownership bar as PATCH/DELETE). That path uses the lease
+        transport bar instead of loopback-only, and the service credential
+        replaces the browser intent header. Lease mint/redeem remain the
+        single-use reveal path for connectors that need a short TTL.
+
         Tracked in docs/BACKEND_HONESTY_AUDIT.md section 1.
         """
-        client_host = _require_loopback(request, "secret reveal")
-        _require_reveal_intent(request)
+        caller = _key_crud_caller_or_401(request)
+        client_host = _require_key_crud_peer(request, "secret reveal", caller)
+        if caller.kind == "admin":
+            _require_reveal_intent(request)
         _require_unsealed(state_seal, "secret reveal")
+        current = state_vault.get(key_id)
+        if current is None:
+            raise HTTPException(status_code=404, detail="key not found")
+        _refuse_service_key(current, caller)
 
         try:
             secret = state_vault.get_secret(key_id)

@@ -335,19 +335,29 @@ class KeyVault:
         key_id: str | None = None,
         custody: KeyCustody = "pooled",
         key_fp: str | None = None,
+        owner_service_id: str | None = None,
+        owner_space: str | None = None,
+        owner_tenant: str | None = None,
     ) -> KeyRecord:
         key_id = key_id or uuid.uuid4().hex
         now = time.time()
         blob = self._seal.encrypt(secret)
         masked = mask_secret(secret)
+        owner = (owner_service_id or "").strip() or None
+        if owner is None:
+            space = None
+            tenant = None
+        else:
+            space = (owner_space or "").strip() or None
+            tenant = (owner_tenant or "").strip() or None
         with contextlib.closing(self._connect()) as conn, conn:
             conn.execute(
                 """
                 INSERT INTO keys (
                   id, label, provider, role, base_url, secret_blob, masked, enabled, priority,
                   precheck_status, created_at, updated_at, account_id, lifecycle, custody,
-                  key_fp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, 'active', ?, ?)
+                  key_fp, owner_service_id, owner_space, owner_tenant
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?, ?, 'active', ?, ?, ?, ?, ?)
                 """,
                 (
                     key_id,
@@ -364,6 +374,9 @@ class KeyVault:
                     account_id,
                     custody,
                     key_fp or None,
+                    owner,
+                    space,
+                    tenant,
                 ),
             )
             conn.commit()

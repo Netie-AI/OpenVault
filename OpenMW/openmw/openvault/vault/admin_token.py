@@ -78,6 +78,12 @@ def path_needs_admin(path: str) -> bool:
     so GET and every other method still require the admin header.
     ``refuse_if_unauthorised`` admits a service Bearer on those two exact
     POSTs only. The admin header does not admit them.
+
+    Exact ``GET``/``POST`` ``/api/keys``, ``PATCH``/``DELETE`` on one kid,
+    and ``GET`` ``/api/keys/{kid}/secret`` also stay classified here.
+    ``refuse_if_unauthorised`` admits ``X-OpenVault-Admin`` or a verified
+    service Bearer on that surface only; route handlers scope the service
+    to its own ``custody: "tenant"`` kids.
     """
     for root in _ADMIN_ROOTS:
         if path == root or path.startswith(root + "/"):

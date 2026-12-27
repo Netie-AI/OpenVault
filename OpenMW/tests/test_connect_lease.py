@@ -426,12 +426,13 @@ def test_ref_in_the_url_is_not_accepted(app: FastAPI) -> None:
     ok = client.post(LEASE_REDEEM_PATH, json={"ref": ref}, headers=headers)
     assert ok.status_code == 200, ok.text
     assert ok.json()["secret"] == SECRET
+    # Owned tenant kids may also be read on the service CRUD surface.
     reveal = client.get(
         f"/api/keys/{kid}/secret",
         headers={**headers, **INTENT},
     )
-    assert reveal.status_code == 401
-    _assert_absent(SECRET, reveal.text)
+    assert reveal.status_code == 200, reveal.text
+    assert reveal.json()["secret"] == SECRET
 
 
 def test_other_methods_stay_on_the_admin_gate(app: FastAPI) -> None:

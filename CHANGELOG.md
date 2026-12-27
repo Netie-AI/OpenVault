@@ -2,6 +2,23 @@
 
 Append-only. Never edited, only added to. Newest first.
 
+## 2026-12-27 - Service Bearer CRUD for own tenant keys (DMS `/api/keys` 401)
+
+- HttpGuard admits a verified service Bearer (or `X-OpenVault-Admin`) on
+  exact `GET`/`POST` `/api/keys`, `PATCH`/`DELETE` `/api/keys/{kid}`, and
+  `GET` `/api/keys/{kid}/secret`. Near paths (leases, owner, quota, revoke,
+  rotate) stay admin-only.
+- A service caller may only create `custody: "tenant"` kids, which are owned
+  by that service (`owner_service_id` / `owner_space` set on create). List,
+  update, delete, and secret reveal are scoped to those kids. Pooled /
+  unbound / other-service keys (including platform keys such as RUMA) stay
+  unreachable without the admin token.
+- Service transport matches leases: loopback, or https with certificate
+  verification locked on. Admin mutations stay loopback-only with the reveal
+  intent header on secret reveal.
+- DMS never needs the OpenVault admin key for its own external-DB credential
+  flow. Refs #160.
+
 ## 2026-12-14 - COST-ROUTER-01 follow-up: body budget, bounded ask state, per-hop ledger (Refs #195)
 
 All behind `OV_ASK_BUDGET=1`. With the flag off, responses and upstream bodies are byte-identical (pinned by a test).
