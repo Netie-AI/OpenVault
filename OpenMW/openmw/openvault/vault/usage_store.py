@@ -222,6 +222,9 @@ class HopTrace:
     output_cap_source: str = ""
     #: Prompt-cache breakpoints past Anthropic's 4 that were dropped, in order.
     cache_breakpoints_dropped: int = 0
+    #: NETIE_PROVIDER that answered an anthropic hop (mock, claude-cli, api).
+    #: Echoed as ``x-netie-provider``. Empty for every other provider.
+    netie_provider: str = ""
 
     def note_attempt(self) -> None:
         self.attempts += 1

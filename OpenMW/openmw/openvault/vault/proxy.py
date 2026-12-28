@@ -19,7 +19,7 @@ import structlog
 from openmw.openvault.dev_mode import dev_hop_refusal
 from openmw.openvault.route.attempt import AttemptOutcome, classify_attempt
 from openmw.openvault.route.breaker import STATE_HALF_OPEN, CircuitBreaker, get_circuit_breaker
-from openmw.openvault.vault import anthropic_messages
+from openmw.openvault.vault import anthropic_messages, netie_provider
 from openmw.openvault.vault.budget import (
     IMAGE_PART_TYPES,
     BudgetDecision,
@@ -152,10 +152,13 @@ async def _anthropic_hop_response(
     hop_body: dict[str, Any],
     model: str,
     trace: HopTrace | None = None,
+    *,
+    provider: str = "api",
 ) -> _HopResponse:
     """One Messages call. The key is revealed only inside the adapter header.
 
-    The URL is the adapter's fixed ``api.anthropic.com``: the key is never sent
+    The URL comes from ``NETIE_PROVIDER`` (``provider``): ``api.anthropic.com``
+    for api, a loopback stand-in for mock and claude-cli. The key is never sent
     to a base_url stored on a record.
     """
 
@@ -163,7 +166,7 @@ async def _anthropic_hop_response(
         return bound
 
     status, body = await anthropic_messages.call(
-        client, _key, hop_body, default_model=model, trace=trace
+        client, _key, hop_body, default_model=model, provider=provider, trace=trace
     )
     headers: dict[str, str] = {}
     err = body.get("error") if isinstance(body, dict) else None
@@ -172,6 +175,11 @@ async def _anthropic_hop_response(
         if isinstance(retry, int):
             headers["retry-after"] = str(retry)
     return _HopResponse(status, body, headers)
+
+
+def _is_netie_mismatch(resp: _HopResponse) -> bool:
+    err = resp.json().get("error") if resp.status_code >= 400 else None
+    return isinstance(err, dict) and err.get("type") == netie_provider.NETIE_PROVIDER_MISMATCH
 
 
 def _is_multimodal(body: dict[str, Any]) -> bool:
@@ -379,8 +387,12 @@ def _stamp_served(
     model: str,
 ) -> dict[str, Any]:
     body = payload if isinstance(payload, dict) else {"raw": payload}
+    provider = cand.provider
+    netie = body.get("netie_provider")
+    if provider == ANTHROPIC and isinstance(netie, str) and netie:
+        provider = netie_provider.served_label(netie)
     return attach_served_fields(
-        body, provider=cand.provider, model=model, served_local=cand.served_local
+        body, provider=provider, model=model, served_local=cand.served_local
     )
 
 
@@ -1824,6 +1836,7 @@ async def _chat_completions_pass(
                     why = "no vision model" if wants_images else "no catalogued model"
                     errors.append(f"{cand.label}: {why} for provider {cand.provider}")
                     continue
+                netie = ""
                 if cand.provider == ANTHROPIC:
                     # A shape the adapter cannot map (forced tool_choice, n > 1) skips
                     # this hop before any hold, key use or upstream call, and the walk
@@ -1835,6 +1848,16 @@ async def _chat_completions_pass(
                         errors.append(f"{cand.label}: unsupported ({reason})")
                         anthropic_skips.append(refused)
                         continue
+                    # NETIE_PROVIDER picks who answers. Missing, unknown or an
+                    # off-box stand-in URL is a typed 500 that ends the walk here:
+                    # no hold, no key use, and no fall-through to another provider.
+                    try:
+                        netie = netie_provider.netie_provider()
+                        netie_provider.provider_base(netie)
+                    except netie_provider.NetieProviderError as exc:
+                        trace.error_type = netie_provider.NETIE_PROVIDER_INVALID
+                        log.error("openvault_netie_provider_invalid", error=str(exc))
+                        return netie_provider.provider_refusal(str(exc))
 
                 limited = 0
                 already_parked = 0
@@ -1902,8 +1925,13 @@ async def _chat_completions_pass(
                     try:
                         if cand.provider == ANTHROPIC:
                             resp = await _anthropic_hop_response(
-                                client, secret, hop_body, model, trace=trace
+                                client, secret, hop_body, model, trace=trace, provider=netie
                             )
+                            if _is_netie_mismatch(resp):
+                                # Another process answered for this provider. Refuse
+                                # loud; never credit the answer or walk on.
+                                trace.error_type = netie_provider.NETIE_PROVIDER_MISMATCH
+                                return resp.status_code, resp.json()
                         else:
                             resp = await client.post(url, headers=headers, json=hop_body)
                     except httpx.TimeoutException:
@@ -2013,6 +2041,9 @@ async def _chat_completions_pass(
                             vault_key_id="" if cand.served_local else cand.key_id,
                             served_local=cand.served_local,
                         )
+                        # Set where the answer is credited, not where Claude is tried:
+                        # a walk that ends on a free hop is never labelled as Claude.
+                        trace.netie_provider = netie
                         cap = _output_cap_written(
                             work, before_admit, hop_body, decision, cand.provider
                         )
