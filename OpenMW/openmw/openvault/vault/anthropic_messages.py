@@ -42,11 +42,25 @@ Request mapping (OpenAI chat body -> ``POST /v1/messages``):
   Assistant ``tool_calls`` become ``tool_use`` blocks (arguments must be a JSON
   object). ``role: tool`` messages become ``tool_result`` blocks in the next
   user turn. A ``tool_use`` reply comes back as ``message.tool_calls`` with
-  ``finish_reason: tool_calls``. A forced ``tool_choice`` (``required`` or a
-  named function), legacy ``functions`` / ``function_call``, non-function tool
-  types, and tool history with no ``tools`` raise ``UnsupportedRequestError``.
+  ``finish_reason: tool_calls``. Legacy ``functions`` / ``function_call``,
+  non-function tool types, and tool history with no ``tools`` raise
+  ``UnsupportedRequestError``.
+* A forced ``tool_choice`` (``required`` or a named function) raises
+  ``UnsupportedRequestError`` unless ``OV_CLAUDE_STREAM=1``. The Claude docs
+  ("Define tools" > "Forcing tool use") list current models that answer
+  ``any`` / ``tool`` with a 400 whatever the thinking setting, and name the
+  alternative: send ``auto`` and ask for the tool in a user message. With the
+  flag on that is done for every model: ``tool_choice`` goes out as ``auto``
+  and one sentence asking for the tool (or one of the tools) is added to the
+  last user turn, after every cache mark. The tool list, system and marks are
+  unchanged. The model can still answer without the tool; that answer is
+  returned as it is.
 * Images, ``stream`` and ``n > 1`` raise ``UnsupportedRequestError``. ``call``
   turns that into a typed 400; the proxy skips the hop and keeps walking.
+  With ``OV_CLAUDE_STREAM=1`` a streamed request is built by
+  ``to_anthropic_stream_body`` instead, and ``anthropic_stream`` translates
+  the events back. In JSON mode a stream passes the text as written: code
+  fences cannot be stripped without holding the answer back.
   Image parts are refused rather than silently dropped, for the reason
   ``proxy._is_multimodal`` documents.
 
@@ -69,6 +83,7 @@ from typing import Any, Protocol
 import httpx
 import structlog
 
+from openmw.openvault.vault.anthropic_stream import finish_reason_for, openai_usage
 from openmw.openvault.vault.parks import provider_error_text
 
 log = structlog.get_logger()
@@ -110,16 +125,6 @@ _JSON_SCHEMA_INSTRUCTION = (
     "JSON Schema:\n{schema}"
 )
 
-_FINISH_REASONS: dict[str, str] = {
-    "end_turn": "stop",
-    "stop_sequence": "stop",
-    "pause_turn": "stop",
-    "max_tokens": "length",
-    "model_context_window_exceeded": "length",
-    "tool_use": "tool_calls",
-    "refusal": "content_filter",
-}
-
 _FENCE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*\n(?P<body>.*?)\n?```\s*$", re.DOTALL)
 
 #: Exact digit ``1`` only. Any other value leaves the body byte-identical when
@@ -132,6 +137,16 @@ STABLE_PART_KEY = "x-openvault-stable"
 def prompt_cache_enabled() -> bool:
     """True only when ``OV_PROMPT_CACHE`` is exactly ``1``."""
     return os.environ.get(PROMPT_CACHE_ENV, "") == "1"
+
+
+#: Exact digit ``1`` only. Streams and forced tools reach a paid hop, so off
+#: is the default and any other value keeps today's skip.
+CLAUDE_STREAM_ENV = "OV_CLAUDE_STREAM"
+
+
+def claude_stream_enabled() -> bool:
+    """True only when ``OV_CLAUDE_STREAM`` is exactly ``1``."""
+    return os.environ.get(CLAUDE_STREAM_ENV, "") == "1"
 
 
 class UnsupportedRequestError(ValueError):
@@ -195,32 +210,63 @@ def _tools_payload(body: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _tool_choice_payload(body: dict[str, Any], *, has_tools: bool) -> dict[str, Any] | None:
+def _tool_choice_payload(
+    body: dict[str, Any], *, tools: list[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, str | None]:
     """OpenAI ``tool_choice`` / ``parallel_tool_calls`` -> Anthropic ``tool_choice``.
 
-    ``auto`` and ``none`` map. ``required`` and a named function would be
-    Anthropic ``any`` / ``tool``, a 400 on the current Claude models while
-    thinking is on by default, so they raise and the proxy skips this hop.
+    Returns ``(tool_choice, ask)``. ``auto`` and ``none`` map. ``required`` and
+    a named function would be Anthropic ``any`` / ``tool``, a 400 on current
+    Claude models. Flag off they raise and the proxy skips this hop. With
+    ``OV_CLAUDE_STREAM=1`` they go out as ``auto`` and ``ask`` is the sentence
+    to add to the last user turn.
     """
     choice = body.get("tool_choice")
     parallel = body.get("parallel_tool_calls")
     if choice is None and parallel is not False:
-        return None
-    if not has_tools:
+        return None, None
+    if not tools:
         raise UnsupportedRequestError("tool_choice without tools is not supported")
+    ask: str | None = None
     if choice is None or choice == "auto":
         out: dict[str, Any] = {"type": "auto"}
     elif choice == "none":
         out = {"type": "none"}
     elif choice == "required" or isinstance(choice, dict):
-        raise UnsupportedRequestError(
-            "a forced tool_choice is not supported by the Anthropic adapter"
-        )
+        if not claude_stream_enabled():
+            raise UnsupportedRequestError(
+                "a forced tool_choice is not supported by the Anthropic adapter"
+            )
+        ask = _forced_tool_ask(choice, tools)
+        out = {"type": "auto"}
     else:
         raise UnsupportedRequestError(f"tool_choice {choice!r} is not supported")
     if parallel is False and out["type"] == "auto":
         out["disable_parallel_tool_use"] = True
-    return out
+    return out, ask
+
+
+def _forced_tool_ask(choice: Any, tools: list[dict[str, Any]]) -> str:
+    """The sentence that asks for the forced tool, after the Claude docs' alternative."""
+    if choice == "required":
+        return "Use one of the provided tools in your response."
+    fn = choice.get("function") if choice.get("type") == "function" else None
+    name = fn.get("name") if isinstance(fn, dict) else None
+    if not isinstance(name, str) or not name:
+        raise UnsupportedRequestError("a named tool_choice needs type function and a name")
+    if all(tool["name"] != name for tool in tools):
+        raise UnsupportedRequestError(f"tool_choice names {name!r}, which is not in tools")
+    return f"Use the {name} tool in your response."
+
+
+def forced_tool_asked(body: dict[str, Any]) -> bool:
+    """True when a forced ``tool_choice`` in this body went out as ``auto`` plus a request.
+
+    The proxy stamps ``X-OV-Tool-Choice: asked`` on an answer this hop served
+    for such a body, because the service cannot be forced.
+    """
+    choice = body.get("tool_choice")
+    return claude_stream_enabled() and (choice == "required" or isinstance(choice, dict))
 
 
 def _tool_use_blocks(tool_calls: Any) -> list[_Block]:
@@ -421,7 +467,7 @@ def to_anthropic_body(
     if isinstance(n, int) and n > 1:
         raise UnsupportedRequestError("n > 1 is not supported by the Anthropic adapter")
     tools = _tools_payload(body)
-    tool_choice = _tool_choice_payload(body, has_tools=bool(tools))
+    tool_choice, ask = _tool_choice_payload(body, tools=tools)
 
     system_blocks: list[_Block] = []
     turns: list[tuple[str, list[_Block]]] = []
@@ -508,6 +554,10 @@ def to_anthropic_body(
     if trace is not None:
         trace.cache_breakpoints_dropped = dropped
 
+    if ask is not None:
+        # After every cache mark is final, so the marked prefix is unchanged.
+        _append_ask(turns, ask)
+
     model = str(body.get("model") or "").strip()
     if not model or model.lower() in ("auto", "default"):
         model = default_model or ESCALATION_DEFAULT_MODEL
@@ -534,6 +584,74 @@ def to_anthropic_body(
     if tool_choice is not None:
         out["tool_choice"] = tool_choice
     return out
+
+
+def _append_ask(turns: list[tuple[str, list[_Block]]], ask: str) -> None:
+    """Add the forced-tool sentence to the last user turn. Marks and raw blocks stay."""
+    role, blocks = turns[-1]
+    if role != "user":
+        raise UnsupportedRequestError(
+            "a forced tool_choice needs the conversation to end with a user turn"
+        )
+    last = blocks[-1]
+    if len(blocks) == 1 and last.raw is None and last.cache_control is None:
+        blocks[0] = _Block(last.text + "\n\n" + ask, stable=last.stable)
+    else:
+        blocks.append(_Block(ask))
+
+
+def to_anthropic_stream_body(
+    body: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    trace: _CacheTrace | None = None,
+) -> dict[str, Any]:
+    """The Messages body for a streamed request. Raises ``UnsupportedRequestError``.
+
+    Same translation as ``to_anthropic_body``, plus ``stream: true``. Flag off
+    it refuses with today's reason. ``stream_options`` has no Messages field:
+    usage always streams, and the translator writes the OpenAI usage frame
+    when the hop body asked for it.
+    """
+    if not claude_stream_enabled():
+        raise UnsupportedRequestError("stream is not supported by the Anthropic adapter yet")
+    plain = {k: v for k, v in body.items() if k not in ("stream", "stream_options")}
+    out = to_anthropic_body(plain, default_model=default_model, trace=trace)
+    out["stream"] = True
+    return out
+
+
+def stream_refusal_for(body: dict[str, Any]) -> tuple[int, dict[str, Any]] | None:
+    """``refusal_for`` for a streamed request: the typed 400, or None if it maps."""
+    try:
+        to_anthropic_stream_body(body)
+    except UnsupportedRequestError as exc:
+        return 400, _unsupported_body(str(exc))
+    return None
+
+
+def stream_request(
+    client: httpx.AsyncClient,
+    key: KeyHandle,
+    body: dict[str, Any],
+    *,
+    default_model: str | None = None,
+    url: str = ANTHROPIC_MESSAGES_URL,
+    trace: _CacheTrace | None = None,
+) -> httpx.Request:
+    """The streamed Messages request. The key is revealed only into its header.
+
+    The proxy sends it with ``stream=True`` and feeds the body to
+    ``anthropic_stream.AnthropicStreamTranslator``.
+    """
+    payload = to_anthropic_stream_body(body, default_model=default_model, trace=trace)
+    headers = {
+        "x-api-key": key(),
+        "anthropic-version": ANTHROPIC_VERSION,
+        "content-type": "application/json",
+        "accept": "text/event-stream",
+    }
+    return client.build_request("POST", url, json=payload, headers=headers)
 
 
 # --------------------------------------------------------------------------
@@ -587,11 +705,6 @@ def from_anthropic_response(
             message["content"] = None
     raw_usage = payload.get("usage")
     usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
-    input_tokens = int(usage.get("input_tokens") or 0)
-    cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-    cache_read = int(usage.get("cache_read_input_tokens") or 0)
-    prompt = input_tokens + cache_write + cache_read
-    completion = int(usage.get("output_tokens") or 0)
     stop_reason = str(payload.get("stop_reason") or "end_turn")
     return {
         "id": f"chatcmpl-{payload.get('id') or 'anthropic'}",
@@ -602,18 +715,10 @@ def from_anthropic_response(
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": _FINISH_REASONS.get(stop_reason, "stop"),
+                "finish_reason": finish_reason_for(stop_reason),
             }
         ],
-        "usage": {
-            "prompt_tokens": prompt,
-            "completion_tokens": completion,
-            "total_tokens": prompt + completion,
-            "prompt_tokens_details": {"cached_tokens": cache_read},
-            "cache_read_input_tokens": cache_read,
-            "cache_creation_input_tokens": cache_write,
-            "input_tokens_uncached": input_tokens,
-        },
+        "usage": openai_usage(usage),
     }
 
 

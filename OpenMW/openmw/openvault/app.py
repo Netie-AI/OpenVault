@@ -213,6 +213,7 @@ from openmw.openvault.vault.route_policy import (
     ASK_BUDGET_FIELD,
     BUDGET_ERROR_TYPE,
     COST_UNKNOWN,
+    FailedHop,
     RoutePolicyError,
     SpendGuard,
     ask_budget_enabled,
@@ -4337,6 +4338,42 @@ def create_app(
                     # process memory holds only escalations still in flight.
                     release_escalation(spend.caller_id, spend.ask.ask_id, spend.route_role)
 
+        def _record_failed_hop(hop: FailedHop) -> None:
+            """A row of its own for a paid hop that failed before its first word.
+
+            Raises when the row cannot be written: the guard then keeps the hold.
+            """
+            state_usage.record(
+                UsageEvent(
+                    identity=identity,
+                    tier=tier,
+                    api_key_id=caller.api_key_id,
+                    model_requested=str(body.model or ""),
+                    model_served=hop.model,
+                    provider=hop.provider,
+                    vault_key_id=hop.vault_key_id,
+                    prompt_tokens=hop.prompt_tokens,
+                    completion_tokens=hop.completion_tokens,
+                    total_tokens=hop.total_tokens,
+                    estimated=hop.estimated,
+                    stream=True,
+                    status=hop.status,
+                    error_type=hop.error_type,
+                    latency_ms=int((time.time() - started_at) * 1000),
+                    service_id=caller_id,
+                    route_role=spend.route_role or "",
+                    est_cost_usd=hop.est_cost_usd,
+                    cost_status=spend.cost_status_for(hop.provider, hop.model),
+                    ask_id=spend.ask.ask_id if spend.ask is not None else "",
+                    route_tier=spend.route_tier,
+                    input_tokens_uncached=hop.input_tokens_uncached,
+                    cache_read_tokens=hop.cache_read_tokens,
+                    cache_write_tokens=hop.cache_write_tokens,
+                )
+            )
+
+        spend.failed_hop_recorder = _record_failed_hop
+
         def _stamped(
             result: dict[str, Any],
             *,
@@ -4460,9 +4497,32 @@ def create_app(
         rate_headers = limiter.headers_for(identity, tier=tier)
 
         if body.stream:
-            status, result = await prepare_chat_stream(
-                state_vault, fallback, payload, trace=trace, tenant=identity, spend=spend
-            )
+            try:
+                status, result = await prepare_chat_stream(
+                    state_vault,
+                    fallback,
+                    payload,
+                    trace=trace,
+                    tenant=identity,
+                    spend=spend,
+                    caller_gone=request.is_disconnected,
+                )
+            except BaseException as exc:
+                # Whatever raised, nothing may stay held: the token reservation is
+                # settled, the row drops the spend hold, the caller slot goes back
+                # in the outer finally and the key slot in the proxy's. The error
+                # itself goes on as before.
+                log.error("openvault_chat_stream_unhandled", error_type=type(exc).__name__)
+                limiter.settle(
+                    identity,
+                    tier=tier,
+                    reserved_tokens=decision.reserved_tokens,
+                    actual_tokens=0,
+                    reservation_id=decision.reservation_id,
+                )
+                trace.error_type = trace.error_type or type(exc).__name__
+                _record_usage(status=500, total_tokens=0, estimated=False, stream=True)
+                raise
             if isinstance(result, dict):
                 limiter.settle(
                     identity,
@@ -4528,6 +4588,11 @@ def create_app(
                         completion_tokens_in=capture.completion_tokens or 0,
                         tokens_in=capture.prompt_tokens,
                         tokens_out=capture.completion_tokens,
+                        # Cache reads and writes price differently from fresh
+                        # input; the frame's split settles the hold exactly.
+                        input_tokens_uncached=capture.input_tokens_uncached,
+                        cache_read_tokens=capture.cache_read_tokens,
+                        cache_write_tokens=capture.cache_write_tokens,
                     )
 
                 try:
@@ -4683,6 +4748,9 @@ def _chat_result_headers(rate_headers: dict[str, str], trace: HopTrace) -> dict[
         headers["X-OV-Route-Tier"] = trace.route_tier
     if trace.ask_id:
         headers["X-OV-Ask-Id"] = trace.ask_id
+    if trace.tool_choice_asked:
+        # The served hop cannot be forced to a tool: it was asked to use one.
+        headers["X-OV-Tool-Choice"] = "asked"
     return headers
 
 

@@ -993,6 +993,30 @@ def reset_pending() -> None:
         _PENDING.clear()
 
 
+@dataclass(frozen=True)
+class FailedHop:
+    """A paid hop that failed after the service may have started work.
+
+    One ledger row of its own (OpenVault#230). ``est_cost_usd`` is the measured
+    cost when the hop reported its final usage, else the held worst case with
+    ``estimated`` set. Counts and ids only, never request or answer text.
+    """
+
+    provider: str
+    model: str
+    vault_key_id: str
+    status: int
+    error_type: str
+    est_cost_usd: float | None
+    estimated: bool
+    total_tokens: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    input_tokens_uncached: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+
 @dataclass
 class SpendGuard:
     """Per-request budget state: which caps apply, and what this hop holds."""
@@ -1011,8 +1035,12 @@ class SpendGuard:
     #: ``light`` | ``escalated`` | "". Set by ``bind_ask``; written to the ledger.
     route_tier: str = ""
     blocks: list[BudgetBlock] = field(default_factory=list)
+    #: Writes the row of a paid hop that failed mid-walk. Set by the gateway,
+    #: which knows the caller; without it a failed hop's hold is kept, not dropped.
+    failed_hop_recorder: Callable[[FailedHop], None] | None = None
     _held_scopes: tuple[str, ...] = ()
     _held_usd: float = 0.0
+    _held_tokens: int = 0
     _held: bool = False
 
     @property
@@ -1184,6 +1212,7 @@ class SpendGuard:
                 _PENDING[name] = _PENDING.get(name, 0.0) + float(estimate)
         self._held_scopes = held
         self._held_usd = float(estimate)
+        self._held_tokens = prompt_tokens + max_output * completions
         self._held = True
         return None
 
@@ -1266,7 +1295,81 @@ class SpendGuard:
                     _PENDING[name] = left
         self._held_scopes = ()
         self._held_usd = 0.0
+        self._held_tokens = 0
         self._held = False
+
+    def _keep_hold(self) -> None:
+        """Leave the reservation in the pending total for this process lifetime.
+
+        The guard forgets it, so the next ``admit`` cannot drop it: spend that
+        has no ledger row stays counted against the caps until a restart.
+        """
+        self._held_scopes = ()
+        self._held_usd = 0.0
+        self._held_tokens = 0
+        self._held = False
+
+    def charge_failed_hop(
+        self,
+        *,
+        provider: str,
+        model: str,
+        vault_key_id: str,
+        status: int,
+        error_type: str,
+        usage: dict[str, Any] | None,
+    ) -> FailedHop | None:
+        """Write the row of a held hop that failed after work may have started.
+
+        Call before the walk goes on: the next ``admit`` drops this hold. The
+        row is the measured cost when ``usage`` is the hop's final usage, else
+        the held worst case, ``estimated``. Not billing a broken stream is not
+        documented, so the count stays on the safe side. Returns None when this
+        hop held nothing (free hop). When no row can be written the hold is kept.
+        """
+        if not self._held:
+            return None
+        tokens_in, tokens_out = usage_pair(usage)
+        uncached, cache_read, cache_write = usage_cache_counts(usage)
+        measured = None
+        if tokens_in is not None and tokens_out is not None:
+            price = self.policy.price_for(provider, model)
+            measured = price.cost(
+                tokens_in, tokens_out, cache_read=cache_read, cache_write=cache_write
+            )
+        estimated = measured is None
+        hop = FailedHop(
+            provider=provider,
+            model=model,
+            vault_key_id=vault_key_id,
+            status=status,
+            error_type=error_type,
+            est_cost_usd=self._held_usd if measured is None else measured,
+            estimated=estimated,
+            total_tokens=self._held_tokens if estimated else (tokens_in or 0) + (tokens_out or 0),
+            prompt_tokens=0 if estimated else tokens_in or 0,
+            completion_tokens=0 if estimated else tokens_out or 0,
+            input_tokens_uncached=0 if estimated else uncached,
+            cache_read_tokens=0 if estimated else cache_read,
+            cache_write_tokens=0 if estimated else cache_write,
+        )
+        recorder = self.failed_hop_recorder
+        try:
+            if recorder is None:
+                raise LookupError("no failed-hop recorder")
+            recorder(hop)
+        except Exception as exc:
+            log.error(
+                "failed_hop_row_not_written_hold_kept",
+                provider=provider,
+                model=model,
+                held_usd=self._held_usd,
+                error_type=type(exc).__name__,
+            )
+            self._keep_hold()
+            return hop
+        self.release()
+        return hop
 
     def cost_for(
         self,
@@ -1413,6 +1516,7 @@ __all__ = [
     "AskScope",
     "BudgetBlock",
     "EscalationLedger",
+    "FailedHop",
     "ModelPrice",
     "RoleHop",
     "RoutePolicy",
