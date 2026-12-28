@@ -8,8 +8,7 @@ version = "0.1.0"
 description = "Open measurement workspace: flash KV-cache offload + profiler correlation."
 readme = "README.md"
 # filelock 4.2.1 and pillow 13.0.0 are the first releases that clear the
-# READY-05 advisories, and both require Python >=3.11. The root
-# nvme-sentinel package still supports 3.10.
+# READY-05 advisories, and both require Python >=3.11.
 requires-python = ">=3.11,<3.13"
 dependencies = [
   "nvme-sentinel",
@@ -55,6 +54,7 @@ dev = [
 ]
 
 # READY-05 floors: smallest releases that clear the 2026-11-28 pip-audit.
+# virtualenv is not a runtime dep here; the root lock floors it at 21.14.13.
 [tool.uv]
 constraint-dependencies = [
   "anyio>=4.14.2",
@@ -82,7 +82,7 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "TID", "RUF"]
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 
 [[tool.mypy.overrides]]
 module = "tests.*"

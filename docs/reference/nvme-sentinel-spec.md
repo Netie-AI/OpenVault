@@ -25,12 +25,12 @@ Every architectural decision in this document is optimised to produce **five int
 
 ## 1. Non-negotiable constraints
 
-- **Language**: Python 3.10 / 3.11 / 3.12 (matrix-tested)
+- **Language**: Python 3.11 / 3.12 (matrix-tested)
 - **Package management**: `uv` + `pyproject.toml` (PEP 621). No pip/poetry/conda.
 - **Type safety**: `mypy --strict` on `nvme_sentinel/hal/`, `models/`, `commands/`. No `Any` in public signatures.
 - **Coverage**: `pytest-cov ≥ 80%` gate on HAL + mock adapter.
 - **Linting**: `ruff` (E, F, I, N, UP, B, SIM, TID, RUF) + `ruff format`.
-- **CI**: GH Actions matrix `{ubuntu-latest, windows-latest} × {3.10, 3.11, 3.12}` — 6 cells, all green, no hardware dependency.
+- **CI**: GH Actions matrix `{ubuntu-latest, windows-latest} x {3.11, 3.12}` - 4 cells, all green, no hardware dependency.
 - **Docs**: PlantUML architecture diagram committed as `.puml` + rendered `.svg`; Design Decisions doc; setup guide.
 
 ## 2. Architecture

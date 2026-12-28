@@ -1,0 +1,23 @@
+# Extend the default rules. Allow only known test fixtures, not production paths.
+title = "OpenVault"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Known test fixtures (fake tokens, example keys, mock private keys)"
+paths = [
+  '''(^|/)tests/''',
+  '''(^|/)OpenMW/tests/''',
+  '''(^|/)Profiler/tests/''',
+  '''(^|/)scripts/verify/''',
+  '''\.test\.(ts|tsx|js|jsx)$''',
+]
+
+[[allowlists]]
+description = "generic-api-key trips on keyword assignments and changelog prose"
+regexTarget = "line"
+regexes = [
+  '''new_secret=body\.new_secret''',
+  '''GitHub token\. The registry''',
+]

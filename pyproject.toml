@@ -7,7 +7,7 @@ name = "nvme-sentinel"
 version = "0.0.1"
 description = "Cross-platform NVMe SSD validation, characterization, and health monitoring."
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.11,<3.13"
 dependencies = [
   "pydantic>=2.5",
   "typer>=0.12",
@@ -34,6 +34,16 @@ dev = [
 [tool.hatch.build.targets.wheel]
 packages = ["nvme_sentinel"]
 
+# filelock 4.2.1 and pillow 13.0.0 clear the high/critical lockfile advisories
+# and both require Python >=3.11. virtualenv 21.14.13 is the first 21.x with
+# those activation-script highs fixed; the lock pins the current clean 21.19.0.
+[tool.uv]
+constraint-dependencies = [
+  "filelock>=4.2.1",
+  "pillow>=13.0.0",
+  "virtualenv>=21.14.13",
+]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"
@@ -48,13 +58,14 @@ select = ["E", "F", "I", "N", "UP", "B", "SIM", "TID", "RUF"]
 "nvme_sentinel/reporting/report.py" = ["E501"]
 "nvme_sentinel/bench/report.py" = ["E501"]
 "tests/unit/test_cli.py" = ["N802"]
+"scripts/ci_osv_lockfiles.py" = ["E402"]
 
 [tool.ruff.format]
 quote-style = "double"
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]

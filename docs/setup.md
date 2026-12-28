@@ -2,7 +2,7 @@
 
 ## Windows (primary)
 ### Prerequisites
-- Python 3.10–3.12
+- Python 3.11–3.12
 - [uv](https://astral.sh/uv) — `winget install astral-sh.uv` or `irm https://astral.sh/uv/install.ps1 | iex`
 - Docker Desktop (optional, for Linux tests)
 
